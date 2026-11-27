@@ -1,0 +1,19 @@
+# Binaries & build outputs
+/bin/
+/engine/
+/model_store/
+/lostra
+*.exe
+*.out
+coverage.out
+
+# Local session logs, checkpoints, & runtime sockets
+.lostra/sessions/
+.lostra/clipboard/
+*.ndjson
+*.log
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
