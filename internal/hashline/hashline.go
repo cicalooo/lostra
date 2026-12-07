@@ -1,104 +1,204 @@
-// Package hashline implements deterministic 3-hex content anchors for
-// line-oriented file reads and conflict-checked edits.
+// Package hashline implements hash-anchored line addressing: `read` shows
+// each line as "N:hhh| text", and `edit` names lines by "N:hhh" anchors. An
+// anchor whose hash no longer matches means the model's view is stale, so the
+// edit is refused instead of corrupting the file.
 package hashline
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
 
-// Anchor identifies a specific line number and its expected 3-hex content hash.
-type Anchor struct {
-	Line int    `json:"line"`
-	Hash string `json:"hash"`
+// Hash returns the 3-hex-digit anchor hash of a line (trailing \r ignored).
+func Hash(line string) string {
+	sum := sha256.Sum256([]byte(strings.TrimRight(line, "\r")))
+	return hex.EncodeToString(sum[:2])[:3]
 }
 
-// EditOpKind identifies a hash-anchored mutation operation.
-type EditOpKind string
+// Anchor formats line n (1-based) of text.
+func Anchor(n int, line string) string { return strconv.Itoa(n) + ":" + Hash(line) }
 
-const (
-	EditReplace     EditOpKind = "replace"
-	EditInsertAfter EditOpKind = "insert_after"
-	EditDelete      EditOpKind = "delete"
-)
-
-// EditOp describes a single hash-anchored line edit.
-type EditOp struct {
-	Kind    EditOpKind `json:"kind"`
-	Start   Anchor     `json:"start"`
-	End     *Anchor    `json:"end,omitempty"`
-	NewText string     `json:"new_text,omitempty"`
-}
-
-// HashMismatchError is returned when an edit anchor does not match the current
-// file contents on disk.
-type HashMismatchError struct {
-	Path         string `json:"path"`
-	Line         int    `json:"line"`
-	ExpectedHash string `json:"expected_hash"`
-	ActualHash   string `json:"actual_hash"`
-	Context      string `json:"context,omitempty"`
-}
-
-// Error implements the error interface with a crisp diagnostic message.
-func (e *HashMismatchError) Error() string {
-	return fmt.Sprintf("hashline mismatch at %s:%d: expected %s, got %s", e.Path, e.Line, e.ExpectedHash, e.ActualHash)
-}
-
-// HashLine computes the canonical 3-lowercase-hex-digit hash for a line after
-// stripping any trailing \r\n or \n line ending.
-func HashLine(line string) string {
-	normalized := strings.TrimSuffix(line, "\n")
-	normalized = strings.TrimSuffix(normalized, "\r")
-	sum := sha256.Sum256([]byte(normalized))
-	top12 := (uint16(sum[0]) << 4) | (uint16(sum[1]) >> 4)
-	return fmt.Sprintf("%03x", top12)
-}
-
-// FormatLine formats a 1-indexed line with its anchor hash (e.g. "42:a3f| code").
-func FormatLine(lineNo int, content string) string {
-	normalized := strings.TrimSuffix(content, "\n")
-	normalized = strings.TrimSuffix(normalized, "\r")
-	return fmt.Sprintf("%d:%s| %s", lineNo, HashLine(normalized), normalized)
-}
-
-// FormatRange formats a contiguous slice of lines starting at startLine (1-indexed).
-func FormatRange(lines []string, startLine int) string {
-	if len(lines) == 0 {
-		return ""
+// Format renders lines[from-1:to] with anchors.
+func Format(lines []string, from, to int) string {
+	if from < 1 {
+		from = 1
 	}
+	if to > len(lines) || to <= 0 {
+		to = len(lines)
+	}
+	width := len(strconv.Itoa(to))
 	var b strings.Builder
-	for i, line := range lines {
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(FormatLine(startLine+i, line))
+	for i := from; i <= to; i++ {
+		fmt.Fprintf(&b, "%*d:%s| %s\n", width, i, Hash(lines[i-1]), lines[i-1])
 	}
 	return b.String()
 }
 
-// ParseAnchor parses a "<line>:<3hex>" anchor string (e.g. "42:a3f").
-func ParseAnchor(s string) (Anchor, error) {
-	trimmed := strings.TrimSpace(s)
-	parts := strings.Split(trimmed, ":")
-	if len(parts) != 2 {
-		return Anchor{}, fmt.Errorf("hashline: invalid anchor %q (expected <line>:<hash>)", s)
+// Split splits file content into lines, reporting whether it ended with a newline.
+func Split(content string) (lines []string, trailingNL bool) {
+	if content == "" {
+		return nil, false
 	}
-	lineNo, err := strconv.Atoi(parts[0])
-	if err != nil || lineNo <= 0 {
-		return Anchor{}, fmt.Errorf("hashline: invalid line number in anchor %q", s)
+	trailingNL = strings.HasSuffix(content, "\n")
+	content = strings.TrimSuffix(content, "\n")
+	return strings.Split(content, "\n"), trailingNL
+}
+
+// Join reverses Split.
+func Join(lines []string, trailingNL bool) string {
+	s := strings.Join(lines, "\n")
+	if trailingNL && len(lines) > 0 {
+		s += "\n"
 	}
-	hash := strings.ToLower(parts[1])
-	if len(hash) != 3 {
-		return Anchor{}, fmt.Errorf("hashline: hash must be 3 hex characters in anchor %q", s)
+	return s
+}
+
+// ParseAnchor parses "N:hhh" (hash optional: "N").
+func ParseAnchor(a string) (n int, hash string, err error) {
+	a = strings.TrimSpace(a)
+	num, h, _ := strings.Cut(a, ":")
+	h, _, _ = strings.Cut(h, "|")
+	n, err = strconv.Atoi(strings.TrimSpace(num))
+	if err != nil || n < 0 {
+		return 0, "", fmt.Errorf("bad anchor %q (want N:hhh)", a)
 	}
-	for i := 0; i < len(hash); i++ {
-		c := hash[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return Anchor{}, fmt.Errorf("hashline: non-hex hash in anchor %q", s)
+	return n, strings.TrimSpace(h), nil
+}
+
+// Op is one edit operation.
+type Op struct {
+	Op      string `json:"op"`            // replace | insert_after | insert_before | delete
+	Start   string `json:"start"`         // anchor "N:hhh"; "0" with insert_after = top of file
+	End     string `json:"end,omitempty"` // anchor, inclusive (replace/delete ranges)
+	Content string `json:"content,omitempty"`
+}
+
+// StaleError reports anchors that no longer match, with fresh context.
+type StaleError struct {
+	Problems []string
+	Context  string
+}
+
+func (e *StaleError) Error() string {
+	return "stale anchors: " + strings.Join(e.Problems, "; ") + "\ncurrent lines:\n" + e.Context
+}
+
+type span struct {
+	start, end int // 1-based inclusive; for inserts end = start-1 (empty)
+	insert     []string
+	idx        int
+}
+
+// Apply applies ops atomically. All anchors are checked against the original
+// lines first; ops must not overlap. Returns the new lines.
+func Apply(lines []string, ops []Op) ([]string, error) {
+	var spans []span
+	var problems []string
+	ctxLines := map[int]bool{}
+	check := func(a string) int {
+		n, h, err := ParseAnchor(a)
+		if err != nil {
+			problems = append(problems, err.Error())
+			return -1
+		}
+		if n < 1 || n > len(lines) {
+			problems = append(problems, fmt.Sprintf("line %d out of range (file has %d lines)", n, len(lines)))
+			return -1
+		}
+		if h != "" && Hash(lines[n-1]) != h {
+			problems = append(problems, fmt.Sprintf("line %d hash %s ≠ %s", n, h, Hash(lines[n-1])))
+			for i := n - 3; i <= n+3; i++ {
+				if i >= 1 && i <= len(lines) {
+					ctxLines[i] = true
+				}
+			}
+			return -1
+		}
+		return n
+	}
+	for i, op := range ops {
+		content := splitContent(op.Content)
+		switch op.Op {
+		case "replace", "delete":
+			s := check(op.Start)
+			e := s
+			if op.End != "" {
+				e = check(op.End)
+			}
+			if s < 0 || e < 0 {
+				continue
+			}
+			if e < s {
+				problems = append(problems, fmt.Sprintf("op %d: end before start", i+1))
+				continue
+			}
+			if op.Op == "delete" {
+				content = nil
+			}
+			spans = append(spans, span{start: s, end: e, insert: content, idx: i})
+		case "insert_after":
+			if strings.TrimSpace(op.Start) == "0" || strings.HasPrefix(strings.TrimSpace(op.Start), "0:") {
+				spans = append(spans, span{start: 1, end: 0, insert: content, idx: i})
+				continue
+			}
+			s := check(op.Start)
+			if s < 0 {
+				continue
+			}
+			spans = append(spans, span{start: s + 1, end: s, insert: content, idx: i})
+		case "insert_before":
+			s := check(op.Start)
+			if s < 0 {
+				continue
+			}
+			spans = append(spans, span{start: s, end: s - 1, insert: content, idx: i})
+		default:
+			problems = append(problems, fmt.Sprintf("op %d: unknown op %q", i+1, op.Op))
 		}
 	}
-	return Anchor{Line: lineNo, Hash: hash}, nil
+	if len(problems) > 0 {
+		var keys []int
+		for k := range ctxLines {
+			keys = append(keys, k)
+		}
+		sort.Ints(keys)
+		var b strings.Builder
+		for _, k := range keys {
+			fmt.Fprintf(&b, "%d:%s| %s\n", k, Hash(lines[k-1]), lines[k-1])
+		}
+		return nil, &StaleError{Problems: problems, Context: b.String()}
+	}
+	sort.SliceStable(spans, func(a, b int) bool {
+		if spans[a].start != spans[b].start {
+			return spans[a].start < spans[b].start
+		}
+		return spans[a].idx < spans[b].idx
+	})
+	for i := 1; i < len(spans); i++ {
+		prev, cur := spans[i-1], spans[i]
+		if cur.start <= prev.end {
+			return nil, fmt.Errorf("ops %d and %d overlap (lines %d-%d and %d-%d)", prev.idx+1, cur.idx+1,
+				prev.start, prev.end, cur.start, cur.end)
+		}
+	}
+	out := make([]string, 0, len(lines))
+	pos := 1
+	for _, sp := range spans {
+		out = append(out, lines[pos-1:sp.start-1]...)
+		out = append(out, sp.insert...)
+		pos = sp.end + 1
+	}
+	out = append(out, lines[pos-1:]...)
+	return out, nil
+}
+
+func splitContent(c string) []string {
+	if c == "" {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(c, "\n"), "\n")
 }

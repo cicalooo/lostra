@@ -1,96 +1,227 @@
 # lostra
 
-A strictly local-inference TUI coding agent harness written in Go (`1.27`), built with **Bubble Tea v2** (`charm.land/bubbletea/v2`) and **Lip Gloss v2** (`charm.land/lipgloss/v2`).
+A terminal coding agent for local inference, built on the
+[Basalt](https://github.com/jesdga95/basalt) inference engine. lostra starts or
+attaches to a Basalt server on your GPU, then reads, edits and runs code in
+your workspace through a fast Bubble Tea TUI or a scriptable headless mode.
+Nothing leaves your machine.
 
-`lostra` separates a reactive 30–60 FPS terminal client from an append-only NDJSON event store and tool runtime, pairing high-density terminal ergonomics with local inference telemetry, hash-anchored edits, shadow checkpoints, surgical context compaction, and optional at-rest session encryption.
+- **GPU builds:** Ampere (RTX 30xx, `sm86` via the
+  [basalt-3060X2](https://github.com/giocom/basalt-3060X2) port) now; Blackwell
+  (RTX 50xx, `sm120`, upstream Basalt) is next.
+- **Stack:** Go, Bubble Tea v2, Lip Gloss v2, chroma.
 
 ## Highlights
 
-- **Reactive Event-Driven Architecture:** Strict package boundary between the Bubble Tea v2 TUI (`internal/tui`) and the runtime/event bus (`internal/bus`, `internal/event`, `internal/runtime`), enabling deterministic `--replay` and `--headless` execution.
-- **Multi-Engine Local Driver Layer:** Supports `UnbiasedStrata` (`strata`, `strata-ik2`), `llama.cpp` (`llama-server`), `NInfer` (`ninfer-serve`), and attach-only local OpenAI-compatible servers with a two-phase VRAM/RAM headroom handshake and user-defined YAML profiles.
-- **Surgical Tooling & Inline Diff Review:** Hash-anchored `read` and `edit` tools, workspace search, scoped permission gates (`allow`, `ask`, `deny`), inline unified/split diff approval (`y`/`n`/`h`/`s`), and shadow checkpoints (`/undo`, `/fork`).
-- **Context & Session Management:** Auto-discovered workspace rules (`AGENTS.md`, `CLAUDE.md`, `.lostra/RULES.md`, `.cursorrules`), interactive context pills (`Ctrl+P`), surgical `/compact` handoffs, fuzzy session switcher (`Ctrl+R`), and AES-256-GCM at-rest encryption for session logs, index cache, and clipboard images.
-- **Extensibility:** Built-in `@skill` discovery, zero-cost web reader (with optional Firecrawl Local), LSP post-edit diagnostics, and MCP bridge.
+- **Engine lifecycle built in.** lostra probes the server and attaches if the
+  model is loaded. Otherwise it validates the `.basalt` pack against your GPU
+  build, launches `basalt serve`, shows load progress and waits until the model
+  is ready. It stops the server on exit only if you ask it to.
+- **Live engine telemetry** from Basalt's state stream: decode and prefill
+  tok/s, speculative-draft acceptance, expert-cache hit rate, context use, VRAM,
+  GPU load and temperature.
+- **Reasoning control.** Six effort levels (`none` … `max`), reasoning shown or
+  folded, and *answer now* to cut thinking short and get the answer.
+- **Safe edits.** Edits use hash-anchored lines (`12:a3f| code`), so a stale
+  edit is rejected instead of corrupting a file. Every diff can be reviewed
+  unified or split, and accepted whole or hunk by hunk.
+- **Undo that covers everything.** A shadow git repository snapshots the
+  workspace before any batch of changes, including `bash`. `/undo` restores
+  both the files and the conversation.
+- **Complete, replayable sessions.** Each session is an append-only event log,
+  which resume, fork and replay all rebuild from. Logs can be encrypted with
+  AES-256-GCM.
+- **Context management.** Token counts come from the engine and the context
+  window from the model. Compaction is automatic when the window fills: an
+  LLM-written handoff, with a deterministic fallback.
+- **Vision.** Paste images from the clipboard, attach images or videos with
+  `@path`, or let the agent open them with `view_media`. Thumbnails render
+  right in the terminal.
+- **Extensible.** MCP servers, LSP diagnostics after edits, web fetch and search
+  (self-hosted Firecrawl or SearXNG), ast-grep structural search, project
+  rules, skills and roles.
 
 ## Requirements
 
-- **Go `1.27+`**
-- A local OpenAI-compatible inference engine (`UnbiasedStrata`, `llama-server`, `ninfer-serve`, or another local server)
+- Linux with an NVIDIA GPU and a working Basalt install (`bin/basalt`, its
+  Python `.venv`, a serve config and a `.basalt` pack)
+- Go 1.27+ to build
+- Optional: `wl-clipboard` or `xclip` (image paste), `ripgrep` (faster grep and
+  glob), `ast-grep`, language servers
 
-## Quick Start
+## Install
 
-### Build & Test
-
-```bash
-# Run the full test suite with the Go race detector
-go test -race ./...
-
-# Build the local binary
-go build -o bin/lostra ./cmd/lostra
+```sh
+git clone https://github.com/cicalooo/lostra && cd lostra
+go build -trimpath -ldflags "-s -w" -o ~/.local/bin/lostra ./cmd/lostra
 ```
 
-### Wire an Engine, Model & Profile
+## Set up an engine
 
-No machine-specific profiles are bundled. Point `lostra` at your local engine binary and model files/directory by creating `~/.config/lostra/profiles/<name>.yaml` (or `<repo>/.lostra/profiles/<name>.yaml`), then size `limits.*` to your GPU VRAM, RAM, and CPU specification:
+Create an engine profile that points at your Basalt install and serve config:
 
-```bash
-# 1. Create a profile in ~/.config/lostra/profiles/<name>.yaml (see docs/configuration-and-engine.md)
-# 2. Verify discovery and hardware headroom
-./bin/lostra --list-profiles
-./bin/lostra --profile <name> --check-config
-
-# 3. Start/attach the engine or set active_profile: <name> in ~/.config/lostra/config.yaml
-./bin/lostra --profile <name> --start-engine
-./bin/lostra --profile <name>
+```sh
+lostra --init-engine basalt-3090 --root ~/basalt \
+       --serve-config ~/basalt/configs/rtx3090.json --build sm86
+lostra --check-config
 ```
 
-See [docs/configuration-and-engine.md](docs/configuration-and-engine.md) for backend wiring (`llama_cpp`, `ninfer`, `unbiased_strata`, `local_openai`), model layouts, and hardware limit sizing templates.
+`--check-config` verifies the profile, the launcher, the Python environment and
+the pack header (it reads only the first 64 KiB). It also checks that the
+server, if one is running, has the model loaded and which inputs the model
+accepts.
 
-### Common Invocations
+An engine profile (`~/.config/lostra/v2/engines/<name>.yaml`):
 
-```bash
-# Validate config, limits, encryption key path, and probe local GPU/RAM
-./bin/lostra --check-config
-
-# Launch the interactive TUI in the current directory
-./bin/lostra
-
-# Continue the most recent workspace session, or resume a specific ID
-./bin/lostra -c
-./bin/lostra --session ses_...
-
-# List and launch with a YAML profile preset
-./bin/lostra --list-profiles
-./bin/lostra --profile <profile-name>
-
-# Single-shot headless execution
-./bin/lostra --headless --prompt "Summarize internal/bus/bus.go"
-
-# Deterministic replay of a session log
-./bin/lostra --replay .lostra/sessions/<session_id>/events.ndjson --replay-json
+```yaml
+kind: basalt
+build: sm86             # sm86 (RTX 30xx) | sm120 (RTX 50xx)
+root: ~/basalt          # holds bin/basalt and .venv
+config: ~/basalt/configs/rtx3090.json
+# model: my-alias       # default: the only model in the serve config
+launch: auto            # auto: attach or start · attach: wait for a server · never: attach only
+stop_on_exit: false     # keep the server warm between runs
+startup_timeout: 5m
+stall_timeout: 3m       # abort a stream that sends nothing for this long
 ```
 
-## Repository Layout
+Engine commands: `lostra --engine-status`, `--start-engine`, `--stop-engine`;
+in the TUI, `/engine status|sleep|wake|restart|stop|log` and `ctrl+e` for the
+engine panel with live metrics and the server log.
 
-| Path | Purpose |
-| :--- | :--- |
-| `cmd/lostra/` | CLI entrypoint (`--headless`, `--replay`, `--check-config`, `--profile`, `--install-engine`, `--start-engine`, `--stop-engine`, `--encrypt-sessions`) |
-| `internal/` | Modular Go packages implementing the event store/bus, runtime, tools, TUI, local engine supervisor, crypto, LSP/MCP, skills, and web reader |
-| `docs/` | Detailed user and developer documentation |
-| `scripts/` | Setup scripts (`install-unbiased-strata.sh`) |
-| `SPEC.md`, `EVENTS.md` | Foundational architecture specification and canonical NDJSON event contract |
+## Use
 
-## Documentation
+```sh
+lostra                       # TUI in the current directory
+lostra -C ~/src/project      # another workspace
+lostra -c                    # continue the latest session here
+lostra --session ses_2026    # resume by id prefix
+lostra --role plan --effort high
 
-- [Documentation Index](docs/README.md)
-- [Architecture & Package Inventory](docs/architecture.md)
-- [TUI, Keybindings & Slash Commands](docs/tui-and-commands.md)
-- [Configuration, Profiles & Engine Drivers](docs/configuration-and-engine.md)
-- [Sessions, Checkpoints & Encryption](docs/sessions-and-security.md)
-- [Tools, Skills, Web Reader, LSP & MCP](docs/tools-skills-extensions.md)
-- [Architecture Spec (`SPEC.md`)](SPEC.md)
-- [Event Contract (`EVENTS.md`)](EVENTS.md)
+lostra --prompt "run the tests and fix what fails" --yes      # headless
+echo "summarize main.go" | lostra --headless
+lostra --prompt "…" --json                                    # NDJSON event stream
+
+lostra --list-sessions
+lostra --replay <session-id>                          # readable transcript
+lostra --replay <session-id> --replay-mode messages   # exact model input
+```
+
+### Keys
+
+| key | action |
+|---|---|
+| `enter` / `alt+enter`, `ctrl+j` | send / new line |
+| `esc` | cancel the turn, close a panel, clear attachments |
+| `ctrl+c` | cancel · clear input · press twice to quit |
+| `ctrl+g` | answer now (stop thinking) |
+| `ctrl+t` | cycle reasoning effort |
+| `shift+tab` | cycle role (build → plan → chat) |
+| `ctrl+r` | sessions (switch, fork, delete) |
+| `ctrl+p` | pinned files |
+| `ctrl+e` | engine panel |
+| `ctrl+o` | expand the last tool output or diff |
+| `ctrl+y` | show / hide reasoning |
+| `ctrl+v`, paste | attach the clipboard image, or pasted image/video files |
+| `@path` | attach an image/video or mention a file (tab completes) |
+| `up` / `down` | prompt history |
+| `pgup` / `pgdn`, wheel | scroll |
+| `?` | help |
+
+**Approvals:** `y` allow · `a` always (adds a rule for the session) · `n` deny
+· `e` deny with feedback for the model · `h` choose hunks · `s` split/unified.
+
+### Commands
+
+`/new` `/sessions` `/fork` `/undo` `/compact` `/context` `/role` `/effort`
+`/pin` `/unpin` `/title` `/reload` `/grants` `/tools` `/copy` `/engine`
+`/help` `/quit`. The same commands work in headless mode (`--prompt /compact`).
+
+## Tools
+
+| tool | what it does |
+|---|---|
+| `read` | files with hash anchors, directory listings |
+| `edit` | anchored replace / insert / delete, applied atomically |
+| `write` | create or overwrite a file (diff reviewed) |
+| `bash` | run a command in the workspace, streaming output, with a timeout |
+| `glob`, `grep` | find files and text (ripgrep when available) |
+| `explore` | read-only sub-agent for broad searches |
+| `skill` | load a skill's instructions |
+| `view_media` | look at an image or video file |
+| `ast_search` | ast-grep structural search (if installed) |
+| `web_fetch`, `web_search` | read pages and search (when `web.enabled`) |
+| `mcp__<server>__<tool>` | tools from configured MCP servers |
+
+Read-only tools run in parallel and start while the model is still
+streaming; changes run in order through the permission gate.
+
+## Configuration
+
+`~/.config/lostra/v2/config.yaml`, overridden per project by
+`<workspace>/.lostra/config.yaml`. Every key is optional; see
+[`examples/config.yaml`](examples/config.yaml).
+
+```yaml
+engine: basalt-3090
+agent:   {role: build, compact_at: 0.75, keep_turns: 2, bash_timeout: 2m}
+ui:      {theme: dark, show_reasoning: true, diff_style: unified}
+permissions:
+  default: ask                 # ask | allow | deny
+  review_edits: true
+  allow: ["bash(go test *)", "edit(internal/**)"]
+  deny:  ["bash(git push*)"]
+sessions: {encrypt: false}     # lostra --gen-key, then true
+mcp:
+  servers:
+    fs: {command: npx, args: ["-y", "@modelcontextprotocol/server-filesystem", "."]}
+lsp:
+  enabled: true
+  servers: {gopls: {command: gopls, extensions: [".go"]}}
+web: {enabled: true, firecrawl_url: "http://127.0.0.1:3002"}
+roles:
+  review: {description: "code review", read_only: true, effort: high}
+```
+
+**Rules and skills.** lostra loads project rules from `AGENTS.md`, `CLAUDE.md`,
+`.lostra/RULES.md` and `.cursorrules`, plus your own
+`~/.config/lostra/v2/RULES.md`. It loads skills (`SKILL.md` with front matter)
+from `.agents/skills/`, `.lostra/skills/` and `~/.config/lostra/v2/skills/`.
+
+**Roles.** `build` (all tools), `plan` (read-only, high effort), `explore`
+(fast read-only search), `chat` (no tools), plus any you define.
+
+**State.** Sessions, checkpoints and engine logs live under
+`~/.local/state/lostra/`, never inside your repository.
+
+## Architecture
+
+```
+cmd/lostra          flags → setup → TUI | headless | replay
+internal/basalt     typed Basalt client: SSE chat, tokenize, answer-now, telemetry, pack headers
+internal/engine     supervisor (probe, attach, launch, readiness, stop) and GPU build descriptors
+internal/agent      turn loop, tools, compaction, undo, fork, sub-agents
+internal/event      event envelope, payloads, NDJSON store (optionally encrypted)
+internal/bus        non-blocking pub/sub with delta coalescing
+internal/history    events → model messages (the single projection)
+internal/tui        transcript, markdown + syntax highlighting, diff review, panels
+internal/…          gate, hashline, checkpoint, session, prompt, compact, mcp, lsp, crypto
+```
+
+More detail in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and
+[`docs/EVENTS.md`](docs/EVENTS.md).
+
+## Development
+
+```sh
+go vet ./... && go test -race ./...
+BASALT_ROOT=~/basalt go test -race -tags basalt ./internal/engine/   # real server, mock engine, no GPU
+```
+
+Unit tests run against a scripted fake Basalt server. The `basalt` tag starts
+the real Basalt server in mock-engine mode to test launch, streaming and
+shutdown end to end.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Apache-2.0, see [LICENSE](LICENSE).

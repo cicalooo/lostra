@@ -1,2563 +1,1158 @@
+// Package tui is lostra's terminal client. It drives the agent only through
+// its command methods and renders only what arrives on the bus.
 package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
-	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
+
+	"lostra/internal/agent"
 	"lostra/internal/bus"
-	"lostra/internal/clipboard"
+	"lostra/internal/commands"
 	"lostra/internal/config"
 	"lostra/internal/engine"
 	"lostra/internal/event"
-	"lostra/internal/files"
-	"lostra/internal/runtime"
-	"lostra/internal/sessioncrypto"
-	"lostra/internal/sessions"
-	"lostra/internal/skills"
-	"lostra/internal/state"
-	"lostra/internal/tools"
+	"lostra/internal/gate"
 )
 
-type eventMsg struct {
-	env event.Envelope
+// Options configure the TUI.
+type Options struct {
+	Cfg    config.Config
+	Bus    *bus.Bus
+	Engine *engine.Supervisor // may be nil
+	// Boot starts/attaches the engine and builds the agent; runs in the background.
+	Boot func(ctx context.Context) (*agent.Agent, error)
 }
 
-type busClosedMsg struct{}
+type (
+	busMsg    struct{ evs []event.Envelope }
+	bootedMsg struct {
+		ag  *agent.Agent
+		err error
+	}
+	ctxMsg     struct{ used, window int }
+	cmdDoneMsg struct{ err error }
+	sayMsg     struct{ level, text string }
+	tickMsg    time.Time
+	clipImgMsg struct {
+		atts []agent.Attachment
+		err  error
+	}
+	sessionsMsg struct{ items []pickItem }
+)
 
-type frameTickMsg struct{}
-
-type activityTickMsg struct{}
-
-type fileIndexReadyMsg struct{}
-
-type engineLimitsAppliedMsg struct {
-	err       error
-	restarted bool
-}
-
-type profileAppliedMsg struct {
-	prof      config.Profile
-	restarted bool
-	err       error
-}
-
-type newSessionMsg struct {
-	sessionID string
-	err       error
-}
-
-type sessionSwitchedMsg struct {
-	state *state.SessionState
-	title string
-	err   error
-}
-
-type clipboardCopiedMsg struct {
-	label string
-	chars int
-	err   error
-}
-
-var mentionRegexp = regexp.MustCompile(`@([A-Za-z0-9_./\\-]+)`)
-
-// Model is the reactive Bubble Tea v2 TUI client for lostra.
+// Model is the root Bubble Tea model.
 type Model struct {
-	cfg     config.Config
-	theme   Theme
-	sub     *bus.Subscription
-	rt      *runtime.Runtime
-	indexer *files.Indexer
-	state   *state.SessionState
+	opt  Options
+	ctx  context.Context
+	th   Theme
+	md   Markdown
+	ag   *agent.Agent
+	sub  *bus.Sub
+	tr   *Transcript
+	vp   viewport.Model
+	in   textarea.Model
+	w, h int
 
-	viewport viewport.Model
-	drawerVP viewport.Model
-	input    textarea.Model
-	cards    *cardRenderer
+	booting bool
+	bootErr error
+	follow  bool
+	status  statusState
 
-	width  int
-	height int
+	approvals   []*approvalView
+	feedbackFor string
 
-	autoFollow            bool
-	dirty                 bool
-	tickScheduled         bool
-	activityTickScheduled bool
-	spinFrame             int
-	activityStart         time.Time
-	lastEventAt           time.Time
-	focusedCardID         string
-	diffReview            *DiffReviewState
+	modal       modalKind
+	mp          picker
+	modalScroll int
+	engineLog   string
 
-	selector          ModelSelectorState
-	switcher          SessionSwitcherState
-	vramModal         VRAMModalState
-	profileModal      ProfileModalState
-	helpOpen          bool
-	sessionIdx        *sessions.Indexer
-	sessionCodec      *sessioncrypto.Codec
-	pillBarFocused    bool
-	pillSelectedIdx   int
-	drawerOpen        bool
-	drawerUserToggled bool
+	comp      *picker
+	compStart int
 
-	pickerOpen    bool
-	pickerQuery   string
-	pickerSkills  []skills.Skill
-	pickerMatches []files.Match
-	pickerIdx     int
-	cwd           string
+	history []string
+	histIdx int
+	draft   string
 
-	slashMatches []SlashCommand
-	slashIdx     int
-
-	cmdHistory   []string
-	historyIdx   int
-	historyDraft string
-
-	stagedImages     []StagedImage
-	stagedImageCache map[string]StagedImage
-
-	toast      string
-	toastUntil time.Time
-
-	selection     TextSelection
-	lastClickTime time.Time
-	lastClickX    int
-	lastClickY    int
-	clickCount    int
-	copyClipboard func(string) error
+	attachments []agent.Attachment
+	quitArmed   time.Time
+	quitting    bool
+	lastCtxPoll time.Time
 }
 
-// NewModel creates a Bubble Tea v2 Model wired to cfg, SessionState, bus
-// subscription, optional Runtime, and optional workspace file Indexer.
-func NewModel(cfg config.Config, st *state.SessionState, sub *bus.Subscription, rt *runtime.Runtime, indexer *files.Indexer) Model {
-	if st == nil {
-		st = state.NewSessionState()
-	}
-
-	vp := viewport.New(viewport.WithWidth(80), viewport.WithHeight(16))
-	vp.SoftWrap = true
-	vp.MouseWheelEnabled = true
-	vp.MouseWheelDelta = 3
-
-	dvp := viewport.New(viewport.WithWidth(30), viewport.WithHeight(16))
-	dvp.SoftWrap = false
-	dvp.MouseWheelEnabled = true
-	dvp.MouseWheelDelta = 3
-
-	ta := textarea.New()
-	ta.Placeholder = "Ask lostra... (Enter: send/queue, Ctrl+Enter: steer, Tab: default/PLAN/YEET, Ctrl+M: model, Alt+V: paste)"
-	ta.ShowLineNumbers = false
-	ta.Prompt = "┃ "
-	ta.SetHeight(3)
-	ta.SetWidth(76)
-	ta.KeyMap.InsertNewline = key.NewBinding(
-		key.WithKeys("shift+enter", "alt+enter"),
-		key.WithHelp("shift+enter", "insert newline"),
-	)
-	ta.Focus()
-
-	theme := ThemeByName(cfg.UI.Theme)
-	applyInputTheme(&ta, theme)
-
-	initHistory := seedCommandHistory(st)
-	var sessionCodec *sessioncrypto.Codec
-	if rt != nil {
-		sessionCodec = rt.SessionCodec()
-	}
-	m := Model{
-		cfg:              cfg,
-		theme:            theme,
-		sub:              sub,
-		rt:               rt,
-		indexer:          indexer,
-		sessionCodec:     sessionCodec,
-		state:            st.Clone(),
-		viewport:         vp,
-		drawerVP:         dvp,
-		input:            ta,
-		cards:            newCardRenderer(),
-		width:            80,
-		height:           24,
-		autoFollow:       true,
-		dirty:            true,
-		cwd:              st.CWD,
-		cmdHistory:       initHistory,
-		historyIdx:       len(initHistory),
-		stagedImageCache: make(map[string]StagedImage),
-	}
-	if m.state.PendingDiff != nil {
-		m.diffReview = NewDiffReviewState(*m.state.PendingDiff)
-	}
-	m.layout()
-	m.syncViewport()
+// New builds the model.
+func New(ctx context.Context, opt Options) *Model {
+	th := NewTheme(opt.Cfg.UI.Theme)
+	in := textarea.New()
+	in.Placeholder = "Ask lostra…  (/ commands · @ files · ? help)"
+	in.ShowLineNumbers = false
+	in.Prompt = "  "
+	in.SetHeight(1)
+	in.CharLimit = 0
+	in.MaxHeight = 12
+	in.Focus()
+	m := &Model{opt: opt, ctx: ctx, th: th, md: Markdown{t: th}, in: in, booting: true, follow: true,
+		tr: newTranscript(opt.Cfg.UI.ShowReasoning), sub: opt.Bus.Subscribe(), histIdx: -1}
+	m.tr.media = m.loadMedia
+	m.vp = viewport.New(viewport.WithWidth(80), viewport.WithHeight(20))
+	m.vp.MouseWheelEnabled = true
+	m.vp.MouseWheelDelta = 3
+	m.status.role = opt.Cfg.Agent.Role
+	m.history = loadHistory()
 	return m
 }
 
-// SetSessionIndexer attaches a persistent session indexer for /sessions (Ctrl+R).
-func (m *Model) SetSessionIndexer(idx *sessions.Indexer) {
-	m.sessionIdx = idx
-}
-
-// SetSessionCodec attaches a session encryption codec for clipboard images.
-func (m *Model) SetSessionCodec(codec *sessioncrypto.Codec) {
-	m.sessionCodec = codec
-}
-
-// Init starts listening for bus events and refreshes the @file workspace index.
-func (m Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{waitForBusEvent(m.sub)}
-	if m.indexer != nil {
-		cmds = append(cmds, func() tea.Msg {
-			_ = m.indexer.Refresh()
-			return fileIndexReadyMsg{}
-		})
+// Init starts boot, the bus pump and the ticker.
+func (m *Model) Init() tea.Cmd {
+	boot := func() tea.Msg {
+		ag, err := m.opt.Boot(m.ctx)
+		return bootedMsg{ag: ag, err: err}
 	}
-	return tea.Batch(cmds...)
+	return tea.Batch(boot, m.waitBus(), tick(), textarea.Blink)
 }
 
-func waitForBusEvent(sub *bus.Subscription) tea.Cmd {
-	if sub == nil {
+func tick() tea.Cmd { return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg(t) }) }
+
+func (m *Model) waitBus() tea.Cmd {
+	sub := m.sub
+	return func() tea.Msg {
+		evs := sub.Next()
+		if evs == nil {
+			return nil
+		}
+		return busMsg{evs: evs}
+	}
+}
+
+func (m *Model) pollCtx() tea.Cmd {
+	ag := m.ag
+	if ag == nil {
 		return nil
 	}
+	m.lastCtxPoll = time.Now()
 	return func() tea.Msg {
-		env, ok := <-sub.Events()
-		if !ok {
-			return busClosedMsg{}
-		}
-		return eventMsg{env: env}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		u, w := ag.ContextUse(ctx)
+		return ctxMsg{used: u, window: w}
 	}
 }
 
-func scheduleFrameTick(fps int) tea.Cmd {
-	if fps < 30 {
-		fps = 30
-	} else if fps > 60 {
-		fps = 60
-	}
-	interval := time.Second / time.Duration(fps)
-	return tea.Tick(interval, func(time.Time) tea.Msg {
-		return frameTickMsg{}
-	})
-}
-
-func scheduleActivityTick() tea.Cmd {
-	return tea.Tick(150*time.Millisecond, func(time.Time) tea.Msg {
-		return activityTickMsg{}
-	})
-}
-
-func hasRunningSubagent(st *state.SessionState) bool {
-	if st == nil {
-		return false
-	}
-	for _, sa := range st.SubAgents {
-		if sa != nil && !sa.Done {
-			return true
-		}
-	}
-	return false
-}
-
-func (m Model) isActivityActive() bool {
-	if m.state == nil {
-		return false
-	}
-	return m.state.Streaming ||
-		m.state.Engine.State == "loading" ||
-		m.state.Engine.State == "busy" ||
-		hasRunningSubagent(m.state)
-}
-
-func (m Model) activityStatus() ActivityStatus {
-	var act ActivityStatus
-	act.SpinFrame = m.spinFrame
-	if m.isActivityActive() {
-		now := time.Now()
-		if !m.activityStart.IsZero() {
-			act.Elapsed = now.Sub(m.activityStart)
-		}
-		if !m.lastEventAt.IsZero() {
-			act.IdleDuration = now.Sub(m.lastEventAt)
-		} else if !m.activityStart.IsZero() {
-			act.IdleDuration = now.Sub(m.activityStart)
-		}
-	}
-	return act
-}
-
-// Update handles terminal resize, scrolling, role/model switching, context pill
-// bar controls, sub-agent drawer, inline permission/diff review, @file picker,
-// and prompt input.
-func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+// Update handles messages.
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmds []tea.Cmd
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		m.width = msg.Width
-		m.height = msg.Height
-		m.selection.Clear()
+		m.w, m.h = msg.Width, msg.Height
+		m.tr.Invalidate()
 		m.layout()
-		m.dirty = true
-		m.syncViewport()
-		return m, nil
-
-	case fileIndexReadyMsg:
-		if m.pickerOpen {
-			m.refreshPicker()
-		}
-		return m, nil
-
-	case frameTickMsg:
-		m.tickScheduled = false
-		if m.dirty {
-			m.syncViewport()
-			m.dirty = false
-		}
-		if m.state.Streaming && !m.tickScheduled {
-			m.tickScheduled = true
-			return m, scheduleFrameTick(m.cfg.UI.FPS)
-		}
-		return m, nil
-
-	case activityTickMsg:
-		m.activityTickScheduled = false
-		if m.isActivityActive() {
-			m.spinFrame++
-			m.syncViewport()
-			m.activityTickScheduled = true
-			return m, scheduleActivityTick()
-		}
-		return m, nil
-
-	case eventMsg:
-		m.lastEventAt = time.Now()
-		m.applyEnvelope(msg.env)
-		if m.sub != nil {
-			for i := 0; i < 64; i++ {
-				select {
-				case nextEnv, ok := <-m.sub.Events():
-					if !ok {
-						m.syncViewport()
-						m.dirty = false
-						return m, nil
-					}
-					m.applyEnvelope(nextEnv)
-				default:
-					i = 64
-				}
-			}
-		}
-		if m.isActivityActive() {
-			if m.activityStart.IsZero() {
-				m.activityStart = time.Now()
-			}
+	case bootedMsg:
+		m.booting = false
+		if msg.err != nil {
+			m.bootErr = msg.err
+			m.tr.add(&block{kind: bNotice, level: "error", text: "engine: " + msg.err.Error()})
+			m.tr.add(&block{kind: bNotice, level: "info", text: "fix the engine profile (lostra --check-config) and restart; ctrl+c quits"})
 		} else {
-			m.activityStart = time.Time{}
+			m.ag = msg.ag
+			m.rebuild()
+			r, e := m.ag.Role()
+			m.status.role, m.status.effort = r, e
+			m.status.model = m.ag.Model().ID
+			m.status.pills = len(m.ag.Pills())
+			m.status.session = m.ag.Session().ID
+			m.status.title = m.ag.Session().Meta().Title
+			m.status.engine.Phase = "ready"
+			cmds = append(cmds, m.pollCtx())
 		}
-		m.layout()
-		m.dirty = true
-		cmds := []tea.Cmd{waitForBusEvent(m.sub)}
-		if !m.tickScheduled {
-			m.tickScheduled = true
-			cmds = append(cmds, scheduleFrameTick(m.cfg.UI.FPS))
-		}
-		if m.isActivityActive() && !m.activityTickScheduled {
-			m.activityTickScheduled = true
-			cmds = append(cmds, scheduleActivityTick())
-		}
-		return m, tea.Batch(cmds...)
-
-	case busClosedMsg:
-		m.syncViewport()
-		m.dirty = false
-		return m, nil
-
-	case engineLimitsAppliedMsg:
-		if msg.err != nil {
-			m.setToast("VRAM limits error: " + msg.err.Error())
-		} else if msg.restarted {
-			m.setToast("Applied VRAM limits & restarted UnbiasedStrata")
-		} else {
-			m.setToast("Applied VRAM limits")
-		}
-		m.layout()
-		return m, nil
-
-	case profileAppliedMsg:
-		if msg.err != nil {
-			m.setToast("Profile error: " + msg.err.Error())
-		} else {
-			m.applyLocalProfileUIState(msg.prof)
-			if msg.restarted {
-				m.setToast("Applied profile " + msg.prof.Name + " & restarted engine")
-			} else {
-				m.setToast("Applied profile " + msg.prof.Name)
+		m.refresh()
+	case busMsg:
+		changed := false
+		for _, e := range msg.evs {
+			if m.applyEvent(e, &cmds) {
+				changed = true
 			}
 		}
-		m.layout()
-		return m, nil
-
-	case newSessionMsg:
+		if changed {
+			m.refresh()
+		}
+		cmds = append(cmds, m.waitBus())
+	case ctxMsg:
+		m.status.ctxUsed, m.status.ctxWindow = msg.used, msg.window
+	case cmdDoneMsg:
 		if msg.err != nil {
-			m.setToast("New session failed: " + msg.err.Error())
-		} else if m.sessionIdx != nil {
-			_, _ = m.sessionIdx.Refresh()
+			m.tr.add(&block{kind: bNotice, level: "error", text: msg.err.Error()})
+			m.refresh()
 		}
-		m.layout()
-		return m, nil
-
-	case sessionSwitchedMsg:
+		cmds = append(cmds, m.pollCtx())
+	case sayMsg:
+		m.tr.add(&block{kind: bNotice, level: msg.level, text: msg.text})
+		m.refresh()
+	case tickMsg:
+		cmds = append(cmds, tick())
+		if m.ag != nil && m.ag.Busy() && time.Since(m.lastCtxPoll) > 5*time.Second {
+			cmds = append(cmds, m.pollCtx())
+		}
+	case sessionsMsg:
+		m.mp = picker{items: msg.items}
+	case clipImgMsg:
 		if msg.err != nil {
-			m.setToast("Load session failed: " + msg.err.Error())
-			m.layout()
-			return m, nil
-		}
-		if msg.state != nil {
-			var prevEngine event.EngineStatusPayload
-			if m.state != nil {
-				prevEngine = m.state.Engine
-			}
-			m.state = msg.state.Clone()
-			m.state.Engine = prevEngine
-			m.focusedCardID = ""
-			m.diffReview = nil
-			m.pillSelectedIdx = 0
-			m.pillBarFocused = false
-			m.stagedImages = nil
-			m.cmdHistory = seedCommandHistory(m.state)
-			m.historyIdx = len(m.cmdHistory)
-			m.historyDraft = ""
-			m.autoFollow = true
-			m.cards = newCardRenderer()
-			m.selection.Clear()
-			m.syncViewport()
-		}
-		if m.sessionIdx != nil {
-			_, _ = m.sessionIdx.Refresh()
-		}
-		label := msg.title
-		if label == "" && m.state != nil {
-			label = m.state.SessionID
-		}
-		if label != "" {
-			m.setToast("Loaded session: " + label)
+			m.tr.add(&block{kind: bNotice, level: "warn", text: "paste image: " + msg.err.Error()})
+		} else {
+			m.attachments = append(m.attachments, msg.atts...)
 		}
 		m.layout()
-		return m, nil
-
-	case clipboardCopiedMsg:
-		if msg.err != nil {
-			m.setToast(fmt.Sprintf("Copied %s (%d chars via OSC52)", msg.label, msg.chars))
-		}
-		return m, nil
-
-	case tea.MouseClickMsg:
-		return m.handleMouseClick(msg)
-
-	case tea.MouseMotionMsg:
-		return m.handleMouseMotion(msg)
-
-	case tea.MouseReleaseMsg:
-		return m.handleMouseRelease(msg)
-
 	case tea.MouseWheelMsg:
-		mouse := msg.Mouse()
-		if m.drawerWidth(m.width) > 0 && mouse.X >= m.mainColumnWidth() {
-			var cmd tea.Cmd
-			m.drawerVP, cmd = m.drawerVP.Update(msg)
-			return m, cmd
+		var c tea.Cmd
+		m.vp, c = m.vp.Update(msg)
+		m.follow = m.vp.AtBottom()
+		cmds = append(cmds, c)
+	case tea.PasteMsg:
+		if m.modal == modalNone && len(m.approvals) == 0 {
+			// Terminals paste only text: an image-only clipboard arrives
+			// empty, and copied image files arrive as paths or file:// URIs.
+			if strings.TrimSpace(msg.Content) == "" {
+				cmds = append(cmds, pasteImage(false))
+			} else if atts := pastedMediaFiles(m.opt.Cfg.Workspace, msg.Content); len(atts) > 0 {
+				m.attachments = append(m.attachments, atts...)
+				m.layout()
+			} else {
+				m.in.InsertString(msg.Content)
+				m.layout()
+			}
 		}
-		var cmd tea.Cmd
-		m.viewport, cmd = m.viewport.Update(msg)
-		if mouse.Button == tea.MouseWheelUp {
-			m.autoFollow = false
-		} else if m.viewport.AtBottom() {
-			m.autoFollow = true
-		}
-		return m, cmd
-
 	case tea.KeyPressMsg:
-		if isCtrlShiftC(msg) {
-			if m.selection.HasSelection() {
-				if txt := m.selectedText(); txt != "" {
-					return m, m.copyTextCmd(txt, "selection")
-				}
-			}
-			txt := ExtractLastCopyableText(m.state)
-			if txt == "" {
-				m.setToast("Nothing to copy yet")
-				return m, nil
-			}
-			return m, m.copyTextCmd(txt, "last reply")
+		if c := m.onKey(msg); c != nil {
+			cmds = append(cmds, c)
 		}
-
-		switch msg.String() {
-		case "ctrl+c":
-			if m.selection.HasSelection() {
-				txt := m.selectedText()
-				m.selection.Clear()
-				if txt != "" {
-					return m, m.copyTextCmd(txt, "selection (Ctrl+C again to quit)")
-				}
-				return m, nil
-			}
-			return m, tea.Quit
-
-		case "ctrl+b":
-			m.drawerOpen = !m.drawerOpen
-			m.drawerUserToggled = true
-			m.layout()
-			m.syncViewport()
-			return m, nil
-
-		case "ctrl+v":
-			if m.rt != nil && !m.vramModal.Open && m.cfg.Vision.ClipboardEnabled && clipboard.HasImage() {
-				m.pasteClipboard()
-				return m, nil
-			}
-			if m.vramModal.Open {
-				m.vramModal.Open = false
-			} else {
-				m.openVRAMModal()
-			}
-			m.layout()
-			return m, nil
-
-		case "alt+v":
-			m.pasteClipboard()
-			return m, nil
-
-		case "ctrl+y":
-			if m.selection.HasSelection() {
-				if txt := m.selectedText(); txt != "" {
-					return m, m.copyTextCmd(txt, "selection")
-				}
-			}
-			txt := ExtractLastCopyableText(m.state)
-			if txt == "" {
-				m.setToast("Nothing to copy yet")
-				return m, nil
-			}
-			return m, m.copyTextCmd(txt, "last reply")
-
-		case "f2":
-			m.toggleMouseCapture()
-			return m, nil
-
-		case "f1":
-			m.helpOpen = !m.helpOpen
-			m.layout()
-			return m, nil
-
-		case "ctrl+m":
-			if m.selector.Open {
-				m.selector.Open = false
-			} else {
-				role := m.activeRole()
-				prov, mod, eff := m.activeModelInfo(role)
-				var providers []string
-				if m.rt != nil {
-					providers = m.rt.AvailableProviders()
-				} else {
-					for k := range m.cfg.Providers {
-						providers = append(providers, k)
-					}
-				}
-				m.selector.OpenWith(providers, prov, mod, config.EffortLevel(eff))
-			}
-			m.layout()
-			return m, nil
-
-		case "ctrl+r":
-			if m.switcher.Open {
-				m.switcher.Open = false
-			} else {
-				activeID := ""
-				if m.state != nil {
-					activeID = m.state.SessionID
-				}
-				m.switcher.OpenWithActive(m.sessionIdx, activeID)
-			}
-			m.layout()
-			return m, nil
-
-		case "ctrl+l":
-			if m.profileModal.Open {
-				m.profileModal.Open = false
-			} else {
-				m.openProfileModal()
-			}
-			m.layout()
-			return m, nil
-
-		case "ctrl+p":
-			if len(m.state.ContextPills) > 0 {
-				m.pillBarFocused = !m.pillBarFocused
-				if m.pillSelectedIdx >= len(m.state.ContextPills) {
-					m.pillSelectedIdx = 0
-				}
-			} else {
-				m.pillBarFocused = false
-			}
-			m.layout()
-			return m, nil
-
-		case "ctrl+x":
-			if m.rt != nil {
-				m.rt.CancelAllSubagents()
-			}
-			return m, nil
-
-		case "ctrl+t":
-			m.toggleFocusedCard(state.ItemThought)
-			return m, nil
-
-		case "ctrl+o":
-			m.toggleFocusedCard(state.ItemTool)
-			return m, nil
-
-		case "alt+up":
-			if m.switcher.Open {
-				return m, m.handleSwitcherKey(msg)
-			}
-			m.cycleFocusedCard(-1)
-			return m, nil
-
-		case "alt+down":
-			if m.switcher.Open {
-				return m, m.handleSwitcherKey(msg)
-			}
-			m.cycleFocusedCard(1)
-			return m, nil
-
-		case "pgup", "ctrl+u":
-			if m.switcher.Open {
-				return m, m.handleSwitcherKey(msg)
-			}
-			m.viewport.PageUp()
-			m.autoFollow = false
-			return m, nil
-
-		case "pgdown", "ctrl+d":
-			if m.switcher.Open {
-				return m, m.handleSwitcherKey(msg)
-			}
-			m.viewport.PageDown()
-			if m.viewport.AtBottom() {
-				m.autoFollow = true
-			}
-			return m, nil
-
-		case "alt+pgup", "shift+pgup":
-			if m.drawerWidth(m.width) > 0 {
-				m.drawerVP.PageUp()
-			}
-			return m, nil
-
-		case "alt+pgdown", "shift+pgdown":
-			if m.drawerWidth(m.width) > 0 {
-				m.drawerVP.PageDown()
-			}
-			return m, nil
-
-		case "end", "ctrl+g":
-			m.viewport.GotoBottom()
-			m.autoFollow = true
-			return m, nil
-		}
-
-		if m.helpOpen {
-			switch msg.String() {
-			case "esc", "f1", "enter":
-				m.helpOpen = false
-				m.layout()
-			}
-			return m, nil
-		}
-
-		if m.vramModal.Open {
-			return m.handleVRAMKey(msg)
-		}
-
-		if m.profileModal.Open {
-			return m.handleProfileKey(msg)
-		}
-
-		if m.switcher.Open {
-			return m, m.handleSwitcherKey(msg)
-		}
-
-		if m.selector.Open {
-			m.handleSelectorKey(msg)
-			return m, nil
-		}
-
-		if m.pillBarFocused {
-			if m.handlePillBarKey(msg.String()) {
-				return m, nil
-			}
-		}
-
-		if m.state.PendingPermission != nil {
-			if handled := m.handlePermissionKey(msg.String()); handled {
-				return m, nil
-			}
-		}
-
-		if m.diffReview != nil {
-			if handled := m.handleDiffKey(msg.String()); handled {
-				return m, nil
-			}
-		}
-
-		if len(m.slashMatches) > 0 {
-			switch msg.String() {
-			case "up":
-				m.slashIdx = (m.slashIdx - 1 + len(m.slashMatches)) % len(m.slashMatches)
-				return m, nil
-			case "down":
-				m.slashIdx = (m.slashIdx + 1) % len(m.slashMatches)
-				return m, nil
-			case "tab":
-				if m.slashIdx >= 0 && m.slashIdx < len(m.slashMatches) {
-					m.input.Reset()
-					m.input.InsertString(m.slashMatches[m.slashIdx].Name + " ")
-					m.slashMatches = nil
-					m.slashIdx = 0
-					m.syncStagedImages()
-					m.layout()
-				}
-				return m, nil
-			case "enter":
-				if m.slashIdx >= 0 && m.slashIdx < len(m.slashMatches) && strings.TrimSpace(m.input.Value()) != m.slashMatches[m.slashIdx].Name {
-					m.input.Reset()
-					m.input.InsertString(m.slashMatches[m.slashIdx].Name)
-				}
-				m.slashMatches = nil
-				m.slashIdx = 0
-				cmd := m.submitInput(false)
-				return m, cmd
-			case "esc":
-				m.slashMatches = nil
-				m.slashIdx = 0
-				m.layout()
-				return m, nil
-			}
-		}
-
-		if m.pickerOpen {
-			totalPicker := len(m.pickerSkills) + len(m.pickerMatches)
-			switch msg.String() {
-			case "up":
-				if totalPicker > 0 {
-					m.pickerIdx = (m.pickerIdx - 1 + totalPicker) % totalPicker
-				}
-				return m, nil
-			case "down":
-				if totalPicker > 0 {
-					m.pickerIdx = (m.pickerIdx + 1) % totalPicker
-				}
-				return m, nil
-			case "tab", "enter":
-				if totalPicker > 0 {
-					m.applyPickerSelection()
-				} else {
-					m.pickerOpen = false
-				}
-				m.syncStagedImages()
-				m.layout()
-				return m, nil
-			case "esc":
-				m.pickerOpen = false
-				m.layout()
-				return m, nil
-			}
-		}
-
-		switch msg.String() {
-		case "up":
-			if len(m.cmdHistory) > 0 && (m.historyIdx < len(m.cmdHistory) || m.input.LineCount() <= 1 || m.input.Line() == 0) {
-				if m.historyIdx == len(m.cmdHistory) {
-					m.historyDraft = m.input.Value()
-				}
-				if m.historyIdx > 0 {
-					m.historyIdx--
-				}
-				m.setInputText(m.cmdHistory[m.historyIdx])
-				return m, nil
-			}
-
-		case "down":
-			if m.historyIdx < len(m.cmdHistory) && (m.input.LineCount() <= 1 || m.input.Line() >= m.input.LineCount()-1) {
-				m.historyIdx++
-				if m.historyIdx >= len(m.cmdHistory) {
-					m.historyIdx = len(m.cmdHistory)
-					m.setInputText(m.historyDraft)
-					m.historyDraft = ""
-				} else {
-					m.setInputText(m.cmdHistory[m.historyIdx])
-				}
-				return m, nil
-			}
-
-		case "tab":
-			m.toggleRole()
-			return m, nil
-
-		case "esc":
-			if m.selection.HasSelection() {
-				m.selection.Clear()
-				return m, nil
-			}
-			m.stopAgent()
-			return m, nil
-
-		case "ctrl+enter", "ctrl+j":
-			cmd := m.submitInput(true)
-			return m, cmd
-
-		case "enter":
-			cmd := m.submitInput(false)
-			return m, cmd
-		}
-
-		var cmd tea.Cmd
-		m.input, cmd = m.input.Update(msg)
-		m.refreshPicker()
-		m.refreshSlashPalette()
-		m.syncStagedImages()
-		m.layout()
-		return m, cmd
+	default:
+		var c tea.Cmd
+		m.in, c = m.in.Update(msg)
+		cmds = append(cmds, c)
 	}
-
-	var cmds []tea.Cmd
-	var vpCmd, inCmd tea.Cmd
-	m.viewport, vpCmd = m.viewport.Update(msg)
-	m.input, inCmd = m.input.Update(msg)
-	if vpCmd != nil {
-		cmds = append(cmds, vpCmd)
-	}
-	if inCmd != nil {
-		cmds = append(cmds, inCmd)
+	if m.quitting {
+		return m, tea.Quit
 	}
 	return m, tea.Batch(cmds...)
 }
 
-func (m *Model) resetUIForNewSession() {
-	var prevEngine event.EngineStatusPayload
-	if m.state != nil {
-		prevEngine = m.state.Engine
-	}
-	m.state = state.NewSessionState()
-	m.state.Engine = prevEngine
-	m.state.CWD = m.effectiveCWD()
-	m.focusedCardID = ""
-	m.diffReview = nil
-	m.pillSelectedIdx = 0
-	m.pillBarFocused = false
-	m.stagedImages = nil
-	m.stagedImageCache = make(map[string]StagedImage)
-	m.cmdHistory = nil
-	m.historyIdx = 0
-	m.historyDraft = ""
-	m.autoFollow = true
-	m.cards = newCardRenderer()
-	m.selection.Clear()
-}
-
-func (m *Model) applyEnvelope(env event.Envelope) {
-	if env.Type == event.TypeSessionStarted && env.SessionID != "" && m.state != nil && m.state.SessionID != "" && env.SessionID != m.state.SessionID {
-		m.resetUIForNewSession()
-		m.setToast("New session: " + env.SessionID)
-	}
-	_ = m.state.Apply(env)
-	if env.Type == event.TypeSessionStarted || env.Type == event.TypeSessionTitled {
-		m.syncViewport()
-	}
-	switch env.Type {
-	case event.TypeThoughtDelta, event.TypeThoughtDone:
-		m.ensureFocusedCard(state.ItemThought)
-	case event.TypeToolCall, event.TypeToolOutputDelta, event.TypeToolResult:
-		m.ensureFocusedCard(state.ItemTool)
-	case event.TypeSubagentStarted, event.TypeFileDiff:
-		if m.cfg.UI.AutoExpandDrawer && !m.drawerUserToggled {
-			m.drawerOpen = true
+// applyEvent folds a bus event into UI state.
+func (m *Model) applyEvent(e event.Envelope, cmds *[]tea.Cmd) bool {
+	switch p := e.Typed().(type) {
+	case event.EngineStatusP:
+		if p.Phase != "info" {
+			m.status.engine = p
 		}
-	case event.TypeTurnDone:
-		if p, err := event.DecodePayload[event.TurnDonePayload](env); err == nil && p.FinishReason == "cancelled" {
-			m.diffReview = nil
-			m.setToast("Agent stopped")
+		if m.booting {
+			m.tr.add(&block{kind: bNotice, level: "info", text: engineLine(p)})
+			return true
 		}
-	}
-	if m.state.PendingDiff != nil {
-		if m.diffReview == nil || m.diffReview.DiffID != m.state.PendingDiff.DiffID {
-			m.diffReview = NewDiffReviewState(*m.state.PendingDiff)
+		if p.Phase == string(engine.PhaseFailed) || p.Phase == string(engine.PhaseStopped) || p.Phase == string(engine.PhaseReady) || p.Phase == "info" {
+			m.tr.add(&block{kind: bNotice, level: "info", text: engineLine(p)})
+			return true
 		}
-	} else {
-		m.diffReview = nil
-	}
-	if m.pillSelectedIdx >= len(m.state.ContextPills) {
-		m.pillSelectedIdx = max(0, len(m.state.ContextPills)-1)
-	}
-}
-
-func (m *Model) stopAgent() bool {
-	stoppedRT := false
-	busyUI := m.state != nil && (m.state.Streaming ||
-		len(m.state.QueuedPrompts) > 0 ||
-		m.state.PendingPermission != nil ||
-		m.diffReview != nil ||
-		hasRunningSubagent(m.state))
-	if m.rt != nil {
-		stoppedRT = m.rt.StopAgent()
-	}
-	if !stoppedRT && !busyUI {
 		return false
-	}
-	wasStreaming := m.state != nil && m.state.Streaming
-	if m.state != nil {
-		m.state.PendingPermission = nil
-		m.state.PendingDiff = nil
-		m.state.QueuedPrompts = nil
-		if m.rt == nil {
-			m.state.Streaming = false
-			m.state.ActiveTurnID = ""
-			for i := range m.state.Items {
-				if !m.state.Items[i].Done && (m.state.Items[i].Kind == state.ItemAssistant || m.state.Items[i].Kind == state.ItemThought || m.state.Items[i].Kind == state.ItemTool) {
-					m.state.Items[i].Done = true
-				}
+	case event.TelemetryP:
+		s := p.Snapshot
+		m.status.snap = &s
+		return false
+	case event.ApprovalRequestP:
+		m.approvals = append(m.approvals, newApproval(p))
+		m.layout()
+		return true
+	case event.ApprovalClearedP:
+		for i, a := range m.approvals {
+			if a.req.ID == p.ID {
+				m.approvals = append(m.approvals[:i], m.approvals[i+1:]...)
+				break
 			}
 		}
-	}
-	m.diffReview = nil
-	if m.rt != nil && wasStreaming {
-		m.setToast("Stopping agent...")
-	} else {
-		m.setToast("Agent stopped")
-	}
-	m.layout()
-	m.syncViewport()
-	return true
-}
-
-func (m *Model) toggleRole() {
-	if m.rt != nil {
-		next, err := m.rt.CycleMode(context.Background())
-		if err == nil {
-			_, rc := m.rt.ActiveRole()
-			m.state.ActiveRole = string(next)
-			m.state.ActiveProvider = rc.Provider
-			m.state.ActiveModel = rc.Model
-			m.state.ActiveEffort = string(rc.Effort)
-			m.state.ReadOnly = rc.ReadOnly
+		if m.feedbackFor == p.ID {
+			m.feedbackFor = ""
 		}
-		return
-	}
-	switch m.activeRole() {
-	case config.RoleBuild:
-		m.state.ActiveRole = string(config.RolePlan)
-		m.state.ReadOnly = true
-	case config.RolePlan:
-		m.state.ActiveRole = string(config.RoleYeet)
-		m.state.ReadOnly = false
-	default:
-		m.state.ActiveRole = string(config.RoleBuild)
-		m.state.ReadOnly = false
-	}
-}
-
-func (m *Model) handleSwitcherKey(msg tea.KeyPressMsg) tea.Cmd {
-	key := msg.String()
-	if key != "ctrl+d" {
-		m.switcher.ConfirmDeleteID = ""
-	}
-	switch key {
-	case "esc":
-		m.switcher.Open = false
 		m.layout()
-	case "up":
-		m.switcher.Move(-1)
-	case "down":
-		m.switcher.Move(1)
-	case "pgup", "alt+up":
-		m.switcher.ScrollPreview(-4)
-	case "pgdown", "alt+down":
-		m.switcher.ScrollPreview(4)
-	case "ctrl+e":
-		m.switcher.ToggleShowEmpty(m.sessionIdx)
-		m.layout()
-	case "ctrl+d":
-		_, statusMsg, deleted := m.switcher.RequestDelete(m.sessionIdx)
-		if statusMsg != "" {
-			m.setToast(statusMsg)
+		return true
+	case event.QueueChangedP:
+		m.status.queued, m.status.busy = len(p.Queued), p.Busy
+		return false
+	case event.SessionSwitchedP:
+		m.rebuild()
+		if m.ag != nil {
+			r, ef := m.ag.Role()
+			m.status.role, m.status.effort = r, ef
+			m.status.pills = len(m.ag.Pills())
+			m.status.session = p.ID
+			m.status.title = m.ag.Session().Meta().Title
+			*cmds = append(*cmds, m.pollCtx())
 		}
-		if deleted {
+		return true
+	case event.SettingChangedP:
+		switch p.Key {
+		case "role":
+			m.status.role = p.Value
+		case "effort":
+			m.status.effort = p.Value
+		}
+		return false
+	case event.PillsChangedP:
+		m.status.pills = len(p.Pills)
+		return false
+	case event.TitleSetP:
+		m.status.title = p.Title
+		return false
+	case event.TurnDoneP:
+		*cmds = append(*cmds, m.pollCtx())
+		m.status.prefill = ""
+	case event.PromptProgressP:
+		m.tr.Apply(e)
+		m.status.prefill = m.tr.prefill
+		return false
+	case event.UndoneP:
+		if p.Prompt != "" && strings.TrimSpace(m.in.Value()) == "" {
+			m.in.SetValue(p.Prompt)
 			m.layout()
 		}
-	case "enter":
-		sel, hasSel := m.switcher.Selected()
-		if !hasSel {
-			m.switcher.Open = false
+	}
+	if e.Type == event.Delta {
+		m.status.prefill = ""
+	}
+	return m.tr.Apply(e)
+}
+
+func engineLine(p event.EngineStatusP) string {
+	s := "engine " + p.Phase
+	if p.Percent >= 0 && p.Phase == "loading" {
+		s += fmt.Sprintf(" %.0f%%", p.Percent)
+	}
+	if p.Message != "" {
+		s += ": " + p.Message
+	}
+	return s
+}
+
+// rebuild reloads the transcript from the current session log.
+// loadMedia reads an attachment of the current session for previews.
+func (m *Model) loadMedia(a event.Attachment) ([]byte, error) {
+	if m.ag == nil {
+		return nil, errors.New("no session")
+	}
+	return m.ag.Session().LoadMedia(a)
+}
+
+func (m *Model) rebuild() {
+	m.tr = newTranscript(m.tr.showReason)
+	m.tr.media = m.loadMedia
+	m.approvals = nil
+	if m.ag == nil {
+		return
+	}
+	for _, e := range m.ag.Session().Store.Events() {
+		m.tr.Apply(e)
+	}
+	m.follow = true
+	m.refresh()
+}
+
+// refresh re-renders the transcript into the viewport.
+func (m *Model) refresh() {
+	if m.w == 0 {
+		return
+	}
+	content := m.tr.Render(m.th, m.md, m.w-2)
+	if m.booting {
+		content += "\n\n" + m.th.Dim.Render("starting Basalt…")
+	} else if m.tr.prefill != "" {
+		content += "\n" + m.th.Subtle.Render(m.tr.prefill)
+	}
+	m.vp.SetContent(content)
+	if m.follow {
+		m.vp.GotoBottom()
+	}
+}
+
+func (m *Model) layout() {
+	if m.w == 0 {
+		return
+	}
+	lines := strings.Count(m.in.Value(), "\n") + 1
+	m.in.SetHeight(min(max(1, lines), 8))
+	m.in.SetWidth(m.w - 2)
+	m.vp.SetWidth(m.w)
+	h := m.h - m.chromeHeight()
+	m.vp.SetHeight(max(3, h))
+	m.refresh()
+}
+
+func (m *Model) approvalHeight() int {
+	if len(m.approvals) == 0 {
+		return 0
+	}
+	return min(m.h/2, 26)
+}
+
+func (m *Model) chromeHeight() int {
+	h := m.in.Height() + 2 + 1 // input box borders + status
+	h += len(m.attachPane())
+	if m.comp != nil {
+		h += min(8, len(m.comp.visible())) + 1
+	}
+	if n := m.approvalHeight(); n > 0 {
+		h += n
+	}
+	return h
+}
+
+// --- keys ---
+
+func (m *Model) onKey(k tea.KeyPressMsg) tea.Cmd {
+	key := k.String()
+	// global
+	switch key {
+	case "ctrl+c":
+		return m.ctrlC()
+	}
+	if m.modal != modalNone {
+		return m.modalKey(k)
+	}
+	if len(m.approvals) > 0 && m.feedbackFor == "" {
+		if c, handled := m.approvalKey(k); handled {
+			return c
+		}
+	}
+	if m.comp != nil {
+		switch key {
+		case "up", "ctrl+p":
+			m.comp.move(-1)
+			return nil
+		case "down", "ctrl+n":
+			m.comp.move(1)
+			return nil
+		case "tab", "enter":
+			if it, ok := m.comp.selected(); ok {
+				m.acceptCompletion(it, key == "enter")
+				if key == "enter" && strings.HasPrefix(it.key, "/") {
+					return m.submit()
+				}
+				return nil
+			}
+		case "esc":
+			m.comp = nil
 			m.layout()
 			return nil
 		}
-		if m.rt != nil {
-			rt := m.rt
-			evPath := sel.EventsPath
-			title := sessionDisplayTitle(sel)
-			m.switcher.Open = false
-			m.setToast("Loading session: " + title)
-			m.layout()
-			return func() tea.Msg {
-				st, err := rt.SwitchSession(context.Background(), evPath)
-				if err != nil {
-					return sessionSwitchedMsg{err: err}
-				}
-				if st != nil && st.Title != "" {
-					title = st.Title
-				}
-				return sessionSwitchedMsg{state: st, title: title}
-			}
+	}
+	switch key {
+	case "esc":
+		if m.ag != nil && m.ag.Cancel() {
+			return nil
 		}
-		if m.switcher.Preview != nil {
-			m.state = m.switcher.Preview.Clone()
-			m.cmdHistory = seedCommandHistory(m.state)
-			m.historyIdx = len(m.cmdHistory)
-			m.historyDraft = ""
-			m.autoFollow = true
-			m.selection.Clear()
-			m.syncViewport()
-		}
-		m.switcher.Open = false
+		m.attachments = nil
 		m.layout()
+		return nil
+	case "enter":
+		return m.submit()
 	case "backspace":
-		if len(m.switcher.Query) > 0 {
-			runes := []rune(m.switcher.Query)
-			m.switcher.Query = string(runes[:len(runes)-1])
-			m.switcher.Refresh(m.sessionIdx)
+		if m.in.Value() == "" && len(m.attachments) > 0 {
+			m.attachments = m.attachments[:len(m.attachments)-1]
+			m.layout()
+			return nil
 		}
+	case "alt+enter", "shift+enter", "ctrl+j":
+		m.in.InsertString("\n")
+		m.layout()
+		return nil
+	case "pgup":
+		m.vp.PageUp()
+		m.follow = false
+		return nil
+	case "pgdown":
+		m.vp.PageDown()
+		m.follow = m.vp.AtBottom()
+		return nil
+	case "ctrl+u":
+		m.vp.HalfPageUp()
+		m.follow = false
+		return nil
+	case "ctrl+d":
+		m.vp.HalfPageDown()
+		m.follow = m.vp.AtBottom()
+		return nil
+	case "home":
+		if m.in.Value() == "" {
+			m.vp.GotoTop()
+			m.follow = false
+			return nil
+		}
+	case "end":
+		if m.in.Value() == "" {
+			m.vp.GotoBottom()
+			m.follow = true
+			return nil
+		}
+	case "ctrl+o":
+		m.tr.ToggleExpandLast()
+		m.refresh()
+		return nil
+	case "ctrl+y":
+		m.tr.ToggleReasoning()
+		m.refresh()
+		return nil
+	case "ctrl+t":
+		if m.ag != nil {
+			return m.runAsync(func() error { _, err := m.ag.SetEffort(""); return err })
+		}
+	case "shift+tab":
+		if m.ag != nil {
+			return m.runAsync(func() error { return m.ag.SetRole(nextRole(m.ag)) })
+		}
+	case "ctrl+g":
+		if m.ag != nil {
+			return m.runAsync(func() error { return m.ag.AnswerNow(m.ctx) })
+		}
+	case "ctrl+r":
+		m.openSessions()
+		return m.loadSessions()
+	case "ctrl+p":
+		m.openPills()
+		return nil
+	case "ctrl+e":
+		m.OpenEngine()
+		return nil
+	case "ctrl+v", "alt+v", "ctrl+shift+v":
+		return pasteImage(true)
+	case "up":
+		if m.in.Line() == 0 && len(m.history) > 0 {
+			if m.histIdx == -1 {
+				m.draft = m.in.Value()
+				m.histIdx = len(m.history)
+			}
+			if m.histIdx > 0 {
+				m.histIdx--
+				m.in.SetValue(m.history[m.histIdx])
+				m.layout()
+			}
+			return nil
+		}
+	case "down":
+		if m.histIdx >= 0 && m.in.Line() == m.in.LineCount()-1 {
+			m.histIdx++
+			if m.histIdx >= len(m.history) {
+				m.histIdx = -1
+				m.in.SetValue(m.draft)
+			} else {
+				m.in.SetValue(m.history[m.histIdx])
+			}
+			m.layout()
+			return nil
+		}
+	case "?":
+		if m.in.Value() == "" {
+			m.OpenHelp()
+			return nil
+		}
+	}
+	var c tea.Cmd
+	m.in, c = m.in.Update(k)
+	m.updateCompletion()
+	m.layout()
+	return c
+}
+
+func nextRole(ag *agent.Agent) string {
+	order := []string{"build", "plan", "chat"}
+	cur, _ := ag.Role()
+	for i, r := range order {
+		if r == cur {
+			return order[(i+1)%len(order)]
+		}
+	}
+	return order[0]
+}
+
+func (m *Model) ctrlC() tea.Cmd {
+	if m.modal != modalNone {
+		m.modal = modalNone
+		return nil
+	}
+	if m.ag != nil && m.ag.Cancel() {
+		return nil
+	}
+	if m.in.Value() != "" || len(m.attachments) > 0 {
+		m.in.Reset()
+		m.attachments = nil
+		m.comp = nil
+		m.layout()
+		return nil
+	}
+	if time.Since(m.quitArmed) < 2*time.Second {
+		m.quitting = true
+		return tea.Quit
+	}
+	m.quitArmed = time.Now()
+	m.tr.add(&block{kind: bNotice, level: "info", text: "press ctrl+c again to quit"})
+	m.refresh()
+	return nil
+}
+
+func (m *Model) approvalKey(k tea.KeyPressMsg) (tea.Cmd, bool) {
+	a := m.approvals[0]
+	key := k.String()
+	if a.hunkMode {
+		switch key {
+		case "j", "down":
+			a.cursor = min(a.cursor+1, len(a.req.Hunks)-1)
+		case "k", "up":
+			a.cursor = max(a.cursor-1, 0)
+		case "space", " ":
+			a.accepted[a.cursor] = !a.accepted[a.cursor]
+		case "enter":
+			m.resolve(a, gate.Answer{Allow: true, Hunks: a.accepted})
+		case "esc":
+			a.hunkMode = false
+		default:
+			return nil, true
+		}
+		return nil, true
+	}
+	switch key {
+	case "y":
+		m.resolve(a, gate.Answer{Allow: true})
+	case "a":
+		m.resolve(a, gate.Answer{Allow: true, Always: true})
+	case "n":
+		m.resolve(a, gate.Answer{Allow: false})
+	case "e":
+		m.feedbackFor = a.req.ID
+		m.in.Placeholder = "why deny? (enter sends feedback to the model)"
+	case "h":
+		if len(a.req.Hunks) > 1 {
+			a.hunkMode = true
+		}
+	case "s":
+		a.split = !a.split
+	case "pgdown":
+		a.scroll += 10
+	case "pgup":
+		a.scroll = max(0, a.scroll-10)
+	case "esc":
+		m.resolve(a, gate.Answer{Allow: false, Feedback: "cancelled by user"})
 	default:
-		if msg.Text != "" {
-			m.switcher.Query += msg.Text
-			m.switcher.Refresh(m.sessionIdx)
+		return nil, false
+	}
+	m.layout()
+	return nil, true
+}
+
+func (m *Model) resolve(a *approvalView, ans gate.Answer) {
+	if m.ag != nil {
+		m.ag.Resolve(a.req.ID, ans)
+	}
+	for i, x := range m.approvals {
+		if x == a {
+			m.approvals = append(m.approvals[:i], m.approvals[i+1:]...)
+			break
+		}
+	}
+	m.layout()
+}
+
+func (m *Model) modalKey(k tea.KeyPressMsg) tea.Cmd {
+	key := k.String()
+	if key == "esc" {
+		m.modal = modalNone
+		m.layout()
+		return nil
+	}
+	switch m.modal {
+	case modalHelp:
+		switch key {
+		case "down", "j":
+			m.modalScroll++
+		case "up", "k":
+			m.modalScroll = max(0, m.modalScroll-1)
+		case "pgdown":
+			m.modalScroll += 10
+		case "pgup":
+			m.modalScroll = max(0, m.modalScroll-10)
+		default:
+			m.modal = modalNone
+		}
+	case modalEngine:
+		switch key {
+		case "s":
+			return m.runCommand("/engine sleep")
+		case "w":
+			return m.runCommand("/engine wake")
+		case "r":
+			m.modal = modalNone
+			return m.runCommand("/engine restart")
+		}
+	case modalSessions, modalPills:
+		switch key {
+		case "up", "ctrl+p":
+			m.mp.move(-1)
+		case "down", "ctrl+n":
+			m.mp.move(1)
+		case "enter":
+			it, ok := m.mp.selected()
+			if m.modal == modalSessions && ok {
+				m.modal = modalNone
+				return m.runCommand("/sessions " + it.key)
+			}
+			if m.modal == modalPills {
+				if m.mp.filter != "" && !ok {
+					f := m.mp.filter
+					m.mp.filter = ""
+					return m.runAsync(func() error { return m.ag.Pin(f, false) }, m.reloadPills)
+				}
+				if ok && strings.HasPrefix(it.key, "+") {
+					return m.runAsync(func() error { return m.ag.Pin(strings.TrimPrefix(it.key, "+"), false) }, m.reloadPills)
+				}
+			}
+		case "ctrl+x", "delete":
+			if it, ok := m.mp.selected(); ok {
+				if m.modal == modalPills {
+					return m.runAsync(func() error { return m.ag.Pin(it.key, true) }, m.reloadPills)
+				}
+				if it.key != m.status.session {
+					return m.runAsync(func() error { return m.ag.Sessions().Delete(it.key) }, m.loadSessions())
+				}
+			}
+		case "ctrl+f":
+			if m.modal == modalSessions {
+				m.modal = modalNone
+				return m.runCommand("/fork")
+			}
+		case "backspace":
+			if m.mp.filter != "" {
+				m.mp.filter = m.mp.filter[:len(m.mp.filter)-1]
+				if m.modal == modalPills {
+					m.reloadPills()
+				}
+			}
+		default:
+			if t := k.Text; t != "" {
+				m.mp.filter += t
+				m.mp.cursor = 0
+				if m.modal == modalPills {
+					m.reloadPills()
+				}
+			}
 		}
 	}
 	return nil
 }
 
-func (m *Model) handleSelectorKey(msg tea.KeyPressMsg) {
-	switch msg.String() {
-	case "esc":
-		m.selector.Open = false
-		m.layout()
-	case "up":
-		m.selector.CycleField(-1)
-	case "down":
-		m.selector.CycleField(1)
-	case "left":
-		m.selector.CycleOption(-1)
-	case "right":
-		m.selector.CycleOption(1)
-	case "enter":
-		prov := m.selector.SelectedProvider()
-		mod := strings.TrimSpace(m.selector.Model)
-		eff := m.selector.SelectedEffort()
-		m.selector.Open = false
-		m.layout()
-		if mod != "" {
-			if m.rt != nil {
-				_ = m.rt.HotSwapModelEffort(context.Background(), prov, mod, eff)
+// --- submit & commands ---
+
+func (m *Model) submit() tea.Cmd {
+	text := strings.TrimSpace(m.in.Value())
+	if m.feedbackFor != "" {
+		id := m.feedbackFor
+		m.feedbackFor = ""
+		m.in.Reset()
+		m.in.Placeholder = "Ask lostra…  (/ commands · @ files · ? help)"
+		for _, a := range m.approvals {
+			if a.req.ID == id {
+				m.resolve(a, gate.Answer{Allow: false, Feedback: text})
 			}
-			m.state.ActiveProvider = prov
-			m.state.ActiveModel = mod
-			m.state.ActiveEffort = string(eff)
 		}
-	case "backspace":
-		if m.selector.ActiveField == 1 && len(m.selector.Model) > 0 {
-			runes := []rune(m.selector.Model)
-			m.selector.Model = string(runes[:len(runes)-1])
-		}
-	default:
-		if m.selector.ActiveField == 1 && msg.Text != "" {
-			m.selector.Model += msg.Text
-		}
+		return nil
 	}
-}
-
-func (m *Model) handlePillBarKey(k string) bool {
-	if len(m.state.ContextPills) == 0 {
-		m.pillBarFocused = false
-		return false
+	if text == "" && len(m.attachments) == 0 {
+		return nil
 	}
-	switch k {
-	case "esc":
-		m.pillBarFocused = false
-		return true
-	case "left":
-		m.pillSelectedIdx = (m.pillSelectedIdx - 1 + len(m.state.ContextPills)) % len(m.state.ContextPills)
-		return true
-	case "right":
-		m.pillSelectedIdx = (m.pillSelectedIdx + 1) % len(m.state.ContextPills)
-		return true
-	case "r":
-		pill := m.state.ContextPills[m.pillSelectedIdx]
-		if m.rt != nil {
-			_ = m.rt.RefreshContextPill(context.Background(), pill.ID)
-		}
-		return true
-	case "d", "backspace", "delete":
-		pill := m.state.ContextPills[m.pillSelectedIdx]
-		if m.rt != nil {
-			_ = m.rt.DropContextPill(context.Background(), pill.ID)
-		}
-		m.state.ContextPills = append(m.state.ContextPills[:m.pillSelectedIdx], m.state.ContextPills[m.pillSelectedIdx+1:]...)
-		if len(m.state.ContextPills) == 0 {
-			m.pillBarFocused = false
-			m.pillSelectedIdx = 0
-		} else if m.pillSelectedIdx >= len(m.state.ContextPills) {
-			m.pillSelectedIdx = len(m.state.ContextPills) - 1
-		}
-		return true
-	default:
-		return false
-	}
-}
-
-func (m *Model) handlePermissionKey(k string) bool {
-	req := m.state.PendingPermission
-	if req == nil {
-		return false
-	}
-	var decision string
-	switch k {
-	case "y":
-		decision = "allow_once"
-	case "a":
-		decision = "allow_always"
-	case "n":
-		decision = "deny"
-	default:
-		return false
-	}
-	m.state.PendingPermission = nil
+	m.comp = nil
+	m.pushHistory(text)
+	m.in.Reset()
 	m.layout()
-	if m.rt != nil {
-		rt := m.rt
-		dec := event.PermissionDecisionPayload{
-			RequestID: req.RequestID,
-			CallID:    req.CallID,
-			Decision:  decision,
-		}
-		go rt.ResolvePermission(dec)
+	if commands.IsCommand(text) {
+		return m.runCommand(text)
 	}
-	return true
+	if m.ag == nil {
+		m.tr.add(&block{kind: bNotice, level: "warn", text: "the engine is not ready yet"})
+		m.refresh()
+		return nil
+	}
+	body, atts, err := expandMentions(m.opt.Cfg.Workspace, text)
+	if err != nil {
+		m.tr.add(&block{kind: bNotice, level: "error", text: err.Error()})
+		m.refresh()
+		return nil
+	}
+	atts = append(m.attachments, atts...)
+	m.attachments = nil
+	display := ""
+	if body != text {
+		display = text
+	}
+	if err := m.ag.Submit(body, display, atts); err != nil {
+		m.tr.add(&block{kind: bNotice, level: "error", text: err.Error()})
+		m.refresh()
+	}
+	m.follow = true
+	return nil
 }
 
-func (m *Model) handleDiffKey(k string) bool {
-	if m.diffReview == nil {
-		return false
-	}
-	dr := m.diffReview
-
-	if !dr.HunkMode {
-		switch k {
-		case "y":
-			for i := range dr.Hunks {
-				dr.Decisions[i] = true
-			}
-			res := dr.Finalize()
-			m.finishDiffReview(res)
-			return true
-		case "n":
-			res := dr.Finalize()
-			res.Decision = "rejected"
-			m.finishDiffReview(res)
-			return true
-		case "h":
-			dr.HunkMode = true
-			dr.CurrentHunk = 0
-			m.layout()
-			return true
-		default:
-			return false
+func (m *Model) runCommand(line string) tea.Cmd {
+	if m.ag == nil {
+		if strings.HasPrefix(line, "/quit") || strings.HasPrefix(line, "/exit") || line == "/q" {
+			m.quitting = true
+			return tea.Quit
 		}
+		return func() tea.Msg { return cmdDoneMsg{err: errors.New("the engine is not ready yet")} }
 	}
-
-	switch k {
-	case "y":
-		if res, done := dr.DecideCurrentHunk(true); done {
-			m.finishDiffReview(res)
+	name, args, _ := strings.Cut(strings.TrimPrefix(line, "/"), " ")
+	if uiOnly(name, strings.TrimSpace(args)) {
+		// panels and clipboard: run on the UI goroutine
+		ui := &uiHooks{m: m}
+		env := &commands.Env{Ctx: m.ctx, Agent: m.ag, Engine: m.opt.Engine, UI: ui, Say: func(l, t string) {
+			m.tr.add(&block{kind: bNotice, level: l, text: t})
+		}}
+		err := commands.Run(env, line)
+		m.refresh()
+		cmds := ui.cmds
+		if err != nil {
+			cmds = append(cmds, func() tea.Msg { return cmdDoneMsg{err: err} })
 		}
-		return true
-	case "n":
-		if res, done := dr.DecideCurrentHunk(false); done {
-			m.finishDiffReview(res)
+		if m.quitting {
+			return tea.Quit
 		}
-		return true
-	case "left":
-		if dr.CurrentHunk > 0 {
-			dr.CurrentHunk--
-		}
-		return true
-	case "right":
-		if dr.CurrentHunk+1 < len(dr.Hunks) {
-			dr.CurrentHunk++
-		}
-		return true
-	case "esc":
-		dr.HunkMode = false
-		m.layout()
-		return true
-	default:
-		return false
+		return tea.Batch(cmds...)
 	}
-}
-
-func (m *Model) finishDiffReview(res tools.DiffReviewResult) {
-	if m.diffReview == nil {
-		return
-	}
-	diffID := m.diffReview.DiffID
-	path := m.diffReview.Path
-	m.diffReview = nil
-	m.state.PendingDiff = nil
-	m.layout()
-	if m.rt != nil {
-		rt := m.rt
-		go rt.ResolveDiff(diffID, path, res)
-	}
-}
-
-func (m *Model) setToast(msg string) {
-	m.toast = msg
-	m.toastUntil = time.Now().Add(4 * time.Second)
-}
-
-func (m *Model) defaultProviderName() string {
-	if m.state.ActiveProvider != "" {
-		return m.state.ActiveProvider
-	}
-	if rc, ok := m.cfg.Roles[config.RoleName(m.state.ActiveRole)]; ok && rc.Provider != "" {
-		return rc.Provider
-	}
-	if rc, ok := m.cfg.Roles[config.RoleBuild]; ok && rc.Provider != "" {
-		return rc.Provider
-	}
-	return config.DefaultProviderName
-}
-
-func (m *Model) openVRAMModal() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	var (
-		gpu    engine.GPUInfo
-		ram    engine.RAMInfo
-		limits = config.DefaultResourceLimits()
-	)
-	if m.rt != nil {
-		gpu, ram, limits = m.rt.HardwareSnapshot(ctx)
-	} else {
-		gpu, _ = engine.DefaultProber{}.ProbeGPU(ctx)
-		ram, _ = engine.DefaultProber{}.ProbeRAM(ctx)
-		provName := m.defaultProviderName()
-		if p, ok := m.cfg.Providers[provName]; ok && p.Strata != nil {
-			limits = p.Strata.Limits
-		} else if p, ok := m.cfg.Providers[config.DefaultProviderName]; ok && p.Strata != nil {
-			limits = p.Strata.Limits
-		}
-	}
-	modelDir := ""
-	provName := m.defaultProviderName()
-	if p, ok := m.cfg.Providers[provName]; ok && p.Strata != nil {
-		modelDir = p.Strata.ModelStoreDir
-	} else if p, ok := m.cfg.Providers[config.DefaultProviderName]; ok && p.Strata != nil {
-		modelDir = p.Strata.ModelStoreDir
-	}
-	m.vramModal.OpenWith(gpu, ram, limits, modelDir)
-}
-
-func (m *Model) openProfileModal() {
-	var profiles []config.Profile
-	if m.rt != nil {
-		profiles, _ = m.rt.AvailableProfiles()
-	} else {
-		profiles, _ = config.DiscoverProfilesWithStores(m.effectiveCWD(), m.cfg.ModelStores)
-	}
-	m.profileModal.OpenWith(profiles, m.cfg.ActiveProfile)
-}
-
-func (m Model) handleProfileKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "esc", "ctrl+l":
-		m.profileModal.Open = false
-		m.layout()
-		return m, nil
-	case "up":
-		m.profileModal.Move(-1)
-		return m, nil
-	case "down":
-		m.profileModal.Move(1)
-		return m, nil
-	case "v":
-		prof, ok := m.profileModal.Selected()
-		m.profileModal.Open = false
-		m.openVRAMModal()
-		if ok && prof.Limits != nil {
-			m.vramModal.Limits = *prof.Limits
-			m.vramModal.RecomputePreview()
-		}
-		m.layout()
-		return m, nil
-	case "enter", "r", "s":
-		prof, ok := m.profileModal.Selected()
-		if !ok {
-			m.profileModal.Open = false
-			m.layout()
-			return m, nil
-		}
-		restart := msg.String() == "r" || msg.String() == "s"
-		m.profileModal.Open = false
-		m.layout()
-		if m.rt == nil {
-			_ = config.ApplyProfile(&m.cfg, prof)
-			m.applyLocalProfileUIState(prof)
-			m.setToast("Applied profile " + prof.Name)
-			return m, nil
-		}
-		rt := m.rt
-		if restart {
-			m.setToast("Starting " + prof.Name + "...")
-		} else {
-			m.setToast("Applied profile " + prof.Name + "...")
-		}
-		return m, func() tea.Msg {
-			applied, err := rt.ApplyProfile(context.Background(), prof.Name, restart)
-			if err == nil {
-				_ = config.SaveActiveProfileName(config.DefaultUserConfigPath(), applied.Name)
-			}
-			return profileAppliedMsg{prof: applied, restarted: restart, err: err}
-		}
-	}
-	return m, nil
-}
-
-func (m *Model) applyLocalProfileUIState(prof config.Profile) {
-	m.cfg.ActiveProfile = prof.Name
-	if prof.Limits != nil {
-		provName := prof.Engine.Provider
-		if provName == "" {
-			provName = m.defaultProviderName()
-		}
-		if p, ok := m.cfg.Providers[provName]; ok && p.Strata != nil {
-			sc := *p.Strata
-			sc.Limits = *prof.Limits
-			p.Strata = &sc
-			m.cfg.Providers[provName] = p
-		}
-	}
-	if prof.Engine.Provider != "" {
-		m.state.ActiveProvider = prof.Engine.Provider
-	}
-	if prof.Engine.Model != "" {
-		m.state.ActiveModel = prof.Engine.Model
-	}
-	if prof.Generation.DefaultMode != "" {
-		m.state.ActiveRole = string(prof.Generation.DefaultMode)
-		m.state.ReadOnly = prof.Generation.DefaultMode == config.RolePlan || prof.Generation.DefaultMode == config.RoleExplore
-	}
-	if prof.Generation.Effort != "" {
-		m.state.ActiveEffort = string(prof.Generation.Effort)
-	}
-	if prof.UI != nil && prof.UI.Theme != "" {
-		next := ThemeByName(prof.UI.Theme)
-		m.theme = next
-		m.cfg.UI.Theme = next.Name
-		applyInputTheme(&m.input, next)
-		m.cards = newCardRenderer()
-		m.syncViewport()
-	}
-}
-
-func (m Model) handleVRAMKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "esc", "ctrl+v":
-		m.vramModal.Open = false
-		m.layout()
-		return m, nil
-	case "up":
-		m.vramModal.MoveRow(-1)
-		return m, nil
-	case "down":
-		m.vramModal.MoveRow(1)
-		return m, nil
-	case "left":
-		m.vramModal.Adjust(-1)
-		return m, nil
-	case "right":
-		m.vramModal.Adjust(1)
-		return m, nil
-	case "s":
-		prov := m.defaultProviderName()
-		if err := config.SaveProviderLimits(config.DefaultUserConfigPath(), prov, m.vramModal.Limits); err != nil {
-			m.setToast("Save failed: " + err.Error())
-		} else {
-			m.setToast("Saved VRAM limits to " + config.DefaultUserConfigPath())
-		}
-		return m, nil
-	case "enter":
-		limits := m.vramModal.Limits
-		m.vramModal.Open = false
-		m.layout()
-		if m.rt == nil {
-			m.setToast("Limits previewed (no runtime attached)")
-			return m, nil
-		}
-		rt := m.rt
-		m.setToast("Applying VRAM limits & restarting engine...")
-		return m, func() tea.Msg {
-			_, err := rt.UpdateResourceLimits(context.Background(), limits, true)
-			return engineLimitsAppliedMsg{err: err, restarted: true}
-		}
-	}
-	return m, nil
-}
-
-func (m *Model) refreshSlashPalette() {
-	val := m.input.Value()
-	if strings.Contains(val, "\n") {
-		m.slashMatches = nil
-		m.slashIdx = 0
-		return
-	}
-	m.slashMatches = MatchSlashCommands(val)
-	if m.slashIdx >= len(m.slashMatches) {
-		m.slashIdx = max(0, len(m.slashMatches)-1)
-	}
-}
-
-func (m *Model) submitInput(steer bool) tea.Cmd {
-	raw := strings.TrimSpace(m.input.Value())
-	if raw == "" {
-		return nil
-	}
-	m.recordHistory(raw)
-	m.slashMatches = nil
-	m.slashIdx = 0
-
-	switch raw {
-	case "/sessions":
-		m.input.Reset()
-		m.stagedImages = nil
-		activeID := ""
-		if m.state != nil {
-			activeID = m.state.SessionID
-		}
-		m.switcher.OpenWithActive(m.sessionIdx, activeID)
-		m.layout()
-		return nil
-	case "/vram", "/limits":
-		m.input.Reset()
-		m.stagedImages = nil
-		m.openVRAMModal()
-		m.layout()
-		return nil
-	case "/profile":
-		m.input.Reset()
-		m.stagedImages = nil
-		m.openProfileModal()
-		m.layout()
-		return nil
-	case "/help":
-		m.input.Reset()
-		m.stagedImages = nil
-		m.helpOpen = true
-		m.layout()
-		return nil
-	case "/model":
-		m.input.Reset()
-		m.stagedImages = nil
-		role := m.activeRole()
-		prov, mod, eff := m.activeModelInfo(role)
-		var providers []string
-		if m.rt != nil {
-			providers = m.rt.AvailableProviders()
-		}
-		m.selector.OpenWith(providers, prov, mod, config.EffortLevel(eff))
-		m.layout()
-		return nil
-	case "/role":
-		m.input.Reset()
-		m.stagedImages = nil
-		m.toggleRole()
-		m.layout()
-		return nil
-	case "/new":
-		m.input.Reset()
-		m.stagedImages = nil
-		m.pickerOpen = false
-		m.pickerSkills = nil
-		m.pickerMatches = nil
-		if m.rt == nil {
-			var role, prov, mod, eff string
-			var readOnly bool
-			if m.state != nil {
-				role = m.state.ActiveRole
-				prov = m.state.ActiveProvider
-				mod = m.state.ActiveModel
-				eff = m.state.ActiveEffort
-				readOnly = m.state.ReadOnly
-			}
-			m.resetUIForNewSession()
-			m.state.SessionID = event.NewID("ses")
-			m.state.ActiveRole = role
-			m.state.ActiveProvider = prov
-			m.state.ActiveModel = mod
-			m.state.ActiveEffort = eff
-			m.state.ReadOnly = readOnly
-			m.setToast("New session: " + m.state.SessionID)
-			m.syncViewport()
-			m.layout()
-			return nil
-		}
-		rt := m.rt
-		m.setToast("Starting new session...")
-		m.layout()
-		return func() tea.Msg {
-			id, err := rt.NewSession(context.Background())
-			return newSessionMsg{sessionID: id, err: err}
-		}
-	case "/clear":
-		m.input.Reset()
-		m.stagedImages = nil
-		m.state.Items = nil
-		m.focusedCardID = ""
-		m.selection.Clear()
-		m.syncViewport()
-		m.layout()
-		return nil
-	case "/copy":
-		m.input.Reset()
-		m.stagedImages = nil
-		m.layout()
-		if m.selection.HasSelection() {
-			if txt := m.selectedText(); txt != "" {
-				return m.copyTextCmd(txt, "selection")
-			}
-		}
-		txt := ExtractLastCopyableText(m.state)
-		if txt == "" {
-			m.setToast("Nothing to copy yet")
-			return nil
-		}
-		return m.copyTextCmd(txt, "last reply")
-	case "/mouse":
-		m.input.Reset()
-		m.stagedImages = nil
-		m.toggleMouseCapture()
-		m.layout()
-		return nil
-	case "/paste":
-		m.input.Reset()
-		m.stagedImages = nil
-		m.pasteClipboard()
-		return nil
-	case "/stop":
-		m.input.Reset()
-		m.stagedImages = nil
-		if !m.stopAgent() {
-			m.setToast("No active agent run to stop")
-			m.layout()
-		}
-		return nil
-	}
-
-	if raw == "/theme" || strings.HasPrefix(raw, "/theme ") {
-		arg := strings.TrimSpace(strings.TrimPrefix(raw, "/theme"))
-		m.input.Reset()
-		m.stagedImages = nil
-		var next Theme
-		if arg == "" {
-			next = NextTheme(m.theme.Name)
-		} else {
-			next = ThemeByName(arg)
-		}
-		m.theme = next
-		m.cfg.UI.Theme = next.Name
-		applyInputTheme(&m.input, next)
-		m.cards = newCardRenderer()
-		m.syncViewport()
-		m.layout()
-		if err := config.SaveUITheme(config.DefaultUserConfigPath(), next.Name); err != nil {
-			m.setToast("Theme: " + next.Name + " (save err)")
-		} else {
-			m.setToast("Theme: " + next.Name)
-		}
-		return nil
-	}
-
-	pinned := extractMentions(raw)
-	m.input.Reset()
-	m.stagedImages = nil
-	m.pickerOpen = false
-	m.pickerSkills = nil
-	m.pickerMatches = nil
-	m.autoFollow = true
-	m.layout()
-
-	if m.rt == nil {
-		return nil
-	}
-	rt := m.rt
+	ag, eng, ctx := m.ag, m.opt.Engine, m.ctx
+	ui := &uiHooks{m: m, async: true}
 	return func() tea.Msg {
-		if steer {
-			_ = rt.SteerPrompt(context.Background(), raw, pinned)
-		} else {
-			_ = rt.SubmitPrompt(context.Background(), raw, pinned)
-		}
-		return nil
+		env := &commands.Env{Ctx: ctx, Agent: ag, Engine: eng, UI: ui, Say: func(l, t string) { ag.Notice(l, t) }}
+		return cmdDoneMsg{err: commands.Run(env, line)}
 	}
 }
 
-func extractMentions(text string) []string {
-	matches := mentionRegexp.FindAllStringSubmatch(text, -1)
-	if len(matches) == 0 {
+func uiOnly(name, args string) bool {
+	switch name {
+	case "help", "?", "quit", "exit", "q", "copy":
+		return true
+	case "sessions", "resume", "pin", "engine":
+		return args == ""
+	}
+	return false
+}
+
+// runAsync runs fn off the UI goroutine; extra cmds run after it.
+func (m *Model) runAsync(fn func() error, after ...any) tea.Cmd {
+	cmds := []tea.Cmd{func() tea.Msg { return cmdDoneMsg{err: fn()} }}
+	for _, a := range after {
+		switch x := a.(type) {
+		case tea.Cmd:
+			cmds = append(cmds, x)
+		case func():
+			cmds = append(cmds, func() tea.Msg { time.Sleep(50 * time.Millisecond); x(); return nil })
+		}
+	}
+	return tea.Sequence(cmds...)
+}
+
+// uiHooks implements commands.UI.
+type uiHooks struct {
+	m     *Model
+	async bool
+	cmds  []tea.Cmd
+}
+
+func (u *uiHooks) OpenSessions() {
+	u.m.openSessions()
+	u.cmds = append(u.cmds, u.m.loadSessions())
+}
+func (u *uiHooks) OpenPills()  { u.m.openPills() }
+func (u *uiHooks) OpenHelp()   { u.m.OpenHelp() }
+func (u *uiHooks) OpenEngine() { u.m.OpenEngine() }
+func (u *uiHooks) SetInput(text string) {
+	if !u.async {
+		u.m.in.SetValue(text)
+	}
+}
+func (u *uiHooks) Copy(text string) error {
+	u.cmds = append(u.cmds, tea.SetClipboard(text))
+	return nil
+}
+func (u *uiHooks) Quit() { u.m.quitting = true }
+
+func (m *Model) openSessions() {
+	m.modal = modalSessions
+	m.mp = picker{}
+}
+
+func (m *Model) loadSessions() tea.Cmd {
+	ag := m.ag
+	cur := m.status.session
+	if ag == nil {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(matches))
+	return func() tea.Msg {
+		metas, err := ag.Sessions().List()
+		if err != nil {
+			return sayMsg{"error", err.Error()}
+		}
+		return sessionsMsg{items: sessionItems(metas, cur)}
+	}
+}
+
+func (m *Model) openPills() {
+	m.modal = modalPills
+	m.mp = picker{}
+	m.reloadPills()
+}
+
+func (m *Model) reloadPills() {
+	if m.ag == nil {
+		return
+	}
+	var items []pickItem
+	for _, p := range m.ag.Pills() {
+		items = append(items, pickItem{key: p, label: p, detail: "pinned · ctrl+x unpin"})
+	}
+	if m.mp.filter != "" {
+		for _, c := range fileCompletions(m.opt.Cfg.Workspace, m.mp.filter, 10) {
+			if !strings.HasSuffix(c.key, "/") {
+				items = append(items, pickItem{key: "+" + c.key, label: c.key, detail: "enter to pin"})
+			}
+		}
+	}
+	m.mp.items = items
+}
+
+// OpenHelp shows the help panel.
+func (m *Model) OpenHelp() { m.modal = modalHelp; m.modalScroll = 0 }
+
+// OpenEngine shows the engine panel.
+func (m *Model) OpenEngine() {
+	m.modal = modalEngine
+	if m.opt.Engine != nil {
+		m.engineLog = m.opt.Engine.LogTail(40)
+	}
+}
+
+// --- completion ---
+
+func (m *Model) updateCompletion() {
+	v := m.in.Value()
+	m.comp = nil
+	if strings.HasPrefix(v, "/") && !strings.Contains(v, " ") && !strings.Contains(v, "\n") {
+		var items []pickItem
+		for _, c := range commands.Complete(v) {
+			items = append(items, pickItem{key: "/" + c.Name, label: "/" + c.Name + " " + c.Args, detail: c.Help})
+		}
+		if len(items) > 0 && !(len(items) == 1 && items[0].key == v) {
+			m.comp = &picker{items: items}
+			m.compStart = 0
+		}
+		return
+	}
+	// @ mention at the end of the input
+	i := strings.LastIndexAny(v, " \n\t")
+	word := v[i+1:]
+	if strings.HasPrefix(word, "@") {
+		items := fileCompletions(m.opt.Cfg.Workspace, word[1:], 50)
+		if len(items) > 0 {
+			m.comp = &picker{items: items}
+			m.compStart = i + 1
+		}
+	}
+}
+
+func (m *Model) acceptCompletion(it pickItem, enter bool) {
+	v := m.in.Value()
+	if strings.HasPrefix(it.key, "/") {
+		m.in.SetValue(it.key + " ")
+		if enter {
+			m.in.SetValue(it.key)
+		}
+	} else {
+		m.in.SetValue(v[:m.compStart] + "@" + it.key)
+		if !strings.HasSuffix(it.key, "/") {
+			m.in.InsertString(" ")
+		}
+	}
+	m.in.CursorEnd()
+	m.updateCompletion()
+	m.layout()
+}
+
+// --- history ---
+
+func historyPath() string {
+	return filepath.Join(config.DefaultDirs().State, "history")
+}
+
+func loadHistory() []string {
+	b, err := os.ReadFile(historyPath())
+	if err != nil {
+		return nil
+	}
 	var out []string
-	for _, match := range matches {
-		if len(match) < 2 {
-			continue
+	for _, l := range strings.Split(string(b), "\x1e") {
+		if l = strings.TrimSpace(l); l != "" {
+			out = append(out, l)
 		}
-		p := match[1]
-		if _, ok := seen[p]; !ok {
-			seen[p] = struct{}{}
-			out = append(out, p)
-		}
+	}
+	if len(out) > 500 {
+		out = out[len(out)-500:]
 	}
 	return out
 }
 
-func (m *Model) effectiveCWD() string {
-	if strings.TrimSpace(m.cwd) != "" {
-		return m.cwd
+func (m *Model) pushHistory(s string) {
+	m.histIdx = -1
+	if s == "" || (len(m.history) > 0 && m.history[len(m.history)-1] == s) {
+		return
 	}
-	if m.state != nil && strings.TrimSpace(m.state.CWD) != "" {
-		return m.state.CWD
+	m.history = append(m.history, s)
+	_ = os.MkdirAll(filepath.Dir(historyPath()), 0o700)
+	if f, err := os.OpenFile(historyPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+		f.WriteString(s + "\x1e")
+		f.Close()
 	}
-	return "."
 }
 
-func (m *Model) pasteClipboard() {
-	if m.cfg.Vision.ClipboardEnabled && clipboard.HasImage() {
-		saveDir := filepath.Join(m.effectiveCWD(), ".lostra", "clipboard")
-		saved, _, err := clipboard.ReadImageWithCodec(saveDir, m.sessionCodec)
+// --- mentions & media ---
+
+// expandMentions turns @path tokens for media files into attachments; text
+// file mentions stay in the prompt for the model to read.
+func expandMentions(ws, text string) (string, []agent.Attachment, error) {
+	var atts []agent.Attachment
+	fields := strings.Fields(text)
+	body := text
+	for _, f := range fields {
+		if !strings.HasPrefix(f, "@") || len(f) < 2 {
+			continue
+		}
+		p := strings.TrimRight(f[1:], ",.;:)")
+		mime := mediaMIME(p)
+		if mime == "" {
+			continue
+		}
+		abs := p
+		if !filepath.IsAbs(abs) {
+			abs = filepath.Join(ws, p)
+		}
+		data, err := os.ReadFile(abs)
 		if err != nil {
-			m.setToast("Clipboard image error: " + err.Error())
-			m.layout()
-			return
+			return "", nil, fmt.Errorf("attach %s: %w", p, err)
 		}
-		ref := saved
-		if absRoot, aErr := filepath.Abs(m.effectiveCWD()); aErr == nil {
-			if rel, rErr := filepath.Rel(absRoot, saved); rErr == nil && !strings.HasPrefix(rel, "..") {
-				ref = filepath.ToSlash(rel)
-			}
+		if len(data) > 64<<20 {
+			return "", nil, fmt.Errorf("attach %s: larger than 64 MiB", p)
 		}
-		m.input.InsertString("@" + ref + " ")
-		m.syncStagedImages()
-		m.setToast("Attached clipboard image: " + filepath.Base(saved))
-		m.layout()
-		return
+		atts = append(atts, agent.Attachment{Name: filepath.Base(p), MIME: mime, Data: data})
+		body = strings.Replace(body, f, "["+filepath.Base(p)+"]", 1)
 	}
-	txt, err := clipboard.ReadText()
-	if err != nil || txt == "" {
-		m.setToast("Clipboard empty")
-		m.layout()
-		return
-	}
-	m.input.InsertString(txt)
-	m.syncStagedImages()
-	m.setToast("Pasted clipboard text")
-	m.layout()
+	return body, atts, nil
 }
 
-func seedCommandHistory(st *state.SessionState) []string {
-	if st == nil {
-		return nil
+// clipboard image types in order of preference.
+var clipImageTypes = []string{"image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"}
+
+// pasteImage reads an image from the system clipboard (wl-paste or xclip).
+// When explicit is false (an empty terminal paste) a clipboard without an
+// image is ignored silently.
+func pasteImage(explicit bool) tea.Cmd {
+	return func() tea.Msg {
+		data, mime, err := readClipboardImage()
+		if err != nil {
+			if !explicit && errors.Is(err, errNoClipImage) {
+				return nil
+			}
+			return clipImgMsg{err: err}
+		}
+		ext := map[string]string{"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif", "image/bmp": ".bmp"}[mime]
+		return clipImgMsg{atts: []agent.Attachment{{Name: "clipboard-" + time.Now().Format("150405") + ext, MIME: mime, Data: data}}}
 	}
-	var out []string
-	for _, it := range st.Items {
-		if it.Kind != state.ItemUser {
+}
+
+var errNoClipImage = errors.New("no image on the clipboard")
+
+func readClipboardImage() ([]byte, string, error) {
+	wayland := os.Getenv("WAYLAND_DISPLAY") != ""
+	var list *exec.Cmd
+	if wayland {
+		list = exec.Command("wl-paste", "--list-types")
+	} else {
+		list = exec.Command("xclip", "-selection", "clipboard", "-t", "TARGETS", "-o")
+	}
+	out, err := list.Output()
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			if wayland {
+				return nil, "", errors.New("wl-paste not found (install wl-clipboard)")
+			}
+			return nil, "", errors.New("xclip not found (install xclip)")
+		}
+		return nil, "", errNoClipImage // empty clipboard
+	}
+	types := map[string]bool{}
+	for _, t := range strings.Fields(string(out)) {
+		types[t] = true
+	}
+	for _, t := range clipImageTypes {
+		if !types[t] {
 			continue
 		}
-		t := strings.TrimSpace(it.Text)
-		if t == "" {
-			continue
-		}
-		if len(out) == 0 || out[len(out)-1] != t {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
-func (m *Model) recordHistory(cmd string) {
-	cmd = strings.TrimSpace(cmd)
-	if cmd == "" {
-		return
-	}
-	if len(m.cmdHistory) == 0 || m.cmdHistory[len(m.cmdHistory)-1] != cmd {
-		m.cmdHistory = append(m.cmdHistory, cmd)
-	}
-	m.historyIdx = len(m.cmdHistory)
-	m.historyDraft = ""
-}
-
-func (m *Model) setInputText(txt string) {
-	m.input.Reset()
-	if txt != "" {
-		m.input.InsertString(txt)
-	}
-	m.slashMatches = nil
-	m.slashIdx = 0
-	m.pickerOpen = false
-	m.pickerSkills = nil
-	m.pickerMatches = nil
-	m.pickerIdx = 0
-	m.syncStagedImages()
-	m.layout()
-}
-
-func (m *Model) syncStagedImages() {
-	refs := ExtractStagedImageRefs(m.input.Value())
-	if len(refs) == 0 {
-		m.stagedImages = nil
-		return
-	}
-	if m.stagedImageCache == nil {
-		m.stagedImageCache = make(map[string]StagedImage)
-	}
-	cwd := m.effectiveCWD()
-	var staged []StagedImage
-	for _, ref := range refs {
-		cacheKey := cwd + "|" + ref
-		if cached, ok := m.stagedImageCache[cacheKey]; ok {
-			staged = append(staged, cached)
-			continue
-		}
-		if img, ok := LoadStagedImageWithCodec(cwd, ref, m.sessionCodec); ok {
-			m.stagedImageCache[cacheKey] = img
-			staged = append(staged, img)
-		}
-	}
-	m.stagedImages = staged
-}
-
-func (m *Model) refreshPicker() {
-	query, ok := m.activeMentionQuery()
-	if !ok {
-		m.pickerOpen = false
-		m.pickerQuery = ""
-		m.pickerSkills = nil
-		m.pickerMatches = nil
-		m.pickerIdx = 0
-		return
-	}
-	m.pickerQuery = query
-	m.pickerSkills = skills.Match(m.effectiveCWD(), query, 4)
-	if m.indexer != nil {
-		m.pickerMatches = m.indexer.Match(query, 6)
-	} else {
-		m.pickerMatches = nil
-	}
-	total := len(m.pickerSkills) + len(m.pickerMatches)
-	m.pickerOpen = total > 0 || m.indexer != nil
-	if m.pickerIdx >= total {
-		m.pickerIdx = max(0, total-1)
-	}
-}
-
-func (m Model) activeMentionQuery() (string, bool) {
-	lines := strings.Split(m.input.Value(), "\n")
-	row := m.input.Line()
-	if row < 0 || row >= len(lines) {
-		return "", false
-	}
-	li := m.input.LineInfo()
-	col := li.StartColumn + li.ColumnOffset
-	runes := []rune(lines[row])
-	if col > len(runes) {
-		col = len(runes)
-	}
-	if col == 0 {
-		return "", false
-	}
-	i := col - 1
-	for i >= 0 {
-		r := runes[i]
-		if r == '@' {
-			if i == 0 || runes[i-1] == ' ' || runes[i-1] == '\t' {
-				return string(runes[i+1 : col]), true
-			}
-			return "", false
-		}
-		if r == ' ' || r == '\t' {
-			return "", false
-		}
-		i--
-	}
-	return "", false
-}
-
-func (m *Model) applyPickerSelection() {
-	total := len(m.pickerSkills) + len(m.pickerMatches)
-	if m.pickerIdx < 0 || m.pickerIdx >= total {
-		m.pickerOpen = false
-		return
-	}
-	var selected string
-	if m.pickerIdx < len(m.pickerSkills) {
-		selected = m.pickerSkills[m.pickerIdx].Name
-	} else {
-		selected = m.pickerMatches[m.pickerIdx-len(m.pickerSkills)].Path
-	}
-	delCount := len([]rune(m.pickerQuery)) + 1
-	for i := 0; i < delCount; i++ {
-		m.input, _ = m.input.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
-	}
-	m.input.InsertString("@" + selected + " ")
-	m.pickerOpen = false
-	m.pickerQuery = ""
-	m.pickerSkills = nil
-	m.pickerMatches = nil
-	m.pickerIdx = 0
-}
-
-func (m *Model) ensureFocusedCard(kind state.ItemKind) {
-	for i := len(m.state.Items) - 1; i >= 0; i-- {
-		if m.state.Items[i].Kind == kind {
-			m.focusedCardID = m.state.Items[i].ID
-			return
-		}
-	}
-}
-
-func (m *Model) toggleFocusedCard(kind state.ItemKind) {
-	var indices []int
-	for i := range m.state.Items {
-		if m.state.Items[i].Kind == kind {
-			indices = append(indices, i)
-		}
-	}
-	if len(indices) == 0 {
-		return
-	}
-	target := indices[len(indices)-1]
-	if m.focusedCardID != "" {
-		for _, idx := range indices {
-			if m.state.Items[idx].ID == m.focusedCardID {
-				target = idx
-				break
-			}
-		}
-	} else {
-		m.focusedCardID = m.state.Items[target].ID
-	}
-	m.state.Items[target].Collapsed = !m.state.Items[target].Collapsed
-	m.syncViewport()
-}
-
-func (m *Model) cycleFocusedCard(delta int) {
-	var ids []string
-	for _, item := range m.state.Items {
-		if item.Kind == state.ItemThought || item.Kind == state.ItemTool {
-			ids = append(ids, item.ID)
-		}
-	}
-	if len(ids) == 0 {
-		return
-	}
-	cur := len(ids) - 1
-	for i, id := range ids {
-		if id == m.focusedCardID {
-			cur = i
-			break
-		}
-	}
-	next := (cur + delta + len(ids)) % len(ids)
-	m.focusedCardID = ids[next]
-	m.syncViewport()
-}
-
-func (m Model) drawerWidth(totalW int) int {
-	w := max(30, totalW)
-	if !m.drawerOpen || w < 88 {
-		return 0
-	}
-	return clampInt(w/3, 32, 42)
-}
-
-func (m Model) mainColumnWidth() int {
-	w := max(30, m.width)
-	return w - m.drawerWidth(w)
-}
-
-func (m *Model) layout() {
-	w := m.mainColumnWidth()
-	h := max(10, m.height)
-
-	inputHeight := clampInt(m.input.LineCount()+1, 3, 6)
-	m.input.SetWidth(max(20, w-3))
-	m.input.SetHeight(inputHeight)
-
-	extraHeight := 1 // Context Pill Bar
-	if strips := RenderSubagentStrips(m.state.SubAgents, w, m.theme); strips != "" {
-		extraHeight += lipgloss.Height(strips)
-	}
-	if m.selector.Open {
-		extraHeight += 5
-	}
-	if m.switcher.Open {
-		maxSwitchH := max(12, h-9)
-		m.switcher.SetLayoutBounds(w, maxSwitchH)
-		extraHeight += min(maxSwitchH, lipgloss.Height(m.switcher.RenderSized(w, maxSwitchH, m.theme)))
-	}
-	if m.vramModal.Open {
-		extraHeight += 15
-	}
-	if m.profileModal.Open {
-		extraHeight += 11
-	}
-	if m.helpOpen {
-		extraHeight += 14
-	}
-	if len(m.slashMatches) > 0 {
-		extraHeight += min(len(m.slashMatches), 6) + 2
-	}
-	if m.pickerOpen {
-		totalPicker := len(m.pickerSkills) + len(m.pickerMatches)
-		if totalPicker == 0 {
-			extraHeight += 3
+		var get *exec.Cmd
+		if wayland {
+			get = exec.Command("wl-paste", "--no-newline", "--type", t)
 		} else {
-			extraHeight += min(totalPicker, 8) + 2
+			get = exec.Command("xclip", "-selection", "clipboard", "-t", t, "-o")
 		}
-	}
-	if m.state.PendingPermission != nil {
-		extraHeight += 3
-	}
-	if m.diffReview != nil {
-		extraHeight += min(14, lipgloss.Height(m.diffReview.Render(w, m.theme))+1)
-	}
-	if imgCard := RenderStagedImages(m.stagedImages, w, m.theme); imgCard != "" {
-		extraHeight += lipgloss.Height(imgCard)
-	}
-
-	inputBoxHeight := inputHeight + 2
-	statusHeight := 1
-	vpHeight := max(4, h-inputBoxHeight-extraHeight-statusHeight)
-
-	m.viewport.SetWidth(w)
-	m.viewport.SetHeight(vpHeight)
-	m.syncDrawer()
-}
-
-func (m *Model) syncDrawer() {
-	railW := m.drawerWidth(m.width)
-	if railW <= 0 {
-		return
-	}
-	railH := max(4, m.height-1)
-	innerW := max(18, railW-3)
-	content := RenderRightRailContent(m.state, railW, m.theme, m.activityStatus())
-	lineCount := len(strings.Split(content, "\n"))
-	vpH := max(2, railH-2)
-	if lineCount > vpH {
-		vpH = max(2, railH-3)
-	}
-	prevOffset := m.drawerVP.YOffset()
-	m.drawerVP.SetWidth(innerW)
-	m.drawerVP.SetHeight(vpH)
-	m.drawerVP.SetContent(content)
-	maxOff := max(0, m.drawerVP.TotalLineCount()-m.drawerVP.Height())
-	if prevOffset > maxOff {
-		prevOffset = maxOff
-	}
-	m.drawerVP.SetYOffset(prevOffset)
-}
-
-func (m *Model) syncViewport() {
-	w := m.mainColumnWidth()
-	content := m.cards.renderTranscriptWithActivity(m.state, w, m.focusedCardID, m.theme, m.activityStatus())
-	m.viewport.SetContent(content)
-	if m.autoFollow {
-		m.viewport.GotoBottom()
-	}
-	m.syncDrawer()
-}
-
-// View renders the single-column focus viewport (or 2-pane split with Ctrl+B
-// right rail), docked sub-agent strips, interactive context pill bar, prompt
-// input, and live telemetry status strip.
-func (m Model) View() tea.View {
-	totalW := max(30, m.width)
-	h := max(10, m.height)
-	mainW := m.mainColumnWidth()
-
-	var mainSections []string
-	vpView := m.viewport.View()
-	if m.selection.HasSelection() && m.selection.Pane == selectionPaneMain {
-		hlStyle := lipgloss.NewStyle().Background(m.theme.AccentPrimary).Foreground(m.theme.CanvasBg)
-		vpView = applySelectionHighlight(vpView, m.viewport.YOffset(), m.viewport.XOffset(), m.selection, hlStyle)
-	}
-	mainSections = append(mainSections, vpView)
-
-	if strips := RenderSubagentStrips(m.state.SubAgents, mainW, m.theme); strips != "" {
-		mainSections = append(mainSections, strips)
-	}
-	if m.selector.Open {
-		mainSections = append(mainSections, m.selector.Render(m.activeRole(), mainW, m.theme))
-	}
-	if m.switcher.Open {
-		maxSwitchH := max(12, h-9)
-		mainSections = append(mainSections, m.switcher.RenderSized(mainW, maxSwitchH, m.theme))
-	}
-	if m.vramModal.Open {
-		mainSections = append(mainSections, m.vramModal.Render(mainW, m.theme))
-	}
-	if m.profileModal.Open {
-		mainSections = append(mainSections, m.profileModal.Render(mainW, m.theme))
-	}
-	if m.helpOpen {
-		mainSections = append(mainSections, RenderHelpOverlay(mainW, m.theme))
-	}
-	if m.state.PendingPermission != nil {
-		mainSections = append(mainSections, m.renderPermissionPrompt(mainW))
-	}
-	if m.diffReview != nil {
-		mainSections = append(mainSections, m.diffReview.Render(mainW, m.theme))
-	}
-	if len(m.slashMatches) > 0 {
-		mainSections = append(mainSections, RenderSlashPalette(m.slashMatches, m.slashIdx, mainW, m.theme))
-	}
-	if m.pickerOpen {
-		mainSections = append(mainSections, m.renderPicker(mainW))
-	}
-	if imgCard := RenderStagedImages(m.stagedImages, mainW, m.theme); imgCard != "" {
-		mainSections = append(mainSections, imgCard)
-	}
-
-	mainSections = append(mainSections, RenderContextPillBar(m.state, mainW, m.pillBarFocused, m.pillSelectedIdx, m.theme))
-	mainSections = append(mainSections, m.renderInputBox(mainW))
-
-	mainCol := lipgloss.JoinVertical(lipgloss.Left, mainSections...)
-	body := mainCol
-	if railW := m.drawerWidth(totalW); railW > 0 {
-		rail := RenderRightRailFrameWithSelection(m.drawerVP, railW, max(4, h-1), m.theme, m.selection)
-		body = lipgloss.JoinHorizontal(lipgloss.Top, mainCol, rail)
-	}
-
-	status := m.renderStatusStrip(totalW)
-	full := lipgloss.NewStyle().
-		Background(m.theme.CanvasBg).
-		Width(totalW).
-		Height(h).
-		Render(lipgloss.JoinVertical(lipgloss.Left, body, status))
-
-	v := tea.NewView(full)
-	v.AltScreen = true
-	v.ReportFocus = true
-	v.WindowTitle = "lostra"
-	if m.state != nil && strings.TrimSpace(m.state.Title) != "" {
-		v.WindowTitle = "lostra — " + m.state.Title
-	}
-	if m.cfg.UI.Mouse {
-		v.MouseMode = tea.MouseModeCellMotion
-	}
-	return v
-}
-
-func applyInputTheme(ta *textarea.Model, theme Theme) {
-	if ta == nil {
-		return
-	}
-	styles := ta.Styles()
-	applyState := func(st textarea.StyleState) textarea.StyleState {
-		st.Base = st.Base.Background(theme.InputBg).Foreground(theme.TextPrimary)
-		st.Text = st.Text.Background(theme.InputBg).Foreground(theme.TextPrimary)
-		st.Placeholder = st.Placeholder.Background(theme.InputBg).Foreground(theme.TextDim)
-		st.Prompt = st.Prompt.Background(theme.InputBg).Foreground(theme.AccentPrimary)
-		st.CursorLine = st.CursorLine.Background(theme.InputBg)
-		st.EndOfBuffer = st.EndOfBuffer.Background(theme.InputBg).Foreground(theme.InputBg)
-		return st
-	}
-	styles.Focused = applyState(styles.Focused)
-	styles.Blurred = applyState(styles.Blurred)
-	ta.SetStyles(styles)
-}
-
-func (m Model) renderPermissionPrompt(width int) string {
-	req := m.state.PendingPermission
-	boxWidth := max(24, width)
-	title := lipgloss.NewStyle().Foreground(m.theme.StatusWarn).Bold(true).
-		Render(fmt.Sprintf("Permission Required (%s): %s", req.Tool, req.Command))
-	keys := lipgloss.NewStyle().Foreground(m.theme.TextPrimary).
-		Render("[y] Allow once   [a] Allow always (session)   [n] Deny")
-	return m.theme.RenderCard(m.theme.StatusWarn, boxWidth, title+"\n"+keys)
-}
-
-func (m Model) renderPicker(width int) string {
-	boxWidth := max(24, width)
-	type pickerEntry struct {
-		text  string
-		style lipgloss.Style
-	}
-	var entries []pickerEntry
-	idx := 0
-	for _, sk := range m.pickerSkills {
-		prefix := "  "
-		style := lipgloss.NewStyle().Foreground(m.theme.AccentPlan)
-		if idx == m.pickerIdx {
-			prefix = "▸ "
-			style = lipgloss.NewStyle().Foreground(m.theme.AccentExplore).Bold(true)
-		}
-		desc := sk.Description
-		if len(desc) > 48 {
-			desc = desc[:45] + "..."
-		}
-		entries = append(entries, pickerEntry{
-			text:  fmt.Sprintf("%s★ @%-16s [skill] %s", prefix, sk.Name, desc),
-			style: style,
-		})
-		idx++
-	}
-	for _, match := range m.pickerMatches {
-		prefix := "  "
-		style := lipgloss.NewStyle().Foreground(m.theme.TextMuted)
-		if idx == m.pickerIdx {
-			prefix = "▸ "
-			style = lipgloss.NewStyle().Foreground(m.theme.AccentPrimary).Bold(true)
-		}
-		entries = append(entries, pickerEntry{
-			text:  prefix + match.Path,
-			style: style,
-		})
-		idx++
-	}
-
-	total := len(entries)
-	posLabel := ""
-	if total > 0 {
-		sel := clampInt(m.pickerIdx, 0, total-1)
-		posLabel = fmt.Sprintf(" [%d/%d]", sel+1, total)
-	}
-	title := lipgloss.NewStyle().Foreground(m.theme.AccentExplore).Bold(true).
-		Render(fmt.Sprintf("@skill / @file completion (%s)%s", m.pickerQuery, posLabel))
-	lines := []string{title}
-	if total == 0 {
-		lines = append(lines, lipgloss.NewStyle().Foreground(m.theme.TextDim).Render("  no matching skills or files"))
-	} else {
-		limit := min(total, 8)
-		sel := clampInt(m.pickerIdx, 0, total-1)
-		start := 0
-		if sel >= limit {
-			start = sel - limit + 1
-		}
-		if start+limit > total {
-			start = max(0, total-limit)
-		}
-		for i := start; i < start+limit; i++ {
-			lines = append(lines, entries[i].style.Render(entries[i].text))
-		}
-	}
-	return m.theme.RenderBox(m.theme.AccentExplore, m.theme.SurfaceBg, boxWidth, strings.Join(lines, "\n"))
-}
-
-func (m Model) renderInputBox(width int) string {
-	role := m.activeRole()
-	accent := m.theme.RoleColor(role)
-	if m.state.Streaming {
-		accent = m.theme.AccentExplore
-	}
-	return m.theme.RenderBox(accent, m.theme.InputBg, max(24, width), m.input.View())
-}
-
-func (m Model) renderStatusStrip(width int) string {
-	role := m.activeRole()
-	provider, model, effort := m.activeModelInfo(role)
-
-	roleBadge := lipgloss.NewStyle().Foreground(m.theme.RoleColor(role)).Bold(true).Render("●")
-	if label := ModeDisplayName(role); label != "" {
-		roleBadge = m.theme.RoleBadgeStyle(role).Render(label)
-	}
-
-	stateTag := ""
-	switch m.state.Engine.State {
-	case "online":
-		stateTag += lipgloss.NewStyle().Foreground(m.theme.StatusOK).Render(" ● online")
-	case "loading":
-		stateTag += lipgloss.NewStyle().Foreground(m.theme.StatusWarn).Render(" ◌ loading")
-	case "warning":
-		stateTag += lipgloss.NewStyle().Foreground(m.theme.StatusWarn).Render(" ▲ low-vram")
-	case "offline":
-		stateTag += lipgloss.NewStyle().Foreground(m.theme.TextDim).Render(" ○ offline")
-	}
-	if m.state.Telemetry.PrefillTotal > 0 && m.state.Telemetry.PrefillProcessed < m.state.Telemetry.PrefillTotal {
-		stateTag += lipgloss.NewStyle().Foreground(m.theme.StatusWarn).
-			Render(fmt.Sprintf(" prefill:%d/%d", m.state.Telemetry.PrefillProcessed, m.state.Telemetry.PrefillTotal))
-	}
-	if m.state.Streaming {
-		stateTag += lipgloss.NewStyle().Foreground(m.theme.AccentExplore).Bold(true).Render(" ● running · Esc:stop")
-	}
-	if len(m.state.QueuedPrompts) > 0 {
-		stateTag += lipgloss.NewStyle().Foreground(m.theme.StatusWarn).Render(fmt.Sprintf(" Q:%d", len(m.state.QueuedPrompts)))
-	}
-	if !m.autoFollow {
-		stateTag += lipgloss.NewStyle().Foreground(m.theme.AccentPlan).Render(" ↓paused")
-	}
-	if !m.cfg.UI.Mouse {
-		stateTag += lipgloss.NewStyle().Foreground(m.theme.AccentPlan).Render(" select-mode")
-	}
-	if m.toast != "" && time.Now().Before(m.toastUntil) {
-		stateTag += lipgloss.NewStyle().Foreground(m.theme.AccentExplore).Render(" [" + m.toast + "]")
-	}
-
-	vramNote := ""
-	freeVRAM := m.state.Telemetry.VRAMFreeMiB
-	if freeVRAM == 0 {
-		freeVRAM = m.state.Engine.VRAMFreeMiB
-	}
-	if freeVRAM > 0 {
-		vramNote = fmt.Sprintf(" │ vram:%dM", freeVRAM)
-	}
-	mtpNote := ""
-	if m.state.Telemetry.DraftOffered > 0 {
-		pct := float64(m.state.Telemetry.DraftAccepted) * 100.0 / float64(m.state.Telemetry.DraftOffered)
-		mtpNote = fmt.Sprintf(" │ mtp:%.0f%%", pct)
-	}
-
-	meta := fmt.Sprintf(" %s/%s │ effort:%s │ ctx:%.1f%% │ TTFT:%dms │ %.1f tok/s%s%s",
-		provider, model, effort,
-		m.state.Telemetry.ContextPercent,
-		m.state.Telemetry.TTFTMs,
-		m.state.Telemetry.TokensPerSec,
-		mtpNote,
-		vramNote,
-	)
-	availMeta := max(0, width-2-ansi.StringWidth(roleBadge)-ansi.StringWidth(stateTag))
-	truncMeta := ansi.Truncate(meta, availMeta, "…")
-	line := ansi.Truncate(roleBadge+truncMeta+stateTag, max(10, width-2), "…")
-	return m.theme.RenderStatusStrip(width, line)
-}
-
-func (m Model) activeRole() config.RoleName {
-	if m.state != nil && m.state.ActiveRole != "" {
-		return config.RoleName(m.state.ActiveRole)
-	}
-	return config.RoleBuild
-}
-
-func (m Model) activeModelInfo(role config.RoleName) (provider, model, effort string) {
-	if m.state != nil {
-		provider = m.state.ActiveProvider
-		model = m.state.ActiveModel
-		effort = m.state.ActiveEffort
-	}
-	if rc, ok := m.cfg.Roles[role]; ok {
-		if provider == "" {
-			provider = rc.Provider
-		}
-		if model == "" {
-			model = rc.Model
-		}
-		if effort == "" {
-			effort = string(rc.Effort)
-		}
-	}
-	return provider, model, effort
-}
-
-func (m *Model) toggleMouseCapture() {
-	m.cfg.UI.Mouse = !m.cfg.UI.Mouse
-	m.selection.Clear()
-	if m.cfg.UI.Mouse {
-		m.setToast("Mouse capture ON (in-TUI highlight & scroll)")
-	} else {
-		m.setToast("Mouse capture OFF (native terminal select + Ctrl+Shift+C)")
-	}
-}
-
-func (m Model) selectedText() string {
-	if !m.selection.HasSelection() {
-		return ""
-	}
-	switch m.selection.Pane {
-	case selectionPaneMain:
-		return extractSelectedText(m.viewport.GetContent(), m.viewport.Width(), m.viewport.SoftWrap, m.selection)
-	case selectionPaneDrawer:
-		return extractSelectedText(m.drawerVP.GetContent(), m.drawerVP.Width(), m.drawerVP.SoftWrap, m.selection)
-	default:
-		return ""
-	}
-}
-
-func (m *Model) copyTextCmd(txt, label string) tea.Cmd {
-	if txt == "" {
-		return nil
-	}
-	chars := len([]rune(txt))
-	m.setToast(fmt.Sprintf("Copied %s (%d chars)", label, chars))
-	writer := m.copyClipboard
-	if writer == nil {
-		writer = clipboard.WriteText
-	}
-	sysCmd := func() tea.Msg {
-		return clipboardCopiedMsg{
-			label: label,
-			chars: chars,
-			err:   writer(txt),
-		}
-	}
-	return tea.Batch(sysCmd, tea.SetClipboard(txt))
-}
-
-func (m Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
-	mouse := msg.Mouse()
-	if !m.cfg.UI.Mouse || mouse.Button != tea.MouseLeft {
-		return m, nil
-	}
-
-	var pane selectionPane
-	var docLine, col int
-	var content string
-	var vpW int
-	var softWrap bool
-
-	mainW := m.mainColumnWidth()
-	if mouse.X >= 0 && mouse.X < mainW && mouse.Y >= 0 && mouse.Y < m.viewport.Height() {
-		pane = selectionPaneMain
-		docLine = mouse.Y + m.viewport.YOffset()
-		col = mouse.X + m.viewport.XOffset()
-		content = m.viewport.GetContent()
-		vpW = m.viewport.Width()
-		softWrap = m.viewport.SoftWrap
-	} else if railW := m.drawerWidth(m.width); railW > 0 {
-		drawerX0 := mainW + 2
-		if mouse.X >= drawerX0 && mouse.X < drawerX0+m.drawerVP.Width() && mouse.Y >= 2 && mouse.Y < 2+m.drawerVP.Height() {
-			pane = selectionPaneDrawer
-			docLine = (mouse.Y - 2) + m.drawerVP.YOffset()
-			col = (mouse.X - drawerX0) + m.drawerVP.XOffset()
-			content = m.drawerVP.GetContent()
-			vpW = m.drawerVP.Width()
-			softWrap = m.drawerVP.SoftWrap
-		}
-	}
-
-	if pane == selectionPaneNone {
-		m.selection.Clear()
-		m.clickCount = 0
-		return m, nil
-	}
-
-	visLines := viewportVisualLines(content, vpW, softWrap)
-	if len(visLines) == 0 {
-		m.selection.Clear()
-		m.clickCount = 0
-		return m, nil
-	}
-	docLine = clampInt(docLine, 0, len(visLines)-1)
-	lineW := ansi.StringWidth(visLines[docLine])
-	col = clampInt(col, 0, max(0, lineW-1))
-
-	now := time.Now()
-	if now.Sub(m.lastClickTime) <= 400*time.Millisecond && mouse.X == m.lastClickX && mouse.Y == m.lastClickY {
-		m.clickCount++
-		if m.clickCount > 3 {
-			m.clickCount = 1
-		}
-	} else {
-		m.clickCount = 1
-	}
-	m.lastClickTime = now
-	m.lastClickX = mouse.X
-	m.lastClickY = mouse.Y
-
-	switch m.clickCount {
-	case 2:
-		sc, ec := wordBoundsAt(visLines[docLine], col)
-		m.selection = TextSelection{
-			Pane:       pane,
-			Active:     true,
-			Selecting:  false,
-			AnchorLine: docLine,
-			AnchorCol:  sc,
-			EndLine:    docLine,
-			EndCol:     ec,
-		}
-		if txt := m.selectedText(); txt != "" {
-			return m, m.copyTextCmd(txt, "word")
-		}
-		return m, nil
-	case 3:
-		sc, ec := lineBounds(visLines[docLine])
-		m.selection = TextSelection{
-			Pane:       pane,
-			Active:     true,
-			Selecting:  false,
-			AnchorLine: docLine,
-			AnchorCol:  sc,
-			EndLine:    docLine,
-			EndCol:     ec,
-		}
-		if txt := m.selectedText(); txt != "" {
-			return m, m.copyTextCmd(txt, "line")
-		}
-		return m, nil
-	default:
-		m.selection = TextSelection{
-			Pane:       pane,
-			Active:     false,
-			Selecting:  true,
-			AnchorLine: docLine,
-			AnchorCol:  col,
-			EndLine:    docLine,
-			EndCol:     col,
-		}
-		return m, nil
-	}
-}
-
-func (m Model) handleMouseMotion(msg tea.MouseMotionMsg) (tea.Model, tea.Cmd) {
-	if !m.cfg.UI.Mouse || !m.selection.Selecting {
-		return m, nil
-	}
-	mouse := msg.Mouse()
-	var docLine, col int
-	var content string
-	var vpW int
-	var softWrap bool
-
-	switch m.selection.Pane {
-	case selectionPaneMain:
-		vpH := max(1, m.viewport.Height())
-		localY := mouse.Y
-		if localY < 0 {
-			m.viewport.ScrollUp(1)
-			m.autoFollow = false
-			localY = 0
-		} else if localY >= vpH {
-			m.viewport.ScrollDown(1)
-			if m.viewport.AtBottom() {
-				m.autoFollow = true
+		data, err := get.Output()
+		if err == nil && len(data) > 0 {
+			if len(data) > 64<<20 {
+				return nil, "", errors.New("clipboard image is larger than 64 MiB")
 			}
-			localY = vpH - 1
+			return data, t, nil
 		}
-		localX := clampInt(mouse.X, 0, max(0, m.mainColumnWidth()-1))
-		docLine = localY + m.viewport.YOffset()
-		col = localX + m.viewport.XOffset()
-		content = m.viewport.GetContent()
-		vpW = m.viewport.Width()
-		softWrap = m.viewport.SoftWrap
+	}
+	return nil, "", errNoClipImage
+}
 
-	case selectionPaneDrawer:
-		vpH := max(1, m.drawerVP.Height())
-		drawerX0 := m.mainColumnWidth() + 2
-		localY := mouse.Y - 2
-		if localY < 0 {
-			m.drawerVP.ScrollUp(1)
-			localY = 0
-		} else if localY >= vpH {
-			m.drawerVP.ScrollDown(1)
-			localY = vpH - 1
+// pastedMediaFiles attaches pasted text when every line is an existing
+// image/video file (absolute, ~/, workspace-relative or file:// URI).
+func pastedMediaFiles(ws, text string) []agent.Attachment {
+	var atts []agent.Attachment
+	for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
+		p := strings.Trim(strings.TrimSpace(line), "'\"")
+		if p == "" {
+			continue
 		}
-		localX := clampInt(mouse.X-drawerX0, 0, max(0, m.drawerVP.Width()-1))
-		docLine = localY + m.drawerVP.YOffset()
-		col = localX + m.drawerVP.XOffset()
-		content = m.drawerVP.GetContent()
-		vpW = m.drawerVP.Width()
-		softWrap = m.drawerVP.SoftWrap
-
-	default:
-		return m, nil
-	}
-
-	visLines := viewportVisualLines(content, vpW, softWrap)
-	if len(visLines) == 0 {
-		return m, nil
-	}
-	docLine = clampInt(docLine, 0, len(visLines)-1)
-	m.selection.EndLine = docLine
-	m.selection.EndCol = col
-	m.selection.Active = m.selection.EndLine != m.selection.AnchorLine || m.selection.EndCol != m.selection.AnchorCol
-	return m, nil
-}
-
-func (m Model) handleMouseRelease(_ tea.MouseReleaseMsg) (tea.Model, tea.Cmd) {
-	if !m.selection.Selecting {
-		return m, nil
-	}
-	m.selection.Selecting = false
-	if !m.selection.Active {
-		m.selection.Clear()
-		return m, nil
-	}
-	if txt := m.selectedText(); txt != "" {
-		return m, m.copyTextCmd(txt, "selection")
-	}
-	return m, nil
-}
-
-func clampInt(v, low, high int) int {
-	if v < low {
-		return low
-	}
-	if v > high {
-		return high
-	}
-	return v
-}
-
-// Run launches the Bubble Tea v2 program wired to Bus, Runtime, and workspace files.
-func Run(ctx context.Context, cfg config.Config, b *bus.Bus, st *state.SessionState, rt *runtime.Runtime, cwd string) error {
-	var sub *bus.Subscription
-	if b != nil {
-		var err error
-		sub, err = b.Subscribe()
+		if u, err := url.Parse(p); err == nil && u.Scheme == "file" {
+			p = u.Path
+		} else if strings.HasPrefix(p, "~/") {
+			home, _ := os.UserHomeDir()
+			p = filepath.Join(home, p[2:])
+		} else if !filepath.IsAbs(p) {
+			p = filepath.Join(ws, p)
+		}
+		mime := mediaMIME(p)
+		if mime == "" {
+			return nil
+		}
+		fi, err := os.Stat(p)
+		if err != nil || fi.IsDir() || fi.Size() > 64<<20 {
+			return nil
+		}
+		data, err := os.ReadFile(p)
 		if err != nil {
-			return err
+			return nil
 		}
-		defer sub.Close()
+		atts = append(atts, agent.Attachment{Name: filepath.Base(p), MIME: mime, Data: data})
 	}
-
-	var indexer *files.Indexer
-	if strings.TrimSpace(cwd) != "" {
-		indexer, _ = files.NewIndexer(cwd)
-	}
-
-	model := NewModel(cfg, st, sub, rt, indexer)
-	if strings.TrimSpace(cwd) != "" {
-		model.cwd = cwd
-		var codec *sessioncrypto.Codec
-		if rt != nil {
-			codec = rt.SessionCodec()
-		}
-		sIdx := sessions.NewIndexerWithCodec(filepath.Join(cwd, ".lostra", "sessions"), codec)
-		_, _ = sIdx.Refresh()
-		model.SetSessionIndexer(sIdx)
-	}
-	prog := tea.NewProgram(
-		model,
-		tea.WithContext(ctx),
-		tea.WithFPS(cfg.UI.FPS),
-		tea.WithoutSignalHandler(),
-	)
-	_, err := prog.Run()
-	return err
+	return atts
 }

@@ -4,133 +4,72 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
-func TestDefaultConfigValid(t *testing.T) {
-	cfg := DefaultConfig()
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("DefaultConfig().Validate(): %v", err)
-	}
-	if _, ok := cfg.Providers[DefaultProviderName]; !ok {
-		t.Fatalf("expected default %q local provider", DefaultProviderName)
-	}
-	if cfg.Roles[RoleBuild].Provider != DefaultProviderName {
-		t.Fatalf("expected build role on %q, got %s", DefaultProviderName, cfg.Roles[RoleBuild].Provider)
-	}
-	if cfg.Providers[DefaultProviderName].Strata.AutoStart {
-		t.Fatal("expected AutoStart=false so bare lostra command never auto-loads engine")
-	}
-	if cfg.Web.FirecrawlURL != "" {
-		t.Fatalf("expected empty default FirecrawlURL, got %q", cfg.Web.FirecrawlURL)
-	}
-	if _, ok := cfg.Roles[RoleYeet]; !ok {
-		t.Fatal("expected RoleYeet configured by default")
-	}
-	if !cfg.Vision.Enabled || !cfg.Vision.ClipboardEnabled || !cfg.Web.Enabled || !cfg.Web.FreeOnly {
-		t.Fatalf("expected vision + free-only web defaults enabled: vision=%+v web=%+v", cfg.Vision, cfg.Web)
-	}
-}
-
-func TestLoadMergeOverrideAndValidationErrors(t *testing.T) {
-	dir := t.TempDir()
-	userCfg := filepath.Join(dir, "user.yaml")
-	projCfg := filepath.Join(dir, "project.yaml")
-
-	if err := os.WriteFile(userCfg, []byte(`
-providers:
-  local-llama:
-    kind: llama_cpp
-    base_url: http://127.0.0.1:8080/v1
-    timeout_ms: 60000
-    context_window: 65536
-    supports_reasoning: true
-ui:
-  fps: 45
-  theme: opencode-dark
-  diff_mode: split
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.WriteFile(projCfg, []byte(`
+func TestLayeredLoad(t *testing.T) {
+	dirs := Dirs{Config: t.TempDir(), State: t.TempDir()}
+	ws := t.TempDir()
+	os.WriteFile(filepath.Join(dirs.Config, "config.yaml"), []byte(`
+engine: gpu
+agent:
+  max_steps: 10
+permissions:
+  allow: ["bash(go test *)"]
 roles:
-  build:
-    provider: local-llama
-    model: qwen3
-    effort: high
-    max_tokens: 4096
-    temperature: 0.1
-    read_only: false
-    allowed_tools: [read, edit, write, bash]
-`), 0o644); err != nil {
+  review: {description: reviewer, read_only: true, effort: high}
+`), 0o644)
+	os.MkdirAll(filepath.Join(ws, ".lostra"), 0o755)
+	os.WriteFile(filepath.Join(ws, ".lostra", "config.yaml"), []byte("agent:\n  bash_timeout: 30s\n"), 0o644)
+	t.Setenv("LOSTRA_ROLE", "review")
+	c, err := Load(dirs, ws)
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	cfg, err := Load(userCfg, projCfg)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
+	if c.Engine != "gpu" || c.Agent.MaxSteps != 10 || c.Agent.BashTimeout.D() != 30*time.Second {
+		t.Fatalf("%+v", c.Agent)
 	}
-	if cfg.UI.FPS != 45 || cfg.UI.DiffMode != "split" {
-		t.Fatalf("unexpected UI override: %+v", cfg.UI)
+	if c.Agent.CompactAt != 0.75 {
+		t.Fatal("default lost by overlay")
 	}
-	if cfg.Roles[RoleBuild].Provider != "local-llama" || cfg.Roles[RoleBuild].Effort != EffortHigh {
-		t.Fatalf("unexpected role override: %+v", cfg.Roles[RoleBuild])
+	if _, ok := c.Roles["build"]; !ok {
+		t.Fatal("built-in roles lost when adding one")
 	}
-
-	// Cloud/paid provider kinds must be rejected in local-only mode.
-	badCloud := DefaultConfig()
-	badCloud.Providers["cloud"] = ProviderConfig{
-		Kind:          ProviderKind("openai"),
-		BaseURL:       "https://api.openai.com/v1",
-		ContextWindow: 128000,
-	}
-	if err := badCloud.Validate(); err == nil {
-		t.Fatal("expected error for non-local provider kind 'openai'")
-	}
-
-	// Invalid resource limits must fail validation.
-	badRes := DefaultConfig()
-	badRes.Providers[DefaultProviderName].Strata.Limits.VRAMReserveMiB = 64
-	if err := badRes.Validate(); err == nil {
-		t.Fatal("expected error for vram_reserve_mib < 256")
-	}
-
-	// Non-readonly plan role must fail validation.
-	badPlan := DefaultConfig()
-	pr := badPlan.Roles[RolePlan]
-	pr.ReadOnly = false
-	badPlan.Roles[RolePlan] = pr
-	if err := badPlan.Validate(); err == nil {
-		t.Fatal("expected error for plan role with read_only=false")
-	}
-
-	// Out-of-bounds FPS must fail validation.
-	badFPS := DefaultConfig()
-	badFPS.UI.FPS = 120
-	if err := badFPS.Validate(); err == nil {
-		t.Fatal("expected error for fps=120")
+	if c.Agent.Role != "review" || len(c.Sources) != 2 {
+		t.Fatalf("role %q sources %v", c.Agent.Role, c.Sources)
 	}
 }
 
-func TestEvaluatePermission(t *testing.T) {
-	cfg := DefaultConfig()
+func TestValidate(t *testing.T) {
+	c := Defaults()
+	c.Agent.CompactTarget = 0.9
+	c.Permissions.Default = "maybe"
+	if err := c.Validate(); err == nil {
+		t.Fatal("want errors")
+	}
+}
 
-	if got := cfg.EvaluatePermission("read", "internal/bus/bus.go", true); got != ActionAllow {
-		t.Fatalf("read in workspace = %s, want allow", got)
+func TestEngineProfile(t *testing.T) {
+	dirs := Dirs{Config: t.TempDir()}
+	inst := t.TempDir()
+	cfg := filepath.Join(inst, "serve.json")
+	os.WriteFile(cfg, []byte(`{"version":2,"models":[{"model":"../m.basalt","alias":"qwen"}],"server":{"host":"0.0.0.0","port":9090}}`), 0o644)
+	os.MkdirAll(filepath.Join(dirs.Config, "engines"), 0o755)
+	os.WriteFile(filepath.Join(dirs.Config, "engines", "gpu.yaml"), []byte("root: "+inst+"\nconfig: "+cfg+"\n"), 0o644)
+	m, err := LoadEngines(dirs, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := cfg.EvaluatePermission("read", "/etc/passwd", false); got != ActionAsk {
-		t.Fatalf("read outside workspace = %s, want ask", got)
+	p := m["gpu"]
+	if p.URL != "http://127.0.0.1:9090" || p.Model != "qwen" || p.Build != "sm86" || p.Launch != LaunchAuto {
+		t.Fatalf("%+v", p)
 	}
-	if got := cfg.EvaluatePermission("bash", "go test ./...", true); got != ActionAllow {
-		t.Fatalf("bash go test in workspace = %s, want allow", got)
+	sc, _ := p.ReadServeConfig()
+	if got := p.PackPath(sc); got != filepath.Join(filepath.Dir(inst), "m.basalt") {
+		t.Fatalf("pack path %s", got)
 	}
-	if got := cfg.EvaluatePermission("bash", "rm -rf /tmp", true); got != ActionDeny {
-		t.Fatalf("bash rm -rf / = %s, want deny", got)
-	}
-	if got := cfg.EvaluatePermission("bash", "git push origin main", true); got != ActionAsk {
-		t.Fatalf("bash git push = %s, want ask", got)
-	}
-	if got := cfg.EvaluatePermission("bash", "python3 script.py", true); got != ActionAsk {
-		t.Fatalf("bash arbitrary = %s, want ask", got)
+	os.WriteFile(filepath.Join(dirs.Config, "engines", "bad.yaml"), []byte("kind: llama\nurl: http://x\nunknown_key: 1\n"), 0o644)
+	if _, err := LoadEngines(dirs, t.TempDir()); err == nil {
+		t.Fatal("unknown key / kind must fail")
 	}
 }

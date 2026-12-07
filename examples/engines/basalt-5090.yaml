@@ -1,0 +1,7 @@
+# Upstream Basalt for RTX 50xx (sm_120). Packs need hc_fp8 / dense_i8 / head_i8 sections.
+kind: basalt
+build: sm120
+root: /path/to/basalt
+config: /path/to/configs/rtx5090.json
+launch: auto
+stop_on_exit: false

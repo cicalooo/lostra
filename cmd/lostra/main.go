@@ -1,745 +1,223 @@
-// Command lostra runs the lostra cleanroom local-inference coding agent TUI
-// harness, headless runner, engine lifecycle CLI, or deterministic event-log replayer.
+// Command lostra is a local-inference coding agent for the terminal, built on Basalt.
 package main
 
 import (
+	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"net/url"
+	"io"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"strconv"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
-	"github.com/charmbracelet/x/term"
-	"lostra/internal/bus"
+	"lostra/internal/agent"
+	"lostra/internal/app"
 	"lostra/internal/config"
+	"lostra/internal/crypto"
 	"lostra/internal/engine"
-	"lostra/internal/event"
-	"lostra/internal/llm"
-	"lostra/internal/runtime"
-	"lostra/internal/sessioncrypto"
-	"lostra/internal/sessions"
-	"lostra/internal/state"
-	"lostra/internal/termguard"
 	"lostra/internal/tui"
 )
 
-const version = "0.5.0-local"
-
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		var sigErr *termguard.SignalError
-		if errors.As(err, &sigErr) {
-			os.Exit(130)
-		}
-		fmt.Fprintf(os.Stderr, "lostra: %v\n", err)
+		fmt.Fprintln(os.Stderr, "lostra:", err)
 		os.Exit(1)
 	}
 }
 
+type stringList []string
+
+func (s *stringList) String() string     { return strings.Join(*s, ", ") }
+func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }
+
 func run(args []string) error {
 	fs := flag.NewFlagSet("lostra", flag.ContinueOnError)
 	var (
-		showVersion    bool
-		configPath     string
-		checkConfig    bool
-		headless       bool
-		promptText     string
-		replayPath     string
-		replayJSON     bool
-		fpsOverride    int
-		installEngine  bool
-		engineStatus   bool
-		startEngine    bool
-		stopEngine     bool
-		vramReserve    int
-		vramMaxBudget  int
-		ramReserve     int
-		maxContext     int
-		kvResident     int
-		maxToolSteps   int
-		profileName    string
-		listProfiles   bool
-		continueLatest  bool
-		resumeSession   string
-		encryptSessions bool
-		encryptDir      string
+		opt          app.Options
+		prompts      stringList
+		headless     = fs.Bool("headless", false, "run prompts without the TUI (prompt from --prompt or stdin)")
+		jsonOut      = fs.Bool("json", false, "headless: write bus events as NDJSON")
+		showReason   = fs.Bool("show-reasoning", false, "headless: print reasoning to stderr")
+		replay       = fs.String("replay", "", "print a session log (path to events.ndjson or a session id)")
+		replayMode   = fs.String("replay-mode", "text", "replay output: text | json | messages")
+		checkConfig  = fs.Bool("check-config", false, "validate config, engine profile, pack and server")
+		listEngines  = fs.Bool("list-engines", false, "list engine profiles")
+		listSessions = fs.Bool("list-sessions", false, "list sessions of this workspace")
+		startEngine  = fs.Bool("start-engine", false, "start (or attach to) the engine, wait until loaded, and exit")
+		stopEngine   = fs.Bool("stop-engine", false, "stop an engine lostra started")
+		engineStatus = fs.Bool("engine-status", false, "probe the engine and print its state")
+		initEngine   = fs.String("init-engine", "", "write an engine profile `name` (with --root, --serve-config, --build)")
+		root         = fs.String("root", "", "init-engine: Basalt install root (holds bin/basalt)")
+		serveConfig  = fs.String("serve-config", "", "init-engine: basalt serve --config JSON")
+		build        = fs.String("build", "sm86", "init-engine: engine build (sm86 | sm120)")
+		genKey       = fs.Bool("gen-key", false, "create a session encryption key")
+		version      = fs.Bool("version", false, "print version")
 	)
-	fs.BoolVar(&showVersion, "version", false, "print version and exit")
-	fs.StringVar(&configPath, "config", "", "path to YAML config file")
-	fs.BoolVar(&checkConfig, "check-config", false, "validate configuration and exit")
-	fs.BoolVar(&headless, "headless", false, "run without launching the TUI")
-	fs.StringVar(&promptText, "prompt", "", "single-shot prompt for --headless execution")
-	fs.StringVar(&replayPath, "replay", "", "replay an NDJSON session log and print summary")
-	fs.BoolVar(&replayJSON, "replay-json", false, "output deterministic JSON state when using --replay")
-	fs.IntVar(&fpsOverride, "fps", 0, "override UI FPS (30-60)")
-	fs.BoolVar(&installEngine, "install-engine", false, "cleanroom install UnbiasedStrata + CUDA libs and rewire PATH")
-	fs.BoolVar(&engineStatus, "engine-status", false, "print UnbiasedStrata health, GPU VRAM, host RAM, and headroom limits")
-	fs.BoolVar(&startEngine, "start-engine", false, "run VRAM/RAM handshake and launch UnbiasedStrata engine")
-	fs.BoolVar(&stopEngine, "stop-engine", false, "globally stop all running local LLM engines and free VRAM")
-	fs.IntVar(&vramReserve, "vram-reserve", 0, "override VRAM headroom reserve in MiB (>=256)")
-	fs.IntVar(&vramMaxBudget, "vram-max-budget", -1, "override max GPU VRAM budget in MiB (0=auto)")
-	fs.IntVar(&ramReserve, "ram-reserve", 0, "override host RAM headroom reserve in MiB (>=1024)")
-	fs.IntVar(&maxContext, "max-context", 0, "override UnbiasedStrata max context tokens (>=4096)")
-	fs.IntVar(&kvResident, "kv-resident", 0, "override UnbiasedStrata GPU-resident KV tokens (>=1024)")
-	fs.IntVar(&maxToolSteps, "max-tool-steps", -1, "override max tool steps per turn (0=unlimited with loop guard)")
-	fs.StringVar(&profileName, "profile", "", "apply a YAML profile preset by name (from ~/.config/lostra/profiles/ or .lostra/profiles/)")
-	fs.BoolVar(&listProfiles, "list-profiles", false, "list discovered YAML profiles and exit")
-	fs.BoolVar(&continueLatest, "c", false, "continue the most recent session in this workspace")
-	fs.BoolVar(&continueLatest, "continue", false, "continue the most recent session in this workspace")
-	fs.StringVar(&resumeSession, "session", "", "resume an existing session ID in this workspace")
-	fs.BoolVar(&encryptSessions, "encrypt-sessions", false, "encrypt existing plaintext session logs, index, and clipboard images in place")
-	fs.StringVar(&encryptDir, "encrypt-dir", "", "path to .lostra directory for --encrypt-sessions (defaults to ./.lostra)")
+	fs.StringVar(&opt.Workspace, "C", "", "workspace directory (default: current directory)")
+	fs.StringVar(&opt.Engine, "engine", "", "engine profile name")
+	fs.StringVar(&opt.Role, "role", "", "start in role (build, plan, chat, …)")
+	fs.StringVar(&opt.Effort, "effort", "", "reasoning effort (none, low, medium, high, xhigh, max)")
+	fs.BoolVar(&opt.Continue, "c", false, "continue the most recent session")
+	fs.StringVar(&opt.SessionID, "session", "", "resume a session by id (or unique prefix)")
+	fs.BoolVar(&opt.Yes, "yes", false, "headless: approve every tool call not denied by a rule")
+	fs.BoolVar(&opt.NoLaunch, "no-launch", false, "never start the engine; only attach")
+	fs.Var(&prompts, "prompt", "prompt to run (repeatable; implies --headless)")
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "lostra %s — local coding agent on Basalt\n\nusage: lostra [flags]\n\n", agent.Version)
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
+	if fs.NArg() > 0 {
+		prompts = append(prompts, strings.Join(fs.Args(), " "))
+	}
 
-	if showVersion {
-		fmt.Printf("lostra %s\n", version)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	switch {
+	case *version:
+		fmt.Println("lostra", agent.Version)
 		return nil
-	}
-
-	cwd, err := os.Getwd()
-	if err != nil {
-		cwd = "."
-	}
-
-	if installEngine {
-		return runInstallEngine(cwd)
-	}
-
-	var cfg config.Config
-	if configPath != "" {
-		cfg, err = config.LoadFile(configPath)
-	} else {
-		cfg, err = config.Load(config.DefaultSearchPaths(cwd)...)
-	}
-	if err != nil {
-		return err
-	}
-	if listProfiles {
-		return runListProfiles(cwd, cfg.ModelStores)
-	}
-	if strings.TrimSpace(profileName) != "" {
-		prof, pErr := config.FindProfileWithStores(cwd, cfg.ModelStores, profileName)
-		if pErr != nil {
-			return pErr
+	case *genKey:
+		path := config.DefaultDirs().Config + "/session.key"
+		if _, err := crypto.Generate(path); err != nil {
+			return err
 		}
-		if aErr := config.ApplyProfile(&cfg, prof); aErr != nil {
-			return aErr
-		}
-	}
-	if fpsOverride != 0 {
-		cfg.UI.FPS = fpsOverride
-	}
-	if maxToolSteps >= 0 {
-		cfg.MaxToolSteps = maxToolSteps
-	}
-	applyLimitOverrides(&cfg, vramReserve, vramMaxBudget, ramReserve, maxContext, kvResident)
-	if err := cfg.Validate(); err != nil {
-		return err
-	}
-
-	if checkConfig {
-		strataCfg := findActiveEngineConfig(cfg)
-		ctx := context.Background()
-		gpu, _ := engine.DefaultProber{}.ProbeGPU(ctx)
-		ram, _ := engine.DefaultProber{}.ProbeRAM(ctx)
-		vramInfo := "unavailable"
-		if gpu.Available {
-			vramInfo = fmt.Sprintf("%d/%d MiB free (%s)", gpu.FreeMiB, gpu.TotalMiB, gpu.Name)
-		}
-		fmt.Printf("config ok: providers=%d roles=%d permissions=%d fps=%d\n",
-			len(cfg.Providers), len(cfg.Roles), len(cfg.Permissions), cfg.UI.FPS)
-		if strataCfg != nil {
-			fmt.Printf("limits: vram_reserve=%d MiB floor=%d MiB ram_reserve=%d MiB max_ctx=%d kv_resident=%d\n",
-				strataCfg.Limits.VRAMReserveMiB, strataCfg.Limits.VRAMMinFreeFloorMiB,
-				strataCfg.Limits.RAMReserveMiB, strataCfg.Limits.MaxContext, strataCfg.Limits.KVResident)
-		}
-		fmt.Printf("hardware: gpu=%s ram_avail=%d MiB\n", vramInfo, ram.AvailableMiB)
-		keyDisplay := "env:LOSTRA_SESSION_KEY"
-		if strings.TrimSpace(os.Getenv("LOSTRA_SESSION_KEY")) == "" {
-			if kp, kErr := sessioncrypto.ResolveKeyPath(cfg.Sessions.Encryption.KeyFile); kErr == nil {
-				keyDisplay = kp
-			}
-		}
-		encState := "disabled"
-		if cfg.Sessions.Encryption.Enabled {
-			encState = "enabled"
-		}
-		fmt.Printf("sessions_encryption=%s key_path=%s\n", encState, keyDisplay)
+		fmt.Println("wrote", path, "— set sessions.encrypt: true in config.yaml to use it")
 		return nil
-	}
-
-	if encryptSessions {
-		return runEncryptSessions(cfg, cwd, encryptDir)
-	}
-
-	if replayPath != "" {
-		return runReplay(cfg, replayPath, replayJSON)
-	}
-
-	if engineStatus {
-		return runEngineStatus(cfg)
-	}
-	if startEngine {
-		return runStartEngine(cfg)
-	}
-	if stopEngine {
-		return runStopEngine(cfg)
-	}
-
-	bareHeadless := headless && strings.TrimSpace(promptText) == "" && !continueLatest && strings.TrimSpace(resumeSession) == ""
-	var sessionCodec *sessioncrypto.Codec
-	if !bareHeadless {
-		sessionCodec, _, err = initSessionCodec(cfg, true)
+	case *initEngine != "":
+		if *root == "" || *serveConfig == "" {
+			return errors.New("--init-engine needs --root and --serve-config")
+		}
+		path, err := app.InitEngine(*initEngine, *root, *serveConfig, *build)
 		if err != nil {
 			return err
 		}
-	}
-
-	sessionID, sessionDir, storePath, resumedState, err := resolveSession(cwd, continueLatest, resumeSession, sessionCodec)
-	if err != nil {
-		return err
-	}
-
-	if headless {
-		return runHeadless(cwd, sessionID, sessionDir, storePath, cfg, promptText, resumedState, sessionCodec)
-	}
-
-	if !term.IsTerminal(os.Stdin.Fd()) || !term.IsTerminal(os.Stdout.Fd()) {
-		return errors.New("interactive TUI requires a TTY (use --headless or --replay for non-TTY execution)")
-	}
-
-	store, err := event.OpenStore(storePath, event.WithCodec(sessionCodec))
-	if err != nil {
-		return err
-	}
-	defer store.Close()
-
-	b := bus.New(bus.WithStore(store))
-	defer b.Close()
-	defer func() {
-		_ = b.CloseStore()
-	}()
-
-	st := resumedState
-	if st == nil {
-		initRole := config.RoleBuild
-		if cfg.DefaultRole != "" {
-			if _, ok := cfg.Roles[cfg.DefaultRole]; ok {
-				initRole = cfg.DefaultRole
-			}
-		}
-		buildRole := cfg.Roles[initRole]
-		startEnv, err := event.NewEnvelope(sessionID, "", event.TypeSessionStarted, event.SessionStartedPayload{
-			CWD:      cwd,
-			Role:     string(initRole),
-			Provider: buildRole.Provider,
-			Model:    buildRole.Model,
-			Effort:   string(buildRole.Effort),
-		})
-		if err != nil {
-			return err
-		}
-		committedStart, err := b.Publish(context.Background(), startEnv)
-		if err != nil {
-			return err
-		}
-		st = state.NewSessionState()
-		if err := st.Apply(committedStart); err != nil {
-			return err
-		}
-	}
-
-	client := llm.NewOpenAIClient(nil)
-	rt := runtime.New(cfg, b, client, sessionID, cwd,
-		runtime.WithSessionPaths(sessionDir, storePath),
-		runtime.WithSessionCodec(sessionCodec),
-	)
-	if resumedState != nil {
-		rt.RestoreFromState(resumedState)
-	}
-	defer rt.Close()
-
-	// Never auto-load an inference engine on bare TUI launch; probe status passively in background.
-	if sup := rt.Supervisor(); sup != nil {
-		go func() {
-			_ = rt.SubmitPrompt(context.Background(), "/engine status", nil)
-		}()
-	}
-
-	guard := termguard.New(os.Stdin.Fd(), os.Stdout, os.Stderr, termguard.DefaultOptions())
-	runErr := guard.RunProtected(context.Background(), func(ctx context.Context) error {
-		return tui.Run(ctx, cfg, b, st, rt, cwd)
-	})
-
-	activeSessionID := rt.SessionID()
-	if activeSessionID == "" {
-		activeSessionID = sessionID
-	}
-	hasActivity := rt.HasUserTurns() || rt.IsResumedSession()
-	if !hasActivity && st != nil && st.TurnCount > 0 {
-		hasActivity = true
-	}
-	if hasActivity {
-		turns := rt.TurnCount()
-		if turns == 0 && st != nil {
-			turns = st.TurnCount
-		}
-		endEnv, err := event.NewEnvelope(activeSessionID, "", event.TypeSessionEnded, event.SessionEndedPayload{
-			Reason:     "exit",
-			TotalTurns: turns,
-		})
-		if err == nil {
-			_, _ = b.Publish(context.Background(), endEnv)
-		}
-		rt.SaveMeta()
-	} else if emptyDir := rt.SessionDir(); emptyDir != "" {
-		_ = b.CloseStore()
-		_ = os.RemoveAll(emptyDir)
-	}
-	if sup := rt.Supervisor(); sup != nil && !sup.Config().KeepAliveOnExit {
-		_ = sup.Stop()
-	}
-	return runErr
-}
-
-func runListProfiles(cwd string, stores config.ModelStoresConfig) error {
-	profiles, err := config.DiscoverProfilesWithStores(cwd, stores)
-	if err != nil {
-		return err
-	}
-	if len(profiles) == 0 {
-		fmt.Println("no profiles found")
+		fmt.Println("wrote", path)
 		return nil
-	}
-	for _, p := range profiles {
-		vram := "full"
-		ram := "full"
-		if p.Limits != nil {
-			if mb := p.Limits.EffectiveVRAMMaxBudgetMiB(); mb > 0 {
-				vram = fmt.Sprintf("max %.1f GB (%d MiB)", float64(mb)/1024.0, mb)
-			} else {
-				vram = fmt.Sprintf("reserve %d MiB", p.Limits.VRAMReserveMiB)
-			}
-			if sd := p.Limits.SystemdMemoryMaxArg(); sd != "" {
-				ram = fmt.Sprintf("max %g GiB (%s)", p.Limits.SystemdMemoryMaxGiB, sd)
-			} else {
-				ram = fmt.Sprintf("reserve %d MiB", p.Limits.RAMReserveMiB)
-			}
+	case *checkConfig:
+		return app.CheckConfig(opt, func(s string) { fmt.Println(s) })
+	case *listEngines:
+		dirs := config.DefaultDirs()
+		ws, _ := os.Getwd()
+		if opt.Workspace != "" {
+			ws = opt.Workspace
 		}
-		fmt.Printf("%-30s backend=%-11s model=%-28s vram=%-22s ram=%-20s (%s)\n",
-			p.Name, engine.DriverDisplayName(p.Engine.Kind, p.Engine.EngineBin), p.Engine.Model, vram, ram, p.SourcePath)
-	}
-	return nil
-}
-
-func runInstallEngine(cwd string) error {
-	candidates := []string{
-		filepath.Join(cwd, "scripts", "install-unbiased-strata.sh"),
-	}
-	if exe, err := os.Executable(); err == nil {
-		exeDir := filepath.Dir(exe)
-		candidates = append(candidates,
-			filepath.Join(exeDir, "..", "scripts", "install-unbiased-strata.sh"),
-			filepath.Join(exeDir, "scripts", "install-unbiased-strata.sh"),
-		)
-	}
-	for _, cand := range candidates {
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-			cmd := exec.Command("bash", cand)
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			cmd.Stdin = os.Stdin
-			return cmd.Run()
+		engines, err := config.LoadEngines(dirs, ws)
+		if err != nil {
+			return err
 		}
-	}
-	return errors.New("scripts/install-unbiased-strata.sh not found")
-}
-
-func applyLimitOverrides(cfg *config.Config, vramReserve, vramMaxBudget, ramReserve, maxContext, kvResident int) {
-	for name, prov := range cfg.Providers {
-		if prov.Strata == nil {
-			continue
-		}
-		sc := *prov.Strata
-		if vramReserve > 0 {
-			sc.Limits.VRAMReserveMiB = vramReserve
-		}
-		if vramMaxBudget >= 0 {
-			sc.Limits.VRAMMaxBudgetMiB = vramMaxBudget
-		}
-		if ramReserve > 0 {
-			sc.Limits.RAMReserveMiB = ramReserve
-		}
-		if maxContext > 0 {
-			sc.Limits.MaxContext = maxContext
-			prov.ContextWindow = maxContext
-		}
-		if kvResident > 0 {
-			sc.Limits.KVResident = kvResident
-		}
-		prov.Strata = &sc
-		cfg.Providers[name] = prov
-	}
-}
-
-func findActiveEngineConfig(cfg config.Config) *config.StrataLaunchConfig {
-	roleName := cfg.DefaultRole
-	if roleName == "" {
-		roleName = config.RoleBuild
-	}
-	toLaunch := func(p config.ProviderConfig) *config.StrataLaunchConfig {
-		if p.Strata != nil {
-			sc := *p.Strata
-			if sc.Kind == "" {
-				sc.Kind = p.Kind
-			}
-			return &sc
-		}
-		if p.Kind == config.ProviderLocalOpenAI {
-			sc := config.DefaultLaunchConfigForKind(config.ProviderLocalOpenAI)
-			if u, err := url.Parse(strings.TrimSpace(p.BaseURL)); err == nil {
-				if h := u.Hostname(); h != "" {
-					sc.Host = h
-				}
-				if ps := u.Port(); ps != "" {
-					if pn, pErr := strconv.Atoi(ps); pErr == nil && pn > 0 {
-						sc.Port = pn
-					}
-				}
-			}
-			sc.Limits.MaxContext = p.ContextWindow
-			return &sc
+		for _, n := range config.EngineNames(engines) {
+			p := engines[n]
+			fmt.Printf("%-16s %-6s %-7s %s  (%s)\n", n, p.Build, p.Launch, p.URL, p.Path)
 		}
 		return nil
 	}
-	if rc, ok := cfg.Roles[roleName]; ok {
-		if p, ok := cfg.Providers[rc.Provider]; ok {
-			if sc := toLaunch(p); sc != nil {
-				return sc
+
+	e, err := app.Setup(opt)
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case *replay != "":
+		path := *replay
+		if _, err := os.Stat(path); err != nil {
+			s, oerr := e.Sessions.Open(path)
+			if oerr != nil {
+				return err
 			}
+			path = s.Store.Path()
+			s.Close()
 		}
-	}
-	for _, p := range cfg.Providers {
-		if sc := toLaunch(p); sc != nil {
-			return sc
-		}
-	}
-	return nil
-}
-
-func runEngineStatus(cfg config.Config) error {
-	sc := findActiveEngineConfig(cfg)
-	if sc == nil {
-		return errors.New("no local inference provider configured")
-	}
-	ctx := context.Background()
-	sup := engine.NewSupervisor(*sc, nil, "", engine.DefaultProber{})
-	gpu, gpuErr := engine.DefaultProber{}.ProbeGPU(ctx)
-	ram, ramErr := engine.DefaultProber{}.ProbeRAM(ctx)
-	health, hErr := sup.ProbeHealth(ctx)
-	var (
-		bundle engine.ModelBundle
-		bErr   error
-	)
-	if strings.TrimSpace(sc.ModelStoreDir) != "" {
-		bundle, bErr = engine.DiscoverModelBundle(sc.ModelStoreDir)
-	}
-	var (
-		plan engine.HandshakePlan
-		pErr error
-	)
-	if hErr == nil && health.Loaded {
-		freeMiB, postWarns := engine.PostLoadHandshake(ctx, engine.DefaultProber{}, sc.Limits, gpu.FreeMiB)
-		plan = engine.HandshakePlan{
-			GPU:             gpu,
-			RAM:             ram,
-			EffectiveLimits: sc.Limits,
-			Warnings:        postWarns,
-			Safe:            freeMiB >= 512 || gpu.Available == false,
-		}
-	} else {
-		plan, pErr = engine.PreSpawnHandshake(ctx, engine.DefaultProber{}, sc.Limits, bundle)
-	}
-
-	out := map[string]any{
-		"backend":         engine.DriverDisplayName(sc.Kind, sc.EngineBin),
-		"endpoint":        sup.BaseURL(),
-		"health":          health,
-		"health_error":    errString(hErr),
-		"gpu":             gpu,
-		"gpu_error":       errString(gpuErr),
-		"ram":             ram,
-		"ram_error":       errString(ramErr),
-		"model_bundle":    bundle,
-		"bundle_error":    errString(bErr),
-		"handshake_plan":  plan,
-		"handshake_error": errString(pErr),
-	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	return enc.Encode(out)
-}
-
-func runStartEngine(cfg config.Config) error {
-	sc := findActiveEngineConfig(cfg)
-	if sc == nil {
-		return errors.New("no local inference provider configured")
-	}
-	sup := engine.NewSupervisor(*sc, nil, "", engine.DefaultProber{})
-	plan, health, err := sup.EnsureRunning(context.Background())
-	if err != nil {
-		return err
-	}
-	fmt.Printf("engine online: backend=%s endpoint=%s model=%s ctx=%d vram_free=%d MiB effective_reserve=%d MiB\n",
-		engine.DriverDisplayName(sc.Kind, sc.EngineBin), sup.BaseURL(), health.Model, health.MaxContext, plan.GPU.FreeMiB, plan.EffectiveLimits.VRAMReserveMiB)
-	for _, adj := range plan.Adjustments {
-		fmt.Printf("  adjustment: %s\n", adj)
-	}
-	for _, warn := range plan.Warnings {
-		fmt.Printf("  warning: %s\n", warn)
-	}
-	return nil
-}
-
-func runStopEngine(cfg config.Config) error {
-	report, err := engine.StopAllEngines(context.Background(), cfg, engine.DefaultProber{})
-	if err != nil {
-		return err
-	}
-	fmt.Printf("lostra stop-engine: scopes_stopped=%d pids_stopped=%d", len(report.StoppedScopes), len(report.StoppedPIDs))
-	if report.GPU.Available {
-		fmt.Printf(" vram_free=%d/%d MiB", report.GPU.FreeMiB, report.GPU.TotalMiB)
-	}
-	fmt.Println()
-	for _, s := range report.StoppedScopes {
-		fmt.Printf("  stopped scope: %s\n", s)
-	}
-	for _, pid := range report.StoppedPIDs {
-		fmt.Printf("  stopped pid: %d\n", pid)
-	}
-	return nil
-}
-
-func errString(err error) string {
-	if err == nil {
-		return ""
-	}
-	return err.Error()
-}
-
-func initSessionCodec(cfg config.Config, createIfMissing bool) (*sessioncrypto.Codec, string, error) {
-	if !cfg.Sessions.Encryption.Enabled {
-		return nil, "", nil
-	}
-	if createIfMissing {
-		return sessioncrypto.LoadOrCreateCodec(cfg.Sessions.Encryption.KeyFile)
-	}
-	return sessioncrypto.LoadCodecIfExists(cfg.Sessions.Encryption.KeyFile)
-}
-
-func runEncryptSessions(cfg config.Config, cwd, encryptDir string) error {
-	codec, keySource, err := sessioncrypto.LoadOrCreateCodec(cfg.Sessions.Encryption.KeyFile)
-	if err != nil {
-		return err
-	}
-	targetDir := strings.TrimSpace(encryptDir)
-	if targetDir == "" {
-		targetDir = filepath.Join(cwd, ".lostra")
-	}
-	rep, err := sessions.MigrateLostraDir(targetDir, codec)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("sessions encrypted: dir=%s key=%s sessions_converted=%d sessions_already_encrypted=%d index_encrypted=%v clipboard_converted=%d clipboard_already_encrypted=%d\n",
-		targetDir, keySource, rep.SessionsEncrypted, rep.SessionsAlreadyEncrypted, rep.IndexEncrypted, rep.ClipboardEncrypted, rep.ClipboardAlreadyEncrypted)
-	return nil
-}
-
-func resolveSession(cwd string, continueLatest bool, explicitID string, codec *sessioncrypto.Codec) (sessionID, sessionDir, storePath string, resumed *state.SessionState, err error) {
-	sessionsRoot := filepath.Join(cwd, ".lostra", "sessions")
-	if strings.TrimSpace(explicitID) != "" {
-		q := strings.TrimSpace(explicitID)
-		sessionID = q
-		sessionDir = filepath.Join(sessionsRoot, sessionID)
-		storePath = filepath.Join(sessionDir, "events.ndjson")
-		st, _, lErr := sessions.LoadTranscriptWithCodec(storePath, codec)
-		if lErr == nil {
-			return sessionID, sessionDir, storePath, st, nil
-		}
-		// Fallback: search by session ID prefix, slug, or title via Indexer.
-		idx := sessions.NewIndexerWithCodec(sessionsRoot, codec)
-		if _, rErr := idx.Refresh(); rErr == nil {
-			if hits := idx.Search(q, 5); len(hits) > 0 {
-				match := hits[0]
-				st, _, lErr2 := sessions.LoadTranscriptWithCodec(match.EventsPath, codec)
-				if lErr2 == nil {
-					return match.SessionID, filepath.Dir(match.EventsPath), match.EventsPath, st, nil
-				}
-			}
-		}
-		return "", "", "", nil, fmt.Errorf("resume session %s: %w", sessionID, lErr)
-	}
-	if continueLatest {
-		idx := sessions.NewIndexerWithCodec(sessionsRoot, codec)
-		list, rErr := idx.Refresh()
-		if rErr != nil {
-			return "", "", "", nil, rErr
-		}
-		if len(list) == 0 {
-			return "", "", "", nil, errors.New("no previous session found to continue (-c)")
-		}
-		latest := list[0]
-		for _, item := range list {
-			if item.TurnCount > 0 {
-				latest = item
-				break
-			}
-		}
-		st, _, lErr := sessions.LoadTranscriptWithCodec(latest.EventsPath, codec)
-		if lErr != nil {
-			return "", "", "", nil, lErr
-		}
-		return latest.SessionID, filepath.Dir(latest.EventsPath), latest.EventsPath, st, nil
-	}
-	sessionID = sessions.NewSessionID(time.Now().UTC())
-	sessionDir = filepath.Join(sessionsRoot, sessionID)
-	storePath = filepath.Join(sessionDir, "events.ndjson")
-	return sessionID, sessionDir, storePath, nil, nil
-}
-
-func runHeadless(cwd, sessionID, sessionDir, storePath string, cfg config.Config, prompt string, resumedState *state.SessionState, codec *sessioncrypto.Codec) error {
-	if strings.TrimSpace(prompt) == "" {
-		b := bus.New()
-		defer b.Close()
-
-		buildRole := cfg.Roles[config.RoleBuild]
-		startEnv, err := event.NewEnvelope(sessionID, "", event.TypeSessionStarted, event.SessionStartedPayload{
-			CWD:      cwd,
-			Role:     string(config.RoleBuild),
-			Provider: buildRole.Provider,
-			Model:    buildRole.Model,
-			Effort:   string(buildRole.Effort),
-			Headless: true,
-		})
+		return app.Replay(path, e, *replayMode, os.Stdout)
+	case *listSessions:
+		metas, err := e.Sessions.List()
 		if err != nil {
 			return err
 		}
-		committed, err := b.Publish(context.Background(), startEnv)
-		if err != nil {
-			return err
+		for _, m := range metas {
+			title := m.Title
+			if title == "" {
+				title = m.Preview
+			}
+			fmt.Printf("%s  %s  %3d turns  %s\n", m.ID, m.Updated.Local().Format("2006-01-02 15:04"), m.Turns, title)
 		}
-		st := state.NewSessionState()
-		if err := st.Apply(committed); err != nil {
-			return err
-		}
-		fmt.Printf("lostra headless ready: session=%s role=%s provider=%s model=%s seq=%d\n",
-			st.SessionID, st.ActiveRole, st.ActiveProvider, st.ActiveModel, st.LastSeq)
 		return nil
-	}
-
-	store, err := event.OpenStore(storePath, event.WithCodec(codec))
-	if err != nil {
-		return err
-	}
-	defer store.Close()
-
-	bPersisted := bus.New(bus.WithStore(store))
-	defer bPersisted.Close()
-
-	sub, err := bPersisted.Subscribe()
-	if err != nil {
-		return err
-	}
-	defer sub.Close()
-
-	if resumedState == nil {
-		buildRole := cfg.Roles[config.RoleBuild]
-		if startEnv, sErr := event.NewEnvelope(sessionID, "", event.TypeSessionStarted, event.SessionStartedPayload{
-			CWD:      cwd,
-			Role:     string(config.RoleBuild),
-			Provider: buildRole.Provider,
-			Model:    buildRole.Model,
-			Effort:   string(buildRole.Effort),
-			Headless: true,
-		}); sErr == nil {
-			_, _ = bPersisted.Publish(context.Background(), startEnv)
+	case *engineStatus:
+		c := e.Sup.Client
+		h, err := c.Health(ctx)
+		if err != nil {
+			return fmt.Errorf("%s: %w", c.BaseURL, err)
 		}
-	}
-
-	client := llm.NewOpenAIClient(nil)
-	rt := runtime.New(cfg, bPersisted, client, sessionID, cwd,
-		runtime.WithSessionPaths(sessionDir, storePath),
-		runtime.WithSessionCodec(codec),
-		runtime.WithAutoApprove(true),
-	)
-	if resumedState != nil {
-		rt.RestoreFromState(resumedState)
-	}
-	defer rt.Close()
-
-	if sup := rt.Supervisor(); sup != nil && sup.Config().AutoStart {
-		if _, _, sErr := sup.EnsureRunning(context.Background()); sErr != nil {
-			return fmt.Errorf("engine auto-start: %w", sErr)
+		fmt.Printf("%s: %s (loaded=%v loading=%v)\n", c.BaseURL, h.Status, h.Loaded, h.Loading)
+		if ms, err := c.Models(ctx); err == nil {
+			for _, m := range ms {
+				fmt.Printf("  %s  %s  ctx %d  %s\n", m.ID, m.Status.Value, m.MaxModelLen, strings.Join(m.Architecture.InputModalities, "+"))
+			}
 		}
-	}
-
-	if err := rt.SubmitPrompt(context.Background(), prompt, nil); err != nil {
-		return err
-	}
-
-	timeout := time.After(180 * time.Second)
-	for {
-		select {
-		case env := <-sub.Events():
-			if env.Type == event.TypeTextDelta {
-				p, _ := event.DecodePayload[event.TextDeltaPayload](env)
-				fmt.Print(p.Delta)
-			}
-			if env.Type == event.TypeError {
-				p, _ := event.DecodePayload[event.ErrorPayload](env)
-				return fmt.Errorf("%s: %s", p.Code, p.Message)
-			}
-			if env.Type == event.TypeTurnDone {
-				p, _ := event.DecodePayload[event.TurnDonePayload](env)
-				if p.FinishReason == "tool_calls" {
-					continue
-				}
-				fmt.Println()
-				if sup := rt.Supervisor(); sup != nil && !sup.Config().KeepAliveOnExit {
-					_ = sup.Stop()
-				}
-				return nil
-			}
-		case <-timeout:
-			return errors.New("headless prompt timed out")
+		return nil
+	case *startEngine:
+		e.Sup.OnStatus = printStatus
+		m, err := e.Sup.Ensure(ctx)
+		if err != nil {
+			return err
 		}
+		fmt.Printf("ready: %s at %s (ctx %d)\n", m.ID, e.Profile.URL, m.MaxModelLen)
+		return nil
+	case *stopEngine:
+		e.Sup.OnStatus = printStatus
+		// adopt a server an earlier lostra started
+		if _, err := e.Sup.Client.Health(ctx); err != nil {
+			return fmt.Errorf("no server at %s", e.Profile.URL)
+		}
+		if _, err := e.Sup.Ensure(ctx); err != nil {
+			return err
+		}
+		return e.Sup.Stop(ctx)
 	}
+
+	if *headless || len(prompts) > 0 {
+		if len(prompts) == 0 {
+			b, err := io.ReadAll(bufio.NewReader(os.Stdin))
+			if err != nil {
+				return err
+			}
+			if s := strings.TrimSpace(string(b)); s != "" {
+				prompts = append(prompts, s)
+			}
+		}
+		if len(prompts) == 0 {
+			return errors.New("--headless needs --prompt or text on stdin")
+		}
+		defer shutdown(e)
+		return app.Headless(ctx, e, prompts, os.Stdout, *jsonOut, *showReason)
+	}
+
+	defer shutdown(e)
+	return tui.Run(ctx, tui.Options{Cfg: e.Cfg, Bus: e.Bus, Engine: e.Sup, Boot: e.Boot})
 }
 
-func runReplay(cfg config.Config, path string, asJSON bool) error {
-	codec, _, err := initSessionCodec(cfg, false)
-	if err != nil {
-		return err
+func shutdown(e *app.Env) {
+	ctx, cancel := context.WithTimeout(context.Background(), 70*time.Second)
+	defer cancel()
+	e.Shutdown(ctx)
+}
+
+func printStatus(st engine.Status) {
+	switch {
+	case st.Percent >= 0 && st.Phase == engine.PhaseLoading:
+		fmt.Fprintf(os.Stderr, "%s %.0f%% %s\n", st.Phase, st.Percent, st.Message)
+	default:
+		fmt.Fprintf(os.Stderr, "%s: %s\n", st.Phase, st.Message)
 	}
-	st, envs, err := sessions.LoadTranscriptWithCodec(path, codec)
-	if err != nil {
-		return err
-	}
-	if asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(st)
-	}
-	fmt.Printf("replay ok: session=%s events=%d last_seq=%d turns=%d items=%d ended=%v\n",
-		st.SessionID, len(envs), st.LastSeq, st.TurnCount, len(st.Items), st.Ended)
-	return nil
 }

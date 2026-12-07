@@ -1,0 +1,12 @@
+# lostra engine profile — RTX 3090 (sm_86 Basalt port) with the Parasyte pack.
+# Copy to ~/.config/lostra/v2/engines/basalt-3090.yaml, or generate with:
+#   lostra --init-engine basalt-3090 --root <basalt> --serve-config <json> --build sm86
+kind: basalt
+build: sm86
+root: ~/basalt                          # Basalt install (holds bin/basalt and .venv)
+config: ~/basalt/configs/rtx3090.json  # basalt serve --config file
+# model: my-alias           # alias from the serve config (default: its only model)
+launch: auto                # auto: attach or start · attach: wait for one · never: attach only
+stop_on_exit: false         # keep the server warm for the next lostra
+startup_timeout: 5m
+stall_timeout: 3m

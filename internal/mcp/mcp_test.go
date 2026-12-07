@@ -1,185 +1,85 @@
-package mcp_test
+package mcp
 
 import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"sync"
+	"os"
 	"testing"
+	"time"
 
-	"lostra/internal/bus"
 	"lostra/internal/config"
-	"lostra/internal/event"
-	"lostra/internal/mcp"
+	"lostra/internal/gate"
 	"lostra/internal/tools"
 )
 
-type stdioPipe struct {
-	r   *io.PipeReader
-	w   *io.PipeWriter
-	alt io.Closer
-}
-
-func (p *stdioPipe) Read(b []byte) (int, error)  { return p.r.Read(b) }
-func (p *stdioPipe) Write(b []byte) (int, error) { return p.w.Write(b) }
-func (p *stdioPipe) Close() error {
-	_ = p.w.Close()
-	_ = p.r.Close()
-	if p.alt != nil {
-		_ = p.alt.Close()
+// TestMain doubles as a tiny MCP server when LOSTRA_FAKE_MCP is set.
+func TestMain(m *testing.M) {
+	if os.Getenv("LOSTRA_FAKE_MCP") == "1" {
+		fakeServer()
+		return
 	}
-	return nil
+	os.Exit(m.Run())
 }
 
-type mockPermGate struct {
-	decision string
-}
-
-func (g mockPermGate) Request(_ context.Context, req event.PermissionRequestPayload) (event.PermissionDecisionPayload, error) {
-	return event.PermissionDecisionPayload{
-		RequestID: req.RequestID,
-		CallID:    req.CallID,
-		Decision:  g.decision,
-	}, nil
-}
-
-func TestMCPStdioAndHTTPSSEBridge(t *testing.T) {
-	// 1. Mock stdio MCP server over io.Pipe.
-	c2sR, c2sW := io.Pipe()
-	s2cR, s2cW := io.Pipe()
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		br := bufio.NewReader(c2sR)
-		for {
-			line, err := br.ReadBytes('\n')
-			if err != nil {
-				return
-			}
-			var req struct {
-				ID     *int64         `json:"id"`
-				Method string         `json:"method"`
-				Params map[string]any `json:"params"`
-			}
-			if json.Unmarshal(line, &req) != nil || req.ID == nil {
-				continue
-			}
-			var result any
-			switch req.Method {
-			case "initialize":
-				result = map[string]any{"protocolVersion": "2024-11-05"}
-			case "tools/list":
-				result = map[string]any{
-					"tools": []map[string]any{
-						{"name": "echo", "description": "Echo via stdio MCP"},
-					},
-				}
-			case "tools/call":
-				args, _ := req.Params["arguments"].(map[string]any)
-				result = map[string]any{
-					"content": []map[string]any{{"type": "text", "text": fmt.Sprintf("stdio:%v", args["msg"])}},
-				}
-			}
-			resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": *req.ID, "result": result})
-			_, _ = s2cW.Write(append(resp, '\n'))
-		}
-	}()
-	defer func() {
-		_ = c2sR.Close()
-		_ = s2cW.Close()
-		wg.Wait()
-	}()
-
-	// 2. Mock HTTP/SSE MCP server.
-	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func fakeServer() {
+	sc := bufio.NewScanner(os.Stdin)
+	out := json.NewEncoder(os.Stdout)
+	for sc.Scan() {
 		var req struct {
-			ID     int64          `json:"id"`
-			Method string         `json:"method"`
-			Params map[string]any `json:"params"`
+			ID     *int            `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-
+		if json.Unmarshal(sc.Bytes(), &req) != nil || req.ID == nil {
+			continue
+		}
 		var result any
 		switch req.Method {
 		case "initialize":
-			result = map[string]any{"protocolVersion": "2024-11-05"}
+			result = map[string]any{"protocolVersion": protocolVersion, "capabilities": map[string]any{"tools": map[string]any{}},
+				"serverInfo": map[string]any{"name": "fake"}}
 		case "tools/list":
-			result = map[string]any{
-				"tools": []map[string]any{
-					{"name": "ping", "description": "Ping via HTTP SSE MCP"},
-				},
-			}
+			result = map[string]any{"tools": []any{map[string]any{"name": "echo", "description": "echo text",
+				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string"}}},
+				"annotations": map[string]any{"readOnlyHint": true}}}}
 		case "tools/call":
-			result = map[string]any{
-				"content": []map[string]any{{"type": "text", "text": "pong-sse"}},
+			var p struct {
+				Arguments struct{ Text string } `json:"arguments"`
 			}
+			json.Unmarshal(req.Params, &p)
+			result = map[string]any{"content": []any{map[string]any{"type": "text", "text": "echo: " + p.Arguments.Text}}}
+		default:
+			out.Encode(map[string]any{"jsonrpc": "2.0", "id": *req.ID, "error": map[string]any{"code": -32601, "message": "nope"}})
+			continue
 		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		payload, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
-	}))
-	defer httpSrv.Close()
-
-	cfg := config.DefaultConfig()
-	cfg.MCP.Servers = map[string]config.MCPServerConfig{
-		"remote": {Transport: "http", URL: httpSrv.URL, Enabled: true},
+		out.Encode(map[string]any{"jsonrpc": "2.0", "id": *req.ID, "result": result})
 	}
+}
 
-	mgr := mcp.NewManager(cfg.MCP)
-	mgr.RegisterClient(mcp.NewStdioClientFromStream("local", &stdioPipe{r: s2cR, w: c2sW, alt: s2cW}))
-	defer mgr.Close()
-
-	reg := tools.NewDefaultRegistry()
-	count, err := mgr.ConnectAndRegister(context.Background(), reg)
+func TestStdioRoundTrip(t *testing.T) {
+	exe, _ := os.Executable()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := Start(ctx, "fake srv", exe, []string{"-test.run=^$"}, map[string]string{"LOSTRA_FAKE_MCP": "1"})
 	if err != nil {
-		t.Fatalf("ConnectAndRegister: %v", err)
+		t.Fatal(err)
 	}
-	if count != 2 {
-		t.Fatalf("expected 2 registered MCP tools, got %d", count)
+	defer c.Close()
+	list, err := c.ListTools(ctx)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("%v %v", list, err)
 	}
-
-	b := bus.New()
-	defer b.Close()
-
-	// Verify stdio MCP tool invocation with allow_once permission gate.
-	stdioTool, ok := reg.Get("mcp:local:echo")
-	if !ok {
-		t.Fatal("missing mcp:local:echo")
+	tool := Tool{Client: c, Info: list[0]}
+	if tool.Name() != "mcp__fake_srv__echo" || !tool.ReadOnly() {
+		t.Fatalf("name %s ro %v", tool.Name(), tool.ReadOnly())
 	}
-	ecAllow := tools.ExecContext{
-		WorkspaceRoot:  t.TempDir(),
-		Bus:            b,
-		SessionID:      "ses_mcp",
-		TurnID:         "trn_1",
-		CallID:         "call_1",
-		Config:         cfg,
-		PermissionGate: mockPermGate{decision: "allow_once"},
+	g, _ := gate.New(config.Permissions{Default: "ask"})
+	res, err := tool.Run(ctx, &tools.Env{Gate: g, OutputLimit: 1000}, json.RawMessage(`{"text":"hi"}`))
+	if err != nil || res.Output != "echo: hi" {
+		t.Fatalf("%+v %v", res, err)
 	}
-	res1, err := stdioTool.Execute(context.Background(), ecAllow, map[string]any{"msg": "hi"})
-	if err != nil || !res1.OK || !strings.Contains(res1.Output, "stdio:hi") {
-		t.Fatalf("stdio MCP tool failed: %+v err=%v", res1, err)
-	}
-
-	// Verify HTTP/SSE MCP tool invocation and deny gating.
-	httpTool, ok := reg.Get("mcp:remote:ping")
-	if !ok {
-		t.Fatal("missing mcp:remote:ping")
-	}
-	res2, err := httpTool.Execute(context.Background(), ecAllow, map[string]any{})
-	if err != nil || !res2.OK || !strings.Contains(res2.Output, "pong-sse") {
-		t.Fatalf("HTTP SSE MCP tool failed: %+v err=%v", res2, err)
-	}
-
-	ecDeny := ecAllow
-	ecDeny.PermissionGate = mockPermGate{decision: "deny"}
-	resDenied, err := httpTool.Execute(context.Background(), ecDeny, map[string]any{})
-	if err != nil || resDenied.OK {
-		t.Fatalf("expected permission denial for MCP tool, got %+v err=%v", resDenied, err)
+	if _, err := c.call(ctx, "bogus", nil); err == nil {
+		t.Fatal("want rpc error")
 	}
 }

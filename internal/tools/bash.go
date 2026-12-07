@@ -3,150 +3,137 @@ package tools
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"lostra/internal/gate"
 )
 
-const (
-	defaultBashTimeout = 30 * time.Second
-	maxBashOutputBytes = 64 * 1024
-)
+// Bash runs a shell command in the workspace.
+type Bash struct{}
 
-// BashTool executes shell commands gated by the scoped permission engine and
-// streams incremental stdout/stderr deltas onto the event bus.
-type BashTool struct{}
-
-func (t *BashTool) Name() string   { return "bash" }
-func (t *BashTool) ReadOnly() bool { return false }
-func (t *BashTool) Description() string {
-	return "Execute a shell command in the workspace root subject to scoped permission rules."
+func (Bash) Name() string   { return "bash" }
+func (Bash) ReadOnly() bool { return false }
+func (Bash) Description() string {
+	return "Run a bash command in the workspace root (non-interactive; stdin is closed). Output is combined " +
+		"stdout+stderr, truncated when long. timeout_s defaults to the configured limit (max 1800)."
 }
-func (t *BashTool) Parameters() map[string]any {
-	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"command":    map[string]any{"type": "string", "description": "Shell command to execute"},
-			"timeout_ms": map[string]any{"type": "integer", "description": "Timeout in milliseconds (default 30000)"},
-		},
-		"required": []string{"command"},
-	}
+func (Bash) Schema() json.RawMessage {
+	return schema(`"command":{"type":"string"},"timeout_s":{"type":"integer"},`+
+		`"description":{"type":"string","description":"what the command does, in a few words"}`, "command")
 }
 
-func (t *BashTool) Execute(ctx context.Context, ec ExecContext, args map[string]any) (Result, error) {
-	command := strings.TrimSpace(argString(args, "command"))
-	if command == "" {
-		return Result{OK: false, Summary: "bash: missing command", Output: "command argument is required"}, nil
-	}
+// lockedBuffer collects output while streaming it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	cb  func(string)
+}
 
-	inWS := commandStaysInWorkspace(command)
-	if ok, reason, pErr := checkPermission(ctx, ec, t.Name(), command, inWS); pErr != nil {
-		return Result{OK: false, Summary: "bash cancelled: " + command, Output: reason}, pErr
-	} else if !ok {
-		return Result{OK: false, Summary: "bash denied: " + command, Output: reason}, nil
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	b.buf.Write(p)
+	b.mu.Unlock()
+	if b.cb != nil {
+		b.cb(string(p))
 	}
+	return len(p), nil
+}
 
-	timeout := defaultBashTimeout
-	if ms := argInt(args, "timeout_ms", 0); ms > 0 {
-		timeout = time.Duration(ms) * time.Millisecond
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (Bash) Run(ctx context.Context, env *Env, args json.RawMessage) (Result, error) {
+	var a struct {
+		Command     string `json:"command"`
+		TimeoutS    int    `json:"timeout_s"`
+		Description string `json:"description"`
 	}
-	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	if err := decode(args, &a); err != nil {
+		return Errorf("%v", err), nil
+	}
+	if strings.TrimSpace(a.Command) == "" {
+		return Errorf("command is required"), nil
+	}
+	summary := a.Command
+	if a.Description != "" {
+		summary = a.Description + ": " + a.Command
+	}
+	ans, err := env.Gate.Check(ctx, gate.Request{Tool: "bash", Target: a.Command, Summary: summary})
+	if err != nil {
+		return Result{}, err
+	}
+	if !ans.Allow {
+		return Result{Output: deniedText(ans), IsError: true}, nil
+	}
+	timeout := env.BashTimeout
+	if a.TimeoutS > 0 {
+		timeout = time.Duration(min(a.TimeoutS, 1800)) * time.Second
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, "bash", "-lc", command)
-	if ec.WorkspaceRoot != "" {
-		cmd.Dir = ec.WorkspaceRoot
+	cmd := exec.Command("bash", "-c", a.Command)
+	cmd.Dir = env.Workspace
+	cmd.Stdin = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = append(os.Environ(), "LOSTRA=1", "TERM=dumb", "NO_COLOR=1", "GIT_PAGER=cat", "PAGER=cat")
+	for k, v := range env.ExtraEnv {
+		cmd.Env = append(cmd.Env, k+"="+v)
 	}
-
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return Result{OK: false, Summary: "bash pipe error", Output: err.Error()}, nil
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return Result{OK: false, Summary: "bash pipe error", Output: err.Error()}, nil
-	}
-
+	out := &lockedBuffer{cb: env.Output}
+	cmd.Stdout, cmd.Stderr = out, out
+	start := time.Now()
 	if err := cmd.Start(); err != nil {
-		return Result{OK: false, Summary: "bash start failed", Output: err.Error()}, nil
+		return Errorf("%v", err), nil
 	}
-
-	var (
-		outMu     sync.Mutex
-		outBuf    bytes.Buffer
-		truncated bool
-	)
-	appendChunk := func(streamName, chunk string) {
-		outMu.Lock()
-		if outBuf.Len() < maxBashOutputBytes {
-			rem := maxBashOutputBytes - outBuf.Len()
-			if len(chunk) > rem {
-				outBuf.WriteString(chunk[:rem])
-				truncated = true
-			} else {
-				outBuf.WriteString(chunk)
-			}
-		} else {
-			truncated = true
-		}
-		outMu.Unlock()
-		emitToolOutput(cmdCtx, ec, streamName, chunk)
-	}
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go readPipeChunks(stdoutPipe, "stdout", appendChunk, &wg)
-	go readPipeChunks(stderrPipe, "stderr", appendChunk, &wg)
-
-	wg.Wait()
-	waitErr := cmd.Wait()
-
-	outMu.Lock()
-	output := outBuf.String()
-	isTrunc := truncated
-	outMu.Unlock()
-
-	if waitErr != nil {
-		if ctx.Err() != nil {
-			return Result{OK: false, Summary: "bash cancelled: " + command, Output: output, Truncated: isTrunc}, ctx.Err()
-		}
-		return Result{
-			OK:        false,
-			Summary:   fmt.Sprintf("bash failed (%v): %s", waitErr, command),
-			Output:    strings.TrimSpace(output + "\n" + waitErr.Error()),
-			Truncated: isTrunc,
-		}, nil
-	}
-
-	return Result{
-		OK:        true,
-		Summary:   fmt.Sprintf("bash ok: %s", command),
-		Output:    output,
-		Truncated: isTrunc,
-	}, nil
-}
-
-func readPipeChunks(r io.Reader, streamName string, onChunk func(string, string), wg *sync.WaitGroup) {
-	defer wg.Done()
-	buf := make([]byte, 4096)
-	for {
-		n, err := r.Read(buf)
-		if n > 0 {
-			onChunk(streamName, string(buf[:n]))
-		}
-		if err != nil {
-			return
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	var werr error
+	select {
+	case werr = <-done:
+	case <-rctx.Done():
+		// kill the whole group: background children too
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		select {
+		case werr = <-done:
+		case <-time.After(3 * time.Second):
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			werr = <-done
 		}
 	}
-}
-
-func commandStaysInWorkspace(cmd string) bool {
-	lower := strings.ToLower(cmd)
-	if strings.Contains(lower, " /") || strings.Contains(lower, "../") || strings.Contains(lower, "~/") {
-		return false
+	text := env.Limit(out.String())
+	code := 0
+	var ee *exec.ExitError
+	if errors.As(werr, &ee) {
+		code = ee.ExitCode()
+	} else if werr != nil {
+		code = -1
 	}
-	return true
+	meta := map[string]any{"exit": code, "ms": time.Since(start).Milliseconds()}
+	switch {
+	case errors.Is(rctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil:
+		return Result{Output: fmt.Sprintf("%s\n[timed out after %s; process group killed]", text, timeout), IsError: true, Meta: meta}, nil
+	case ctx.Err() != nil:
+		return Result{Output: text + "\n[cancelled]", IsError: true, Meta: meta}, nil
+	case code != 0:
+		return Result{Output: fmt.Sprintf("%s\n[exit %d]", text, code), IsError: true, Meta: meta}, nil
+	}
+	if text == "" {
+		text = "(no output)"
+	}
+	return Result{Output: text, Meta: meta}, nil
 }

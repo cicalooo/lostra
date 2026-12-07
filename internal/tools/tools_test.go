@@ -2,225 +2,132 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
-	"lostra/internal/bus"
 	"lostra/internal/config"
-	"lostra/internal/diff"
-	"lostra/internal/event"
+	"lostra/internal/gate"
 	"lostra/internal/hashline"
 )
 
-type stubDiffReviewer struct {
-	fn func(diff.FileDiff) DiffReviewResult
+func testEnv(t *testing.T, perms config.Permissions) *Env {
+	t.Helper()
+	if perms.Default == "" {
+		perms.Default = "allow"
+	}
+	g, err := gate.New(perms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Env{Workspace: t.TempDir(), Gate: g, BashTimeout: 5 * time.Second, OutputLimit: 4096}
 }
 
-func (s stubDiffReviewer) Review(_ context.Context, fd diff.FileDiff) (DiffReviewResult, error) {
-	return s.fn(fd), nil
+func run(t *testing.T, tool Tool, env *Env, args any) Result {
+	t.Helper()
+	b, _ := json.Marshal(args)
+	r, err := tool.Run(context.Background(), env, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }
 
-type stubPermGate struct {
-	calls int
-	dec   string
-}
-
-func (g *stubPermGate) Request(_ context.Context, req event.PermissionRequestPayload) (event.PermissionDecisionPayload, error) {
-	g.calls++
-	return event.PermissionDecisionPayload{
-		RequestID: req.RequestID,
-		CallID:    req.CallID,
-		Decision:  g.dec,
-	}, nil
-}
-
-func TestReadGlobRgAndASTSearch(t *testing.T) {
-	ws := t.TempDir()
-	_ = os.MkdirAll(filepath.Join(ws, "pkg"), 0o755)
-	goFile := filepath.Join(ws, "pkg", "sample.go")
-	src := "package pkg\n\ntype Widget struct {\n\tName string\n}\n\nfunc BuildWidget(name string) Widget {\n\treturn Widget{Name: name}\n}\n"
-	_ = os.WriteFile(goFile, []byte(src), 0o644)
-
-	ec := ExecContext{WorkspaceRoot: ws, Config: config.DefaultConfig()}
-
-	// read emits line:hash| lines.
-	readRes, err := (&ReadTool{}).Execute(context.Background(), ec, map[string]any{"path": "pkg/sample.go"})
-	if err != nil || !readRes.OK {
-		t.Fatalf("read failed: res=%+v err=%v", readRes, err)
+func TestReadEditWrite(t *testing.T) {
+	env := testEnv(t, config.Permissions{})
+	r := run(t, Write{}, env, map[string]any{"path": "a/b.txt", "content": "one\ntwo\nthree"})
+	if r.IsError || !strings.Contains(r.Output, "created a/b.txt") {
+		t.Fatalf("write: %+v", r)
 	}
-	wantLine7 := "7:" + hashline.HashLine("func BuildWidget(name string) Widget {") + "| func BuildWidget(name string) Widget {"
-	if !strings.Contains(readRes.Output, wantLine7) {
-		t.Fatalf("expected anchored line %q in read output:\n%s", wantLine7, readRes.Output)
+	data, _ := os.ReadFile(filepath.Join(env.Workspace, "a/b.txt"))
+	if string(data) != "one\ntwo\nthree\n" {
+		t.Fatalf("content %q", data)
 	}
-
-	// glob matches **/*.go.
-	globRes, err := (&GlobTool{}).Execute(context.Background(), ec, map[string]any{"pattern": "**/*.go"})
-	if err != nil || !globRes.OK || !strings.Contains(globRes.Output, "pkg/sample.go") {
-		t.Fatalf("glob failed: %+v err=%v", globRes, err)
+	r = run(t, Read{}, env, map[string]any{"path": "a/b.txt"})
+	if !strings.Contains(r.Output, "2:"+hashline.Hash("two")+"| two") {
+		t.Fatalf("read: %s", r.Output)
 	}
-
-	// rg finds BuildWidget.
-	rgRes, err := (&RgTool{}).Execute(context.Background(), ec, map[string]any{"pattern": "BuildWidget"})
-	if err != nil || !rgRes.OK || !strings.Contains(rgRes.Output, "BuildWidget") {
-		t.Fatalf("rg failed: %+v err=%v", rgRes, err)
+	r = run(t, Edit{}, env, map[string]any{"path": "a/b.txt", "ops": []map[string]string{
+		{"op": "replace", "start": hashline.Anchor(2, "two"), "content": "TWO"}}})
+	if r.IsError || !strings.Contains(r.Diff, "+TWO") {
+		t.Fatalf("edit: %+v", r)
 	}
-
-	// ast_search finds struct Widget and func BuildWidget.
-	astRes, err := (&ASTSearchTool{}).Execute(context.Background(), ec, map[string]any{"kind": "func", "query": "BuildWidget"})
-	if err != nil || !astRes.OK || !strings.Contains(astRes.Output, "[func BuildWidget]") {
-		t.Fatalf("ast_search failed: %+v err=%v", astRes, err)
+	r = run(t, Edit{}, env, map[string]any{"path": "a/b.txt", "ops": []map[string]string{
+		{"op": "replace", "start": hashline.Anchor(2, "two"), "content": "again"}}})
+	if !r.IsError || !strings.Contains(r.Output, "stale") {
+		t.Fatalf("stale edit should fail: %+v", r)
 	}
 }
 
-func TestEditToolConflictAndPartialHunkReview(t *testing.T) {
-	ws := t.TempDir()
-	var lines []string
-	for i := 1; i <= 20; i++ {
-		lines = append(lines, "val_"+string(rune('A'+i-1)))
-	}
-	orig := strings.Join(lines, "\n") + "\n"
-	target := filepath.Join(ws, "multi.txt")
-	_ = os.WriteFile(target, []byte(orig), 0o644)
-
-	editTool := &EditTool{}
-	ec := ExecContext{WorkspaceRoot: ws, Config: config.DefaultConfig()}
-
-	// 1. Wrong hash triggers conflict diagnostic without writing.
-	conflictRes, err := editTool.Execute(context.Background(), ec, map[string]any{
-		"path": "multi.txt",
-		"edits": []any{
-			map[string]any{"kind": "replace", "start": "2:000", "new_text": "changed"},
-		},
-	})
-	if err != nil || conflictRes.OK || !strings.Contains(conflictRes.Output, "hashline mismatch") {
-		t.Fatalf("expected conflict diagnostic, got %+v err=%v", conflictRes, err)
-	}
-
-	// 2. Valid anchors with partial hunk reviewer accepting only hunk 0.
-	ec.DiffReviewer = stubDiffReviewer{
-		fn: func(fd diff.FileDiff) DiffReviewResult {
-			if len(fd.Hunks) != 2 {
-				t.Fatalf("expected 2 hunks, got %d", len(fd.Hunks))
-			}
-			return DiffReviewResult{
-				Decision:      "partial",
-				AcceptedHunks: []int{0},
-				RejectedHunks: []int{1},
-			}
-		},
-	}
-
-	res, err := editTool.Execute(context.Background(), ec, map[string]any{
-		"path": "multi.txt",
-		"edits": []any{
-			map[string]any{"kind": "replace", "start": "2:" + hashline.HashLine(lines[1]), "new_text": "val_B_new"},
-			map[string]any{"kind": "replace", "start": "18:" + hashline.HashLine(lines[17]), "new_text": "val_R_new"},
-		},
-	})
-	if err != nil || !res.OK {
-		t.Fatalf("partial edit failed: %+v err=%v", res, err)
-	}
-	disk, _ := os.ReadFile(target)
-	if !strings.Contains(string(disk), "val_B_new") || strings.Contains(string(disk), "val_R_new") {
-		t.Fatalf("disk content did not match partial hunk selection:\n%s", string(disk))
-	}
-}
-
-func TestBashToolPermissionsAndStreamingOutput(t *testing.T) {
-	ws := t.TempDir()
-	b := bus.New()
-	defer b.Close()
-	sub, _ := b.Subscribe()
-	defer sub.Close()
-
-	gate := &stubPermGate{dec: "allow_always"}
-	allows := NewSessionAllowList()
-	bash := &BashTool{}
-
-	ec := ExecContext{
-		WorkspaceRoot:  ws,
-		Bus:            b,
-		SessionID:      "ses_bash",
-		TurnID:         "trn_1",
-		CallID:         "call_1",
-		Config:         config.DefaultConfig(),
-		PermissionGate: gate,
-		SessionAllows:  allows,
-	}
-
-	// Denied command blocked without invoking gate.
-	denyRes, err := bash.Execute(context.Background(), ec, map[string]any{"command": "rm -rf /etc"})
-	if err != nil || denyRes.OK || gate.calls != 0 {
-		t.Fatalf("expected deny without prompt, got %+v gateCalls=%d err=%v", denyRes, gate.calls, err)
-	}
-
-	// Ask command prompts once; allow_always caches so second run skips gate.
-	res1, err := bash.Execute(context.Background(), ec, map[string]any{"command": "echo hello_lostra"})
-	if err != nil || !res1.OK || !strings.Contains(res1.Output, "hello_lostra") || gate.calls != 1 {
-		t.Fatalf("first bash failed: %+v calls=%d err=%v", res1, gate.calls, err)
-	}
-	res2, err := bash.Execute(context.Background(), ec, map[string]any{"command": "echo hello_lostra"})
-	if err != nil || !res2.OK || gate.calls != 1 {
-		t.Fatalf("second bash should reuse session allow: %+v calls=%d err=%v", res2, gate.calls, err)
-	}
-
-	// Confirm tool_output_delta was streamed on the bus.
-	var sawDelta bool
-	for {
-		select {
-		case env := <-sub.Events():
-			if env.Type == event.TypeToolOutputDelta {
-				sawDelta = true
-			}
-		default:
-			goto done
+func TestEditPartialHunks(t *testing.T) {
+	env := testEnv(t, config.Permissions{ReviewEdits: true})
+	env.Gate.SetPrompter(func(ctx context.Context, r gate.Request, s string) (gate.Answer, error) {
+		if len(r.Hunks) != 2 {
+			t.Errorf("hunks %d", len(r.Hunks))
 		}
+		return gate.Answer{Allow: true, Hunks: map[int]bool{1: true}}, nil
+	})
+	p := filepath.Join(env.Workspace, "f.txt")
+	os.WriteFile(p, []byte("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"), 0o644)
+	r := run(t, Write{}, env, map[string]any{"path": "f.txt", "content": "A\nb\nc\nd\ne\nf\ng\nh\ni\nJ\n"})
+	if r.IsError || !strings.Contains(r.Output, "only some hunks") {
+		t.Fatalf("%+v", r)
 	}
-done:
-	if !sawDelta {
-		t.Fatal("expected at least one tool_output_delta event")
+	data, _ := os.ReadFile(p)
+	if string(data) != "a\nb\nc\nd\ne\nf\ng\nh\ni\nJ\n" {
+		t.Fatalf("content %q", data)
 	}
 }
 
-func TestReadAndRgBoundedForHugeContext(t *testing.T) {
-	ws := t.TempDir()
-	binPath := filepath.Join(ws, "blob.bin")
-	_ = os.WriteFile(binPath, []byte{0x00, 0x01, 0x02, 'a', 'b'}, 0o644)
+func TestDeniedWrite(t *testing.T) {
+	env := testEnv(t, config.Permissions{Deny: []string{"write(secret*)"}})
+	r := run(t, Write{}, env, map[string]any{"path": "secret.txt", "content": "x"})
+	if !r.IsError || !strings.Contains(r.Output, "denied") {
+		t.Fatalf("%+v", r)
+	}
+	if _, err := os.Stat(filepath.Join(env.Workspace, "secret.txt")); err == nil {
+		t.Fatal("file written despite deny")
+	}
+}
 
-	ec := ExecContext{WorkspaceRoot: ws, Config: config.DefaultConfig()}
-	readTool := &ReadTool{}
-	binRes, err := readTool.Execute(context.Background(), ec, map[string]any{"path": "blob.bin"})
-	if err != nil || binRes.OK {
-		t.Fatalf("expected binary read skip, got %+v err=%v", binRes, err)
+func TestBash(t *testing.T) {
+	env := testEnv(t, config.Permissions{})
+	var streamed strings.Builder
+	env.Output = func(s string) { streamed.WriteString(s) }
+	r := run(t, Bash{}, env, map[string]any{"command": "echo hi; echo err >&2; exit 3"})
+	if !r.IsError || !strings.Contains(r.Output, "hi") || !strings.Contains(r.Output, "[exit 3]") || !strings.Contains(streamed.String(), "err") {
+		t.Fatalf("%+v streamed=%q", r, streamed.String())
 	}
+	r = run(t, Bash{}, env, map[string]any{"command": "sleep 30 & sleep 30", "timeout_s": 1})
+	if !r.IsError || !strings.Contains(r.Output, "timed out") {
+		t.Fatalf("%+v", r)
+	}
+}
 
-	// Giant text file (>48 KiB output in one read) must truncate cleanly.
-	var bigLines []string
-	line := strings.Repeat("A", 200)
-	for i := 0; i < 400; i++ {
-		bigLines = append(bigLines, line)
+func TestGlobGrep(t *testing.T) {
+	env := testEnv(t, config.Permissions{})
+	for _, f := range []string{"a.go", "x/b.go", "x/y/c.go", "x/readme.md"} {
+		p := filepath.Join(env.Workspace, f)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte("package main\nfunc Hello() {}\n"), 0o644)
 	}
-	bigPath := filepath.Join(ws, "huge.txt")
-	_ = os.WriteFile(bigPath, []byte(strings.Join(bigLines, "\n")), 0o644)
-
-	bigRes, err := readTool.Execute(context.Background(), ec, map[string]any{"path": "huge.txt", "limit": 500})
-	if err != nil || !bigRes.OK || !bigRes.Truncated {
-		t.Fatalf("expected truncated read result, got ok=%v trunc=%v err=%v", bigRes.OK, bigRes.Truncated, err)
+	r := run(t, Glob{}, env, map[string]any{"pattern": "**/*.go"})
+	if strings.Count(r.Output, ".go") != 3 {
+		t.Fatalf("glob: %s", r.Output)
 	}
-	if len(bigRes.Output) > maxReadOutputBytes+256 {
-		t.Fatalf("read output exceeded cap: %d bytes", len(bigRes.Output))
+	r = run(t, Glob{}, env, map[string]any{"pattern": "x/*.go"})
+	if strings.TrimSpace(r.Output) != "x/b.go" {
+		t.Fatalf("glob x/*.go: %q", r.Output)
 	}
-
-	// RgTool must cap single-line lengths and total output bytes cleanly.
-	longLine := "MATCH_TOKEN " + strings.Repeat("Z", 1200)
-	_ = os.WriteFile(filepath.Join(ws, "long.txt"), []byte(longLine+"\n"), 0o644)
-	rgRes, err := (&RgTool{}).Execute(context.Background(), ec, map[string]any{"pattern": "MATCH_TOKEN"})
-	if err != nil || !rgRes.OK {
-		t.Fatalf("rg failed: %+v err=%v", rgRes, err)
+	r = run(t, Grep{}, env, map[string]any{"pattern": "func Hel+o", "glob": "*.go"})
+	if strings.Count(r.Output, "Hello") != 3 {
+		t.Fatalf("grep: %s", r.Output)
 	}
-	if len(rgRes.Output) > maxRgLineBytes+16 {
-		t.Fatalf("rg single line not clipped: len=%d", len(rgRes.Output))
+	res, _ := grepFallback(context.Background(), env, "hello", ".", "*.md", true, 10)
+	if !strings.Contains(res.Output, "readme.md:2:") {
+		t.Fatalf("fallback: %s", res.Output)
 	}
 }

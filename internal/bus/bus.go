@@ -1,300 +1,163 @@
-// Package bus implements the in-process typed pub/sub event bus connecting
-// the agent runtime to the reactive TUI and headless observers.
+// Package bus delivers events from the agent to observers.
+//
+// Persisted events are appended to the store before delivery, under one lock,
+// so seq order equals delivery order. Publishing never blocks on a slow
+// subscriber: each subscription is an unbounded queue in which consecutive
+// streaming deltas of the same kind are merged, so a busy UI just receives
+// larger fragments.
 package bus
 
 import (
-	"context"
-	"encoding/json"
-	"errors"
 	"sync"
-	"sync/atomic"
-	"time"
 
 	"lostra/internal/event"
 )
 
-const defaultBufferSize = 4096
-
-// ErrClosed is returned when publishing or subscribing to a closed Bus.
-var ErrClosed = errors.New("bus: closed")
-
-// Option configures a Bus instance.
-type Option func(*Bus)
-
-// WithStore attaches an append-only event.Store so every published event is
-// persisted and sequenced before subscriber fan-out.
-func WithStore(store *event.Store) Option {
-	return func(b *Bus) {
-		b.store = store
-	}
-}
-
-// WithBufferSize sets the default channel buffer capacity for new subscribers.
-func WithBufferSize(size int) Option {
-	return func(b *Bus) {
-		if size > 0 {
-			b.defaultBuf = size
-		}
-	}
-}
-
-// SubOption configures an individual Subscription.
-type SubOption func(*subConfig)
-
-type subConfig struct {
-	bufferSize  int
-	nonBlocking bool
-}
-
-// WithSubBuffer overrides the channel buffer size for a single subscription.
-func WithSubBuffer(size int) SubOption {
-	return func(c *subConfig) {
-		if size > 0 {
-			c.bufferSize = size
-		}
-	}
-}
-
-// NonBlocking drops new events instead of blocking Publish if the subscriber's
-// channel buffer is full, incrementing Subscription.Dropped().
-func NonBlocking() SubOption {
-	return func(c *subConfig) {
-		c.nonBlocking = true
-	}
-}
-
-// Subscription represents an active event stream consumer.
-type Subscription struct {
-	id          uint64
-	bus         *Bus
-	ch          chan event.Envelope
-	done        chan struct{}
-	nonBlocking bool
-	dropped     atomic.Uint64
-	closeOnce   sync.Once
-}
-
-// Events returns the read-only channel delivering committed Envelopes in order.
-func (s *Subscription) Events() <-chan event.Envelope {
-	return s.ch
-}
-
-// Dropped returns the number of events dropped due to a full buffer when
-// NonBlocking() is enabled.
-func (s *Subscription) Dropped() uint64 {
-	return s.dropped.Load()
-}
-
-// Close unsubscribes from the Bus and closes the subscription signal channel.
-func (s *Subscription) Close() {
-	s.closeOnce.Do(func() {
-		close(s.done)
-		s.bus.removeSubscriber(s.id)
-	})
-}
-
-// Bus provides ordered commit-before-broadcast pub/sub for event.Envelope.
+// Bus fans events out to subscribers and the store.
 type Bus struct {
-	store      *event.Store
-	defaultBuf int
+	mu      sync.Mutex
+	store   *event.Store
+	subs    map[*Sub]struct{}
+	session string
+}
 
-	pubMu  sync.Mutex // Serializes commit + subscriber fan-out ordering.
-	subMu  sync.RWMutex
-	subs   map[uint64]*Subscription
-	nextID uint64
-	seq    uint64
+// New creates a bus writing persisted events to store (may be nil).
+func New(store *event.Store, session string) *Bus {
+	return &Bus{store: store, subs: map[*Sub]struct{}{}, session: session}
+}
+
+// SetStore switches the backing store (session switch).
+func (b *Bus) SetStore(store *event.Store, session string) {
+	b.mu.Lock()
+	b.store, b.session = store, session
+	b.mu.Unlock()
+}
+
+// Store returns the current store.
+func (b *Bus) Store() *event.Store {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.store
+}
+
+// Session returns the current session id.
+func (b *Bus) Session() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.session
+}
+
+// Emit builds and publishes an event in the current session.
+func (b *Bus) Emit(turn string, t event.Type, payload any) (event.Envelope, error) {
+	return b.Publish(event.New(b.Session(), turn, t, payload))
+}
+
+// Publish persists (when applicable) and delivers e.
+func (b *Bus) Publish(e event.Envelope) (event.Envelope, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if e.Session == "" {
+		e.Session = b.session
+	}
+	var err error
+	if e.Type.Persisted() && b.store != nil {
+		e, err = b.store.Append(e)
+	}
+	for s := range b.subs {
+		s.push(e)
+	}
+	return e, err
+}
+
+// Subscribe returns a new subscription.
+func (b *Bus) Subscribe() *Sub {
+	s := &Sub{notify: make(chan struct{}, 1), done: make(chan struct{})}
+	b.mu.Lock()
+	b.subs[s] = struct{}{}
+	b.mu.Unlock()
+	return s
+}
+
+// Unsubscribe removes s and closes it.
+func (b *Bus) Unsubscribe(s *Sub) {
+	b.mu.Lock()
+	delete(b.subs, s)
+	b.mu.Unlock()
+	s.close()
+}
+
+// Sub is a subscription queue.
+type Sub struct {
+	mu     sync.Mutex
+	queue  []event.Envelope
+	notify chan struct{}
+	done   chan struct{}
 	closed bool
 }
 
-// New constructs a new Bus with the given options.
-func New(opts ...Option) *Bus {
-	b := &Bus{
-		defaultBuf: defaultBufferSize,
-		subs:       make(map[uint64]*Subscription),
+func (s *Sub) push(e event.Envelope) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
 	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(b)
-		}
-	}
-	return b
-}
-
-// Subscribe registers a new event stream consumer.
-func (b *Bus) Subscribe(opts ...SubOption) (*Subscription, error) {
-	cfg := subConfig{bufferSize: b.defaultBuf}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
-
-	b.subMu.Lock()
-	defer b.subMu.Unlock()
-
-	if b.closed {
-		return nil, ErrClosed
-	}
-
-	b.nextID++
-	sub := &Subscription{
-		id:          b.nextID,
-		bus:         b,
-		ch:          make(chan event.Envelope, cfg.bufferSize),
-		done:        make(chan struct{}),
-		nonBlocking: cfg.nonBlocking,
-	}
-	b.subs[sub.id] = sub
-	return sub, nil
-}
-
-func (b *Bus) removeSubscriber(id uint64) {
-	b.subMu.Lock()
-	sub, ok := b.subs[id]
-	if ok {
-		delete(b.subs, id)
-	}
-	b.subMu.Unlock()
-	if ok {
-		// Safe because Publish holds pubMu or snapshots subs and only sends
-		// under select with sub.done, never closing sub.ch concurrently with send.
-		// We leave sub.ch open until GC or close after Wait? Better: close sub.done
-		// to unblock senders and do not close sub.ch while Publish might still select.
-		_ = sub
-	}
-}
-
-// Publish commits env (via Store if attached, otherwise assigning in-memory Seq)
-// and dispatches it in exact sequence order to all active subscribers.
-func (b *Bus) Publish(ctx context.Context, env event.Envelope) (event.Envelope, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	b.pubMu.Lock()
-	defer b.pubMu.Unlock()
-
-	b.subMu.RLock()
-	if b.closed {
-		b.subMu.RUnlock()
-		return EnvelopeZero(), ErrClosed
-	}
-	subs := make([]*Subscription, 0, len(b.subs))
-	for _, sub := range b.subs {
-		subs = append(subs, sub)
-	}
-	b.subMu.RUnlock()
-
-	committed, err := b.commitLocked(env)
-	if err != nil {
-		return EnvelopeZero(), err
-	}
-
-	for _, sub := range subs {
-		if sub.nonBlocking {
-			select {
-			case <-sub.done:
-			case sub.ch <- committed:
-			default:
-				sub.dropped.Add(1)
+	if n := len(s.queue); n > 0 && e.Type == event.Delta && s.queue[n-1].Type == event.Delta {
+		last := &s.queue[n-1]
+		if lp, ok := last.Typed().(event.DeltaP); ok {
+			if np, ok := e.Typed().(event.DeltaP); ok && np.Kind == lp.Kind && last.Turn == e.Turn {
+				*last = event.New(last.Session, last.Turn, event.Delta, event.DeltaP{Kind: lp.Kind, Text: lp.Text + np.Text})
+				s.mu.Unlock()
+				s.signal()
+				return
 			}
-			continue
 		}
+	}
+	s.queue = append(s.queue, e)
+	s.mu.Unlock()
+	s.signal()
+}
 
+func (s *Sub) signal() {
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+}
+
+// Ready is signalled when events are queued.
+func (s *Sub) Ready() <-chan struct{} { return s.notify }
+
+// Done is closed when the subscription ends.
+func (s *Sub) Done() <-chan struct{} { return s.done }
+
+// Drain returns and clears queued events.
+func (s *Sub) Drain() []event.Envelope {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q := s.queue
+	s.queue = nil
+	return q
+}
+
+// Next blocks until events are available or the subscription closes (nil).
+func (s *Sub) Next() []event.Envelope {
+	for {
+		if q := s.Drain(); len(q) > 0 {
+			return q
+		}
 		select {
-		case <-sub.done:
-		case <-ctx.Done():
-			return committed, ctx.Err()
-		case sub.ch <- committed:
+		case <-s.notify:
+		case <-s.done:
+			return s.Drain()
 		}
 	}
-
-	return committed, nil
 }
 
-func (b *Bus) commitLocked(env event.Envelope) (event.Envelope, error) {
-	if b.store != nil {
-		return b.store.Append(env)
+func (s *Sub) close() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.done)
 	}
-
-	if env.Version == 0 {
-		env.Version = event.SchemaVersion
-	}
-	if env.ID == "" {
-		env.ID = event.NewID("evt")
-	}
-	if env.TS.IsZero() {
-		env.TS = time.Now().UTC()
-	} else {
-		env.TS = env.TS.UTC()
-	}
-	if len(env.Payload) == 0 {
-		env.Payload = json.RawMessage(`{}`)
-	}
-
-	b.seq++
-	env.Seq = b.seq
-	if err := env.Validate(); err != nil {
-		return EnvelopeZero(), err
-	}
-	return env, nil
-}
-
-// HasStore reports whether an append-only event.Store is currently attached.
-func (b *Bus) HasStore() bool {
-	b.pubMu.Lock()
-	defer b.pubMu.Unlock()
-	return b.store != nil
-}
-
-// SwapStore atomically replaces the attached event.Store and resets the
-// in-memory fallback sequence counter, returning the previous store (if any).
-func (b *Bus) SwapStore(newStore *event.Store) *event.Store {
-	b.pubMu.Lock()
-	defer b.pubMu.Unlock()
-	prev := b.store
-	b.store = newStore
-	b.seq = 0
-	return prev
-}
-
-// CloseStore closes and detaches the currently attached event.Store, if any.
-func (b *Bus) CloseStore() error {
-	b.pubMu.Lock()
-	defer b.pubMu.Unlock()
-	if b.store == nil {
-		return nil
-	}
-	err := b.store.Close()
-	b.store = nil
-	return err
-}
-
-// Close shuts down the bus and closes all active subscriptions idempotently.
-// It does not close any externally provided event.Store.
-func (b *Bus) Close() error {
-	b.subMu.Lock()
-	if b.closed {
-		b.subMu.Unlock()
-		return nil
-	}
-	b.closed = true
-	subs := make([]*Subscription, 0, len(b.subs))
-	for _, sub := range b.subs {
-		subs = append(subs, sub)
-	}
-	b.subs = make(map[uint64]*Subscription)
-	b.subMu.Unlock()
-
-	for _, sub := range subs {
-		sub.closeOnce.Do(func() {
-			close(sub.done)
-		})
-	}
-	return nil
-}
-
-// EnvelopeZero returns an empty Envelope value.
-func EnvelopeZero() event.Envelope {
-	return event.Envelope{}
+	s.mu.Unlock()
 }

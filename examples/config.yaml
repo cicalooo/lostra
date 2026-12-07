@@ -1,0 +1,30 @@
+# ~/.config/lostra/v2/config.yaml (project overrides: <workspace>/.lostra/config.yaml)
+engine: basalt-3090
+agent:
+  role: build
+  compact_at: 0.75          # fraction of max_model_len that triggers compaction
+  compact_target: 0.45
+  keep_turns: 2
+  bash_timeout: 2m
+ui:
+  theme: dark               # dark | light
+  show_reasoning: true
+  diff_style: unified       # unified | split
+permissions:
+  default: ask              # ask | allow | deny
+  review_edits: true        # show diffs for edit/write; y / n / h (per hunk)
+  allow: ["read(*)", "bash(go test *)", "bash(git status*)"]
+  deny:  ["bash(rm -rf /*)"]
+sessions:
+  encrypt: false            # lostra --gen-key, then true
+mcp:
+  servers:
+    # fs: {command: npx, args: ["-y", "@modelcontextprotocol/server-filesystem", "."]}
+lsp:
+  enabled: false
+  servers:
+    gopls: {command: gopls, extensions: [".go"]}
+web:
+  enabled: false
+  firecrawl_url: ""         # e.g. http://127.0.0.1:3002 (self-hosted)
+  search_url: ""            # SearXNG /search endpoint
