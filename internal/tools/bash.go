@@ -65,6 +65,9 @@ func (Bash) Run(ctx context.Context, env *Env, args json.RawMessage) (Result, er
 	if strings.TrimSpace(a.Command) == "" {
 		return Errorf("command is required"), nil
 	}
+	if res, ok := interceptRead(ctx, env, a.Command); ok {
+		return res, nil
+	}
 	summary := a.Command
 	if a.Description != "" {
 		summary = a.Description + ": " + a.Command

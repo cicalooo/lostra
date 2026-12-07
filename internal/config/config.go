@@ -58,6 +58,9 @@ type UI struct {
 	ShowReasoning bool   `yaml:"show_reasoning"`
 	DiffStyle     string `yaml:"diff_style"` // unified | split
 	Mouse         bool   `yaml:"mouse"`
+	// Images selects how image previews are drawn: auto (Kitty graphics
+	// when the terminal supports it, else blocks) | kitty | blocks | off.
+	Images string `yaml:"images"`
 }
 
 // Permissions maps tool rules to actions. Patterns are "tool" or "tool(glob)".
@@ -163,7 +166,7 @@ func Defaults() Config {
 			BashTimeout:     Duration(2 * time.Minute),
 			ToolOutputLimit: 48 * 1024,
 		},
-		UI:          UI{Theme: "dark", FPS: 60, ShowReasoning: true, DiffStyle: "unified", Mouse: true},
+		UI:          UI{Theme: "dark", FPS: 60, ShowReasoning: true, DiffStyle: "unified", Mouse: true, Images: "auto"},
 		Permissions: Permissions{Default: "ask", ReviewEdits: true},
 		Sessions:    Sessions{AutoName: true},
 		Roles:       DefaultRoles(),
@@ -277,6 +280,11 @@ func (c Config) Validate() error {
 	case "unified", "split":
 	default:
 		errs = append(errs, fmt.Errorf("ui.diff_style must be unified|split, got %q", c.UI.DiffStyle))
+	}
+	switch c.UI.Images {
+	case "", "auto", "kitty", "blocks", "off":
+	default:
+		errs = append(errs, fmt.Errorf("ui.images must be auto|kitty|blocks|off, got %q", c.UI.Images))
 	}
 	return errors.Join(errs...)
 }

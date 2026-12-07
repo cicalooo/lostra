@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -132,5 +133,51 @@ func TestOverflowIsTyped(t *testing.T) {
 		Messages: []basalt.Message{{Role: "user", Text: "x"}}}, nil)
 	if !errors.Is(err, basalt.ErrContextOverflow) {
 		t.Fatalf("want overflow, got %v", err)
+	}
+}
+
+func TestCrashRestartAndSleep(t *testing.T) {
+	p := fakeInstall(t, "hello")
+	p.RestartOnCrash = true
+	s, err := New(p, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := s.Ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v\n%s", err, s.LogTail(30))
+	}
+	defer s.Stop(ctx)
+
+	// park and wake against the real server
+	switch err := s.Park(ctx); {
+	case errors.Is(err, ErrSleepUnsupported):
+		t.Log("mock engine cannot sleep; park/wake covered by unit tests")
+	case err != nil:
+		t.Fatalf("park: %v", err)
+	default:
+		if st, err := s.Client.Status(ctx); err != nil || !st.Asleep {
+			t.Fatalf("status after park: %+v %v", st, err)
+		}
+		if err := s.EnsureAwake(ctx); err != nil {
+			t.Fatalf("wake: %v", err)
+		}
+	}
+
+	recovered := make(chan struct{}, 1)
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go s.WatchHealth(wctx, 200*time.Millisecond, func() { recovered <- struct{}{} })
+	s.mu.Lock()
+	pid := s.cmd.Process.Pid
+	s.mu.Unlock()
+	syscall.Kill(-pid, syscall.SIGKILL) // crash
+	select {
+	case <-recovered:
+	case <-time.After(90 * time.Second):
+		t.Fatalf("not restarted\n%s", s.LogTail(30))
+	}
+	if _, err := s.Client.Health(ctx); err != nil || !s.Owned() {
+		t.Fatalf("after restart: owned=%v err=%v", s.Owned(), err)
 	}
 }

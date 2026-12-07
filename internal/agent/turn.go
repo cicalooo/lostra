@@ -29,6 +29,12 @@ func (a *Agent) runTurn(ctx context.Context, q queued) {
 	done := event.TurnDoneP{Status: "ok"}
 	defer func() { a.emit(turn, event.TurnDone, done) }()
 
+	if a.d.BeforeRequest != nil {
+		if err := a.d.BeforeRequest(ctx); err != nil {
+			done = event.TurnDoneP{Status: "error", Error: err.Error()}
+			return
+		}
+	}
 	checkpointed := false
 	overflowRetries := 0
 	var lastSig string
@@ -202,6 +208,7 @@ func (a *Agent) toolEnv(turn, callID string) *tools.Env {
 		},
 		SaveMedia: sess.SaveMedia,
 		Spawn:     a.spawn,
+		Parallel:  a.parallel(),
 		AfterEdit: a.d.AfterEdit,
 		Accepts:   a.d.Model.Accepts,
 	}

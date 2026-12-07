@@ -101,9 +101,9 @@ func (m *Model) attachPane() []string {
 	if len(m.attachments) == 0 {
 		return nil
 	}
-	maxW, maxH := 24, 6
-	if m.h < 30 {
-		maxH = 3
+	maxW, maxH := 40, 10
+	if m.h < 36 {
+		maxW, maxH = 24, 5
 	}
 	var cards [][]string
 	used := 0

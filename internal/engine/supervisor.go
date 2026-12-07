@@ -57,6 +57,11 @@ type Supervisor struct {
 	exitErr error
 	owned   bool
 	model   basalt.Model
+
+	// idle parking (see idle.go)
+	parked     bool
+	lastActive time.Time
+	wakeMu     sync.Mutex
 }
 
 // New builds a supervisor for profile p.
@@ -124,10 +129,21 @@ func (s *Supervisor) Ensure(ctx context.Context) (basalt.Model, error) {
 				return s.fail(err)
 			}
 		}
-	} else if pid := s.readPid(); pid > 0 {
-		s.mu.Lock()
-		s.owned = true
-		s.mu.Unlock()
+	} else {
+		if pid := s.readPid(); pid > 0 {
+			s.mu.Lock()
+			s.owned = true
+			s.mu.Unlock()
+		}
+		// a server left parked (external sleep) never loads on its own
+		if st, err := s.Client.Status(ctx); err == nil && st.Asleep {
+			s.mu.Lock()
+			s.parked = true
+			s.mu.Unlock()
+			if err := s.EnsureAwake(ctx); err != nil {
+				return s.fail(err)
+			}
+		}
 	}
 	m, err := s.waitLoaded(ctx)
 	if err != nil {

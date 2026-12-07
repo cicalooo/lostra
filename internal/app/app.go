@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"lostra/internal/agent"
 	"lostra/internal/basalt"
@@ -159,7 +160,14 @@ func (e *Env) Boot(ctx context.Context) (*agent.Agent, error) {
 	}
 	e.Ext.Start(ctx)
 	ag := agent.New(agent.Deps{Cfg: e.Cfg, Dirs: e.Dirs, Engine: e.Profile.Name, Client: e.Sup.Client, Model: model,
-		Sessions: e.Sessions, Registry: e.Registry, Gate: e.Gate, Bus: e.Bus, AfterEdit: e.Ext.AfterEdit}, sess)
+		Sessions: e.Sessions, Registry: e.Registry, Gate: e.Gate, Bus: e.Bus, AfterEdit: e.Ext.AfterEdit,
+		BeforeRequest: e.Sup.EnsureAwake}, sess)
+	go e.Sup.WatchIdle(tctx, ag.Busy)
+	go e.Sup.WatchHealth(tctx, 3*time.Second, func() {
+		if ag.LastTurnFailed() {
+			_ = ag.Retry(tctx)
+		}
+	})
 	if e.Opt.Effort != "" {
 		if _, err := ag.SetEffort(e.Opt.Effort); err != nil {
 			return nil, err
@@ -193,6 +201,10 @@ func (e *Env) Shutdown(ctx context.Context) {
 		e.Ext.Stop()
 	}
 	if e.Sup != nil {
+		if e.Sup.Parked() && !(e.Profile.StopOnExit && e.Sup.Owned()) {
+			// leave the server as we found it: awake for its other clients
+			_ = e.Sup.EnsureAwake(ctx)
+		}
 		if err := e.Sup.StopIfConfigured(ctx); err != nil {
 			fmt.Fprintln(os.Stderr, "lostra: stopping engine:", err)
 		}

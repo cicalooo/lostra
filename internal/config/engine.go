@@ -36,6 +36,13 @@ type EngineProfile struct {
 	StopOnExit     bool     `yaml:"stop_on_exit"`
 	StartupTimeout Duration `yaml:"startup_timeout"`
 	StallTimeout   Duration `yaml:"stall_timeout"`
+	// IdleSleep parks the model in RAM after this long without activity,
+	// freeing VRAM; lostra wakes it when you type. 0 disables. Only for
+	// servers lostra started.
+	IdleSleep Duration `yaml:"idle_sleep"`
+	// RestartOnCrash relaunches an owned server that dies and retries the
+	// interrupted turn.
+	RestartOnCrash bool     `yaml:"restart_on_crash"`
 	ExtraArgs      []string `yaml:"extra_args"` // appended to basalt serve
 }
 

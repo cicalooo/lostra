@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -129,5 +130,39 @@ func TestGlobGrep(t *testing.T) {
 	res, _ := grepFallback(context.Background(), env, "hello", ".", "*.md", true, 10)
 	if !strings.Contains(res.Output, "readme.md:2:") {
 		t.Fatalf("fallback: %s", res.Output)
+	}
+}
+
+func TestExploreParallelTasks(t *testing.T) {
+	var mu sync.Mutex
+	running, peak := 0, 0
+	env := &Env{Workspace: t.TempDir(), OutputLimit: 100000, Parallel: 2,
+		Spawn: func(ctx context.Context, role, task string) (string, error) {
+			mu.Lock()
+			running++
+			peak = max(peak, running)
+			mu.Unlock()
+			time.Sleep(30 * time.Millisecond)
+			mu.Lock()
+			running--
+			mu.Unlock()
+			return "report for " + task, nil
+		}}
+	var progress []string
+	env.Output = func(s string) { mu.Lock(); progress = append(progress, s); mu.Unlock() }
+	r, _ := Explore{}.Run(context.Background(), env, json.RawMessage(`{"tasks":["a","b","c","d","e"]}`))
+	if peak != 2 {
+		t.Fatalf("peak concurrency %d, want 2", peak)
+	}
+	for _, want := range []string{"## 1. a\nreport for a", "## 4. d\nreport for d"} {
+		if !strings.Contains(r.Output, want) {
+			t.Fatalf("missing %q in %s", want, r.Output)
+		}
+	}
+	if strings.Contains(r.Output, "report for e") || len(progress) != 4 {
+		t.Fatalf("cap 4 tasks: %s / %v", r.Output, progress)
+	}
+	if r, _ := (Explore{}).Run(context.Background(), env, json.RawMessage(`{}`)); !r.IsError {
+		t.Fatal("empty explore must error")
 	}
 }

@@ -25,6 +25,7 @@ type statusState struct {
 	prefill   string
 	pills     int
 	session   string
+	wrapping  bool // answer-now requested, waiting for the answer
 }
 
 func (s statusState) render(th Theme, width int) string {
@@ -54,9 +55,20 @@ func (s statusState) render(th Theme, width int) string {
 	if s.prefill != "" {
 		stateText = s.prefill
 	}
+	if s.wrapping {
+		stateText, stStyle = "wrapping up…", th.Key
+	}
 	left = append(left, stStyle.Render("●")+" "+th.StatusVal.Render(stateText))
 	if s.snap != nil && s.snap.Live.TokS != nil && *s.snap.Live.TokS > 0 {
 		left = append(left, kv("", fmt.Sprintf("%.1f tok/s", *s.snap.Live.TokS)))
+	}
+	if s.snap != nil && s.snap.Live.Slots != nil && s.snap.Live.Slots.Total > 1 && s.snap.Live.Slots.Active > 1 {
+		sl := s.snap.Live.Slots
+		txt := fmt.Sprintf("%d/%d", sl.Active, sl.Total)
+		if sl.QueueDepth > 0 {
+			txt += fmt.Sprintf(" +%d queued", sl.QueueDepth)
+		}
+		left = append(left, kv("slots", txt))
 	}
 	if r := lastRequest(s.snap); r != nil {
 		if r.HitRate != nil {

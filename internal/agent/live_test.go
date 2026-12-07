@@ -71,7 +71,7 @@ func TestLiveImageAttachment(t *testing.T) {
 	}
 	for _, e := range sess.Store.Events() {
 		if p, ok := e.Typed().(event.AssistantMessageP); ok {
-			t.Logf("answer: %s", p.Text)
+			t.Logf("answer (prompt %d, cached %d): %.80s", p.Usage.PromptTokens, p.Usage.Details.CachedTokens, p.Text)
 		}
 	}
 }

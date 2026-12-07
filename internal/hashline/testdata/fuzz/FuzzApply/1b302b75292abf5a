@@ -1,0 +1,6 @@
+go test fuzz v1
+string("\n")
+string("replace")
+int(2)
+int(2)
+string("\n")

@@ -42,6 +42,8 @@ type Server struct {
 	Model          string
 	loaded         atomic.Bool
 	AnswerNowCalls int
+	Asleep         atomic.Bool
+	WakeCalls      atomic.Int32
 }
 
 // New starts a fake serving turns in order (the last one repeats).
@@ -53,6 +55,18 @@ func New(turns ...Turn) *Server {
 	mux.HandleFunc("/v1/models", s.models)
 	mux.HandleFunc("/v1/chat/completions", s.chat)
 	mux.HandleFunc("/tokenize", s.tokenize)
+	mux.HandleFunc("/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"loaded": s.loaded.Load(), "asleep": s.Asleep.Load(), "concurrency": map[string]any{"serving": 2}})
+	})
+	mux.HandleFunc("/sleep", func(w http.ResponseWriter, r *http.Request) {
+		s.Asleep.Store(true)
+		writeJSON(w, 200, map[string]any{"result": "asleep"})
+	})
+	mux.HandleFunc("/wake", func(w http.ResponseWriter, r *http.Request) {
+		s.WakeCalls.Add(1)
+		s.Asleep.Store(false)
+		writeJSON(w, 200, map[string]any{"result": "awake"})
+	})
 	mux.HandleFunc("/v1/answer_now", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.AnswerNowCalls++

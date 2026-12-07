@@ -10,3 +10,5 @@ launch: auto                # auto: attach or start · attach: wait for one · n
 stop_on_exit: false         # keep the server warm for the next lostra
 startup_timeout: 5m
 stall_timeout: 3m
+idle_sleep: 15m             # park the model in RAM after 15 idle minutes (frees VRAM, ~3 s wake)
+restart_on_crash: true      # relaunch a crashed server and retry the interrupted turn

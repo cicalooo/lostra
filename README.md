@@ -17,6 +17,12 @@ Nothing leaves your machine.
   model is loaded. Otherwise it validates the `.basalt` pack against your GPU
   build, launches `basalt serve`, shows load progress and waits until the model
   is ready. It stops the server on exit only if you ask it to.
+- **Uses the whole engine.** `explore` fans independent questions out to
+  sub-agents that run in parallel on Basalt's batch slots. Idle parking moves
+  the model to RAM after a quiet spell, freeing VRAM for other work; it starts
+  waking when you begin typing (about 3 s on an RTX 3090). A health watchdog
+  reports crashes with the log tail and can relaunch the server and retry
+  the interrupted turn.
 - **Live engine telemetry** from Basalt's state stream: decode and prefill
   tok/s, speculative-draft acceptance, expert-cache hit rate, context use, VRAM,
   GPU load and temperature.
@@ -35,8 +41,9 @@ Nothing leaves your machine.
   window from the model. Compaction is automatic when the window fills: an
   LLM-written handoff, with a deterministic fallback.
 - **Vision.** Paste images from the clipboard, attach images or videos with
-  `@path`, or let the agent open them with `view_media`. Thumbnails render
-  right in the terminal.
+  `@path`, or let the agent open them with `view_media`. Previews render at
+  full resolution through the Kitty graphics protocol (kwi, Ghostty, kitty),
+  with a truecolor half-block fallback everywhere else (`ui.images`).
 - **Extensible.** MCP servers, LSP diagnostics after edits, web fetch and search
   (self-hosted Firecrawl or SearXNG), ast-grep structural search, project
   rules, skills and roles.
@@ -53,8 +60,11 @@ Nothing leaves your machine.
 
 ```sh
 git clone https://github.com/cicalooo/lostra && cd lostra
-go build -trimpath -ldflags "-s -w" -o ~/.local/bin/lostra ./cmd/lostra
+make install            # builds with the version stamped, installs to ~/.local/bin
 ```
+
+Arch Linux: `packaging/aur/lostra-git/PKGBUILD` builds a `lostra-git` package
+(`makepkg -si` in that directory).
 
 ## Set up an engine
 
@@ -83,9 +93,12 @@ launch: auto            # auto: attach or start · attach: wait for a server · 
 stop_on_exit: false     # keep the server warm between runs
 startup_timeout: 5m
 stall_timeout: 3m       # abort a stream that sends nothing for this long
+idle_sleep: 15m         # park the model in RAM when idle (servers lostra started); 0 = off
+restart_on_crash: true  # relaunch a crashed server and retry the interrupted turn
 ```
 
-Engine commands: `lostra --engine-status`, `--start-engine`, `--stop-engine`;
+Engine commands: `lostra --engine-status`, `--start-engine`, `--stop-engine`,
+`--prompt-stats` (exact token cost of the system prompt, tools and history);
 in the TUI, `/engine status|sleep|wake|restart|stop|log` and `ctrl+e` for the
 engine panel with live metrics and the server log.
 
@@ -114,7 +127,7 @@ lostra --replay <session-id> --replay-mode messages   # exact model input
 | `enter` / `alt+enter`, `ctrl+j` | send / new line |
 | `esc` | cancel the turn, close a panel, clear attachments |
 | `ctrl+c` | cancel · clear input · press twice to quit |
-| `ctrl+g` | answer now (stop thinking) |
+| `ctrl+g` | answer now: stop thinking and answer (status shows "wrapping up") |
 | `ctrl+t` | cycle reasoning effort |
 | `shift+tab` | cycle role (build → plan → chat) |
 | `ctrl+r` | sessions (switch, fork, delete) |
@@ -133,7 +146,7 @@ lostra --replay <session-id> --replay-mode messages   # exact model input
 
 ### Commands
 
-`/new` `/sessions` `/fork` `/undo` `/compact` `/context` `/role` `/effort`
+`/new` `/sessions` `/fork` `/undo` `/retry` `/compact` `/context` `/role` `/effort`
 `/pin` `/unpin` `/title` `/reload` `/grants` `/tools` `/copy` `/engine`
 `/help` `/quit`. The same commands work in headless mode (`--prompt /compact`).
 
@@ -146,7 +159,7 @@ lostra --replay <session-id> --replay-mode messages   # exact model input
 | `write` | create or overwrite a file (diff reviewed) |
 | `bash` | run a command in the workspace, streaming output, with a timeout |
 | `glob`, `grep` | find files and text (ripgrep when available) |
-| `explore` | read-only sub-agent for broad searches |
+| `explore` | read-only sub-agents for broad searches; several tasks run in parallel |
 | `skill` | load a skill's instructions |
 | `view_media` | look at an image or video file |
 | `ast_search` | ast-grep structural search (if installed) |
@@ -154,7 +167,9 @@ lostra --replay <session-id> --replay-mode messages   # exact model input
 | `mcp__<server>__<tool>` | tools from configured MCP servers |
 
 Read-only tools run in parallel and start while the model is still
-streaming; changes run in order through the permission gate.
+streaming; changes run in order through the permission gate. File-viewing
+shell commands (`cat`, `head`, `tail`, `sed -n`) are served by `read`, so the
+model always gets line anchors it can edit with.
 
 ## Configuration
 
@@ -165,7 +180,7 @@ streaming; changes run in order through the permission gate.
 ```yaml
 engine: basalt-3090
 agent:   {role: build, compact_at: 0.75, keep_turns: 2, bash_timeout: 2m}
-ui:      {theme: dark, show_reasoning: true, diff_style: unified}
+ui:      {theme: dark, show_reasoning: true, diff_style: unified, images: auto}
 permissions:
   default: ask                 # ask | allow | deny
   review_edits: true
@@ -214,8 +229,9 @@ More detail in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and
 ## Development
 
 ```sh
-go vet ./... && go test -race ./...
-BASALT_ROOT=~/basalt go test -race -tags basalt ./internal/engine/   # real server, mock engine, no GPU
+make test                              # vet + race tests
+BASALT_ROOT=~/basalt make test-basalt  # real server, mock engine, no GPU
+make fuzz                              # SSE parser and hashline edits
 ```
 
 Unit tests run against a scripted fake Basalt server. The `basalt` tag starts

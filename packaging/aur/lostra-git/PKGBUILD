@@ -1,0 +1,44 @@
+# Maintainer: cicalooo
+pkgname=lostra-git
+pkgver=r0
+pkgrel=1
+pkgdesc="Terminal coding agent for local inference on the Basalt engine"
+arch=('x86_64' 'aarch64')
+url="https://github.com/cicalooo/lostra"
+license=('Apache-2.0')
+depends=('glibc')
+makedepends=('go' 'git')
+options=('!debug')
+optdepends=('wl-clipboard: paste images on Wayland'
+            'xclip: paste images on X11'
+            'ripgrep: faster grep and glob tools'
+            'ast-grep: structural code search tool')
+provides=('lostra')
+conflicts=('lostra')
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$pkgname"
+  printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  cd "$pkgname"
+  export CGO_ENABLED=0 GOFLAGS="-buildmode=pie -trimpath -mod=readonly -modcacherw"
+  go build -ldflags "-s -w -X lostra/internal/agent.Version=$pkgver" -o lostra ./cmd/lostra
+}
+
+check() {
+  cd "$pkgname"
+  go test ./...
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 lostra "$pkgdir/usr/bin/lostra"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -dm755 "$pkgdir/usr/share/doc/$pkgname/examples"
+  cp -r examples/. "$pkgdir/usr/share/doc/$pkgname/examples/"
+}

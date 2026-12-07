@@ -17,10 +17,15 @@ type Snapshot struct {
 		ExpertTotal *int   `json:"expert_total"`
 	} `json:"engine"`
 	Live struct {
-		State           string   `json:"state"` // starting|loading|reading|generating|idle|asleep|unloaded
-		TokS            *float64 `json:"tok_s"`
-		Phase           *string  `json:"phase"`
-		Queued          int      `json:"queued"`
+		State  string   `json:"state"` // starting|loading|reading|generating|idle|asleep|unloaded
+		TokS   *float64 `json:"tok_s"`
+		Phase  *string  `json:"phase"`
+		Queued int      `json:"queued"`
+		Slots  *struct {
+			Total      int `json:"total"`
+			Active     int `json:"active"`
+			QueueDepth int `json:"queue_depth"`
+		} `json:"slots"`
 		PrefillTokSMean *float64 `json:"prefill_tok_s_mean"`
 		Load            *struct {
 			Kind    string   `json:"kind"`

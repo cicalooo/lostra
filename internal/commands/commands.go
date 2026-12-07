@@ -157,6 +157,9 @@ func init() {
 		}
 		return err
 	}})
+	register(Command{Name: "retry", Help: "re-run the last turn if it failed (undoes it first)", Run: func(e *Env, _ string) error {
+		return e.Agent.Retry(e.Ctx)
+	}})
 	register(Command{Name: "undo", Help: "rewind the last turn and restore files it changed", Run: func(e *Env, _ string) error {
 		r, err := e.Agent.Undo(e.Ctx)
 		if err != nil {
@@ -311,12 +314,18 @@ func engineCmd(e *Env, args string) error {
 		}
 		e.Say("info", line)
 	case "sleep":
-		if err := c.Sleep(e.Ctx); err != nil {
+		if e.Engine == nil {
+			return errors.New("engine is not supervised by lostra")
+		}
+		if err := e.Engine.Park(e.Ctx); err != nil {
 			return err
 		}
-		e.Say("info", "engine asleep (VRAM freed); /engine wake to resume")
+		e.Say("info", "engine asleep: model parked in RAM, VRAM freed; it wakes on your next message (or /engine wake)")
 	case "wake":
-		if err := c.Wake(e.Ctx); err != nil {
+		if e.Engine == nil {
+			return errors.New("engine is not supervised by lostra")
+		}
+		if err := e.Engine.EnsureAwake(e.Ctx); err != nil {
 			return err
 		}
 		e.Say("info", "engine awake")
@@ -327,15 +336,16 @@ func engineCmd(e *Env, args string) error {
 		if e.Agent.Busy() {
 			return agent.ErrBusy
 		}
-		if err := e.Engine.Stop(e.Ctx); err != nil {
-			return err
-		}
 		if args == "restart" {
 			go func() {
-				if _, err := e.Engine.Ensure(context.Background()); err != nil {
+				if err := e.Engine.Restart(context.Background()); err != nil {
 					e.Say("error", "restart failed: "+err.Error())
 				}
 			}()
+			return nil
+		}
+		if err := e.Engine.Stop(e.Ctx); err != nil {
+			return err
 		}
 	case "log":
 		if e.Engine == nil {

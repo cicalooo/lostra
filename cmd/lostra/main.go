@@ -56,6 +56,7 @@ func run(args []string) error {
 		build        = fs.String("build", "sm86", "init-engine: engine build (sm86 | sm120)")
 		genKey       = fs.Bool("gen-key", false, "create a session encryption key")
 		version      = fs.Bool("version", false, "print version")
+		promptStats  = fs.Bool("prompt-stats", false, "tokenize the next request (system prompt, tools, history) and print a breakdown")
 	)
 	fs.StringVar(&opt.Workspace, "C", "", "workspace directory (default: current directory)")
 	fs.StringVar(&opt.Engine, "engine", "", "engine profile name")
@@ -184,6 +185,40 @@ func run(args []string) error {
 			return err
 		}
 		return e.Sup.Stop(ctx)
+	}
+
+	if *promptStats {
+		defer shutdown(e)
+		ag, err := e.Boot(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			id, turns := ag.Session().ID, ag.Session().Meta().Turns
+			ag.Close()
+			if turns == 0 && opt.SessionID == "" && !opt.Continue {
+				_ = e.Sessions.Delete(id) // measuring only: don't leave an empty session
+			}
+		}()
+		parts, err := ag.PromptStats(ctx)
+		if err != nil {
+			return err
+		}
+		total := 0
+		for _, p := range parts {
+			if !strings.HasPrefix(p.Name, "=") {
+				total += p.Tokens
+			}
+		}
+		for _, p := range parts {
+			if strings.HasPrefix(p.Name, "=") {
+				fmt.Printf("%6d          %s\n", p.Tokens, strings.TrimPrefix(p.Name, "= "))
+				continue
+			}
+			fmt.Printf("%6d  %5.1f%%  %s\n", p.Tokens, 100*float64(p.Tokens)/float64(max(1, total)), p.Name)
+		}
+		fmt.Printf("%6d          sum of parts (raw text, without chat-template overhead)\n", total)
+		return nil
 	}
 
 	if *headless || len(prompts) > 0 {

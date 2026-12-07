@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"charm.land/bubbles/v2/textarea"
@@ -54,16 +55,17 @@ type (
 
 // Model is the root Bubble Tea model.
 type Model struct {
-	opt  Options
-	ctx  context.Context
-	th   Theme
-	md   Markdown
-	ag   *agent.Agent
-	sub  *bus.Sub
-	tr   *Transcript
-	vp   viewport.Model
-	in   textarea.Model
-	w, h int
+	opt    Options
+	ctx    context.Context
+	th     Theme
+	md     Markdown
+	ag     *agent.Agent
+	waking atomic.Bool // a warm-resume wake is in flight
+	sub    *bus.Sub
+	tr     *Transcript
+	vp     viewport.Model
+	in     textarea.Model
+	w, h   int
 
 	booting bool
 	bootErr error
@@ -105,6 +107,7 @@ func New(ctx context.Context, opt Options) *Model {
 	m := &Model{opt: opt, ctx: ctx, th: th, md: Markdown{t: th}, in: in, booting: true, follow: true,
 		tr: newTranscript(opt.Cfg.UI.ShowReasoning), sub: opt.Bus.Subscribe(), histIdx: -1}
 	m.tr.media = m.loadMedia
+	imageMode = detectImageMode(opt.Cfg.UI.Images)
 	m.vp = viewport.New(viewport.WithWidth(80), viewport.WithHeight(20))
 	m.vp.MouseWheelEnabled = true
 	m.vp.MouseWheelDelta = 3
@@ -243,6 +246,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.quitting {
 		return m, tea.Quit
 	}
+	if seq := takeKittyPending(); seq != "" {
+		// image data goes out before the frame that shows its placeholders
+		cmds = append([]tea.Cmd{tea.Raw(seq)}, cmds...)
+	}
 	return m, tea.Batch(cmds...)
 }
 
@@ -257,7 +264,8 @@ func (m *Model) applyEvent(e event.Envelope, cmds *[]tea.Cmd) bool {
 			m.tr.add(&block{kind: bNotice, level: "info", text: engineLine(p)})
 			return true
 		}
-		if p.Phase == string(engine.PhaseFailed) || p.Phase == string(engine.PhaseStopped) || p.Phase == string(engine.PhaseReady) || p.Phase == "info" {
+		if p.Phase == string(engine.PhaseFailed) || p.Phase == string(engine.PhaseStopped) || p.Phase == string(engine.PhaseReady) || p.Phase == "info" ||
+			p.Phase == string(engine.PhaseAsleep) || p.Phase == string(engine.PhaseWaking) {
 			m.tr.add(&block{kind: bNotice, level: "info", text: engineLine(p)})
 			return true
 		}
@@ -326,7 +334,11 @@ func (m *Model) applyEvent(e event.Envelope, cmds *[]tea.Cmd) bool {
 	if e.Type == event.Delta {
 		m.status.prefill = ""
 	}
-	return m.tr.Apply(e)
+	changed := m.tr.Apply(e)
+	if m.status.wrapping && (e.Type == event.TurnDone || !m.tr.thinking()) {
+		m.status.wrapping = false
+	}
+	return changed
 }
 
 func engineLine(p event.EngineStatusP) string {
@@ -415,6 +427,16 @@ func (m *Model) chromeHeight() int {
 // --- keys ---
 
 func (m *Model) onKey(k tea.KeyPressMsg) tea.Cmd {
+	if e := m.opt.Engine; e != nil {
+		e.Touch()
+		if e.Parked() && !m.waking.Swap(true) {
+			// warm resume: start waking while the user is still typing
+			go func() {
+				defer m.waking.Store(false)
+				_ = e.EnsureAwake(m.ctx)
+			}()
+		}
+	}
 	key := k.String()
 	// global
 	switch key {
@@ -516,9 +538,7 @@ func (m *Model) onKey(k tea.KeyPressMsg) tea.Cmd {
 			return m.runAsync(func() error { return m.ag.SetRole(nextRole(m.ag)) })
 		}
 	case "ctrl+g":
-		if m.ag != nil {
-			return m.runAsync(func() error { return m.ag.AnswerNow(m.ctx) })
-		}
+		return m.answerNow()
 	case "ctrl+r":
 		m.openSessions()
 		return m.loadSessions()
@@ -1155,4 +1175,25 @@ func pastedMediaFiles(ws, text string) []agent.Attachment {
 		atts = append(atts, agent.Attachment{Name: filepath.Base(p), MIME: mime, Data: data})
 	}
 	return atts
+}
+
+// answerNow asks Basalt to end the reasoning phase and answer.
+func (m *Model) answerNow() tea.Cmd {
+	say := func(text string) {
+		m.tr.add(&block{kind: bNotice, level: "info", text: text})
+		m.refresh()
+	}
+	switch {
+	case m.ag == nil || !m.ag.Busy():
+		say("answer now: nothing is running")
+		return nil
+	case !m.tr.thinking():
+		say("answer now: the model is not thinking right now")
+		return nil
+	case m.status.wrapping:
+		return nil
+	}
+	m.status.wrapping = true
+	say("answer now: asked the model to stop thinking and answer")
+	return m.runAsync(func() error { return m.ag.AnswerNow(m.ctx) })
 }

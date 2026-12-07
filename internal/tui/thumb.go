@@ -2,114 +2,257 @@ package tui
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
+	"hash/fnv"
 	"image"
+	"image/color"
 	_ "image/gif"  // decoders
 	_ "image/jpeg" // for
-	_ "image/png"  // thumbnails
+	"image/png"    // previews
+	"os"
 	"strings"
 	"sync"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/charmbracelet/x/ansi/kitty"
 	_ "golang.org/x/image/bmp"
+	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 )
 
-// thumb is a rendered image preview.
+// Image preview modes.
+const (
+	imagesKitty  = "kitty"  // Kitty graphics with Unicode placeholders: full resolution
+	imagesBlocks = "blocks" // truecolor half blocks: works everywhere
+	imagesOff    = "off"
+)
+
+// imageMode is chosen once at startup (see detectImageMode).
+var imageMode = imagesBlocks
+
+// detectImageMode resolves ui.images. "auto" picks Kitty graphics on
+// terminals known to support Unicode placeholders, outside multiplexers.
+func detectImageMode(setting string) string {
+	switch setting {
+	case imagesKitty, imagesBlocks, imagesOff:
+		return setting
+	}
+	if os.Getenv("TMUX") != "" || os.Getenv("ZELLIJ") != "" || strings.HasPrefix(os.Getenv("TERM"), "screen") {
+		return imagesBlocks
+	}
+	switch strings.ToLower(os.Getenv("TERM_PROGRAM")) {
+	case "kwi", "ghostty", "kitty":
+		return imagesKitty
+	}
+	if os.Getenv("KITTY_WINDOW_ID") != "" || os.Getenv("GHOSTTY_RESOURCES_DIR") != "" || strings.Contains(os.Getenv("TERM"), "kitty") {
+		return imagesKitty
+	}
+	return imagesBlocks
+}
+
+// decoded caches decoded images by key.
+var decoded sync.Map // key -> decodedImage
+
+type decodedImage struct {
+	img image.Image
+	err error
+}
+
+func decodeCached(key string, data []byte) (image.Image, error) {
+	ck := fmt.Sprintf("%s|%d", key, len(data))
+	if v, ok := decoded.Load(ck); ok {
+		d := v.(decodedImage)
+		return d.img, d.err
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	decoded.Store(ck, decodedImage{img, err})
+	return img, err
+}
+
+// thumb is a rendered preview.
 type thumb struct {
-	lines  []string // ANSI truecolor half-block rows
-	w      int      // cells
-	iw, ih int      // source pixels
+	lines  []string
+	iw, ih int
 	err    error
 }
 
 var thumbCache sync.Map // key -> *thumb
 
-// thumbnail renders data into at most maxW×maxH cells using "▀" half blocks
-// (one cell = two vertical pixels). Results are cached by key.
+// thumbnail renders data into at most maxW×maxH cells in the current mode.
 func thumbnail(key string, data []byte, maxW, maxH int) *thumb {
-	ck := fmt.Sprintf("%s|%d|%d|%d", key, len(data), maxW, maxH)
+	ck := fmt.Sprintf("%s|%s|%d|%d|%d", imageMode, key, len(data), maxW, maxH)
 	if v, ok := thumbCache.Load(ck); ok {
 		return v.(*thumb)
 	}
-	t := renderThumb(data, maxW, maxH)
+	t := &thumb{}
+	img, err := decodeCached(key, data)
+	switch {
+	case err != nil:
+		t.err = err
+	case img.Bounds().Dx() == 0 || img.Bounds().Dy() == 0 || maxW < 1 || maxH < 1:
+		t.err = fmt.Errorf("empty image")
+	default:
+		t.iw, t.ih = img.Bounds().Dx(), img.Bounds().Dy()
+		cols, rows := fitCells(t.iw, t.ih, maxW, maxH)
+		if imageMode == imagesKitty {
+			t.lines = kittyLines(ck, img, cols, rows)
+		} else {
+			t.lines = blockLines(img, cols, rows)
+		}
+	}
 	thumbCache.Store(ck, t)
 	return t
 }
 
-func renderThumb(data []byte, maxW, maxH int) *thumb {
-	img, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
-		return &thumb{err: err}
+// fitCells sizes an image into a cell box, assuming cells twice as tall as wide.
+func fitCells(iw, ih, maxW, maxH int) (cols, rows int) {
+	cols = min(maxW, max(1, iw/8)) // don't blow tiny images up past ~8px per cell
+	rows = max(1, (cols*ih+iw)/(2*iw))
+	if rows > maxH {
+		rows = maxH
+		cols = max(1, min(maxW, (2*rows*iw+ih/2)/ih))
 	}
+	return cols, rows
+}
+
+// --- Kitty graphics (Unicode placeholders) ---------------------------------
+
+var (
+	kittyMu      sync.Mutex
+	kittyPending []string         // transmissions not yet written to the terminal
+	kittyIDs     = map[int]bool{} // images sent this run
+)
+
+// kittyLines transmits the image (once) and returns placeholder rows. Each
+// cell is U+10EEEE + row and column diacritics, coloured with the image id,
+// so the terminal draws the image there and it scrolls like text.
+func kittyLines(key string, img image.Image, cols, rows int) []string {
+	h := fnv.New32a()
+	h.Write([]byte(key))
+	id := int(h.Sum32()&0xFFFFFF) | 1
+	kittyMu.Lock()
+	if !kittyIDs[id] {
+		kittyIDs[id] = true
+		kittyPending = append(kittyPending, kittyTransmit(id, img, cols, rows))
+	}
+	kittyMu.Unlock()
+	fg := fmt.Sprintf("\x1b[38;2;%d;%d;%dm", id>>16&0xFF, id>>8&0xFF, id&0xFF)
+	lines := make([]string, rows)
+	var sb strings.Builder
+	for r := 0; r < rows; r++ {
+		sb.Reset()
+		sb.WriteString(fg)
+		for c := 0; c < cols; c++ {
+			sb.WriteRune(kitty.Placeholder)
+			sb.WriteRune(kitty.Diacritic(r))
+			sb.WriteRune(kitty.Diacritic(c))
+		}
+		sb.WriteString("\x1b[39m")
+		lines[r] = sb.String()
+	}
+	return lines
+}
+
+// kittyTransmit encodes the image as PNG (downscaled to about 24×48 px per
+// cell, enough for HiDPI) and builds transmit + virtual-placement commands.
+func kittyTransmit(id int, img image.Image, cols, rows int) string {
 	b := img.Bounds()
-	iw, ih := b.Dx(), b.Dy()
-	if iw == 0 || ih == 0 || maxW < 1 || maxH < 1 {
-		return &thumb{err: fmt.Errorf("empty image"), iw: iw, ih: ih}
+	maxPW, maxPH := min(2048, cols*24), min(2048, rows*48)
+	if b.Dx() > maxPW || b.Dy() > maxPH {
+		sw, sh := maxPW, b.Dy()*maxPW/b.Dx()
+		if sh > maxPH {
+			sw, sh = b.Dx()*maxPH/b.Dy(), maxPH
+		}
+		img = scale(img, max(1, sw), max(1, sh))
 	}
-	// target pixel grid: w columns × 2h rows, aspect preserved
-	pw, ph := maxW, maxH*2
-	if iw*ph > ih*pw {
-		ph = max(2, ih*pw/iw)
-	} else {
-		pw = max(1, iw*ph/ih)
-	}
-	if ph%2 == 1 {
-		ph++
-	}
-	px := make([][3]uint8, pw*ph)
-	for y := 0; y < ph; y++ {
-		y0, y1 := b.Min.Y+y*ih/ph, b.Min.Y+(y+1)*ih/ph
-		y1 = max(y1, y0+1)
-		for x := 0; x < pw; x++ {
-			x0, x1 := b.Min.X+x*iw/pw, b.Min.X+(x+1)*iw/pw
-			x1 = max(x1, x0+1)
-			px[y*pw+x] = average(img, x0, y0, x1, y1)
+	var buf bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	_ = enc.Encode(&buf, img)
+	data := base64.StdEncoding.EncodeToString(buf.Bytes())
+	var out strings.Builder
+	for i := 0; i < len(data); i += kitty.MaxChunkSize {
+		end := min(len(data), i+kitty.MaxChunkSize)
+		more := "m=1"
+		if end == len(data) {
+			more = "m=0"
+		}
+		if i == 0 {
+			out.WriteString(ansi.KittyGraphics([]byte(data[i:end]), "a=t", "f=100", "t=d", fmt.Sprintf("i=%d", id), "q=2", more))
+		} else {
+			out.WriteString(ansi.KittyGraphics([]byte(data[i:end]), more))
 		}
 	}
-	t := &thumb{w: pw, iw: iw, ih: ih}
+	out.WriteString(ansi.KittyGraphics(nil, "a=p", "U=1", fmt.Sprintf("i=%d", id), fmt.Sprintf("c=%d", cols), fmt.Sprintf("r=%d", rows), "q=2"))
+	return out.String()
+}
+
+// takeKittyPending returns queued transmissions (to write before the frame
+// that shows their placeholders).
+func takeKittyPending() string {
+	kittyMu.Lock()
+	defer kittyMu.Unlock()
+	s := strings.Join(kittyPending, "")
+	kittyPending = nil
+	return s
+}
+
+// kittyCleanup frees every image sent this run.
+func kittyCleanup() string {
+	kittyMu.Lock()
+	defer kittyMu.Unlock()
 	var sb strings.Builder
-	for y := 0; y < ph; y += 2 {
+	for id := range kittyIDs {
+		sb.WriteString(ansi.KittyGraphics(nil, "a=d", "d=I", fmt.Sprintf("i=%d", id), "q=2"))
+	}
+	kittyIDs = map[int]bool{}
+	return sb.String()
+}
+
+// --- half blocks -------------------------------------------------------------
+
+// blockLines resamples (Catmull-Rom) to cols × 2·rows pixels and draws each
+// cell as "▀" with the upper pixel as foreground and the lower as background.
+func blockLines(img image.Image, cols, rows int) []string {
+	px := scale(img, cols, rows*2)
+	lines := make([]string, rows)
+	var sb strings.Builder
+	for r := 0; r < rows; r++ {
 		sb.Reset()
-		for x := 0; x < pw; x++ {
-			u, l := px[y*pw+x], px[(y+1)*pw+x]
-			fmt.Fprintf(&sb, "\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm▀", u[0], u[1], u[2], l[0], l[1], l[2])
+		for c := 0; c < cols; c++ {
+			u, l := px.RGBAAt(c, 2*r), px.RGBAAt(c, 2*r+1)
+			fmt.Fprintf(&sb, "\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm▀", u.R, u.G, u.B, l.R, l.G, l.B)
 		}
 		sb.WriteString("\x1b[0m")
-		t.lines = append(t.lines, sb.String())
+		lines[r] = sb.String()
 	}
-	return t
+	return lines
 }
 
-// average box-filters a region (sampling at most 8×8 points), blending
-// transparency over a dark background.
-func average(img image.Image, x0, y0, x1, y1 int) [3]uint8 {
-	sx, sy := max(1, (x1-x0)/8), max(1, (y1-y0)/8)
-	var r, g, bl, n uint64
-	for y := y0; y < y1; y += sy {
-		for x := x0; x < x1; x += sx {
-			cr, cg, cb, ca := img.At(x, y).RGBA()
-			const bg = 0x1e1e * 1 // dark backdrop for transparent pixels
-			inv := 0xffff - uint64(ca)
-			r += uint64(cr) + inv*bg/0xffff
-			g += uint64(cg) + inv*bg/0xffff
-			bl += uint64(cb) + inv*bg/0xffff
-			n++
-		}
-	}
-	return [3]uint8{uint8(r / n >> 8), uint8(g / n >> 8), uint8(bl / n >> 8)}
+// scale resizes with Catmull-Rom over a dark backdrop (for transparency).
+func scale(img image.Image, w, h int) *image.RGBA {
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(dst, dst.Bounds(), &image.Uniform{color.RGBA{0x1e, 0x1e, 0x1e, 0xff}}, image.Point{}, draw.Src)
+	draw.CatmullRom.Scale(dst, dst.Bounds(), img, img.Bounds(), draw.Over, nil)
+	return dst
 }
 
-// mediaCard renders a thumbnail with a caption below it; videos and
-// undecodable images get a placeholder.
+// --- cards -------------------------------------------------------------------
+
+// mediaCard renders a preview with a caption below; videos, undecodable
+// images and ui.images: off get a placeholder.
 func mediaCard(th Theme, key, name, mime string, data []byte, maxW, maxH int) []string {
 	caption := name
 	var lines []string
 	if strings.HasPrefix(mime, "image/") && data != nil {
-		t := thumbnail(key, data, maxW, maxH)
-		if t.err == nil {
-			lines = append(lines, t.lines...)
-			caption = fmt.Sprintf("%s · %d×%d", name, t.iw, t.ih)
+		img, err := decodeCached(key, data)
+		if err == nil {
+			caption = fmt.Sprintf("%s · %d×%d", name, img.Bounds().Dx(), img.Bounds().Dy())
+			if imageMode != imagesOff {
+				if t := thumbnail(key, data, maxW, maxH); t.err == nil {
+					lines = append(lines, t.lines...)
+				}
+			}
 		}
 	}
 	if len(lines) == 0 {
@@ -120,7 +263,7 @@ func mediaCard(th Theme, key, name, mime string, data []byte, maxW, maxH int) []
 		lines = append(lines, th.Key.Render(icon))
 	}
 	if data != nil {
-		caption += fmt.Sprintf(" · %s", humanBytes(len(data)))
+		caption += " · " + humanBytes(len(data))
 	}
 	return append(lines, th.Dim.Render(truncate(caption, max(maxW, 16))))
 }

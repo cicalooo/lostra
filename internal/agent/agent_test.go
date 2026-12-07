@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,6 +70,12 @@ func (h *harness) run(prompt string) event.TurnDoneP {
 	if err := h.ag.Submit(prompt, "", nil); err != nil {
 		h.t.Fatal(err)
 	}
+	return h.waitDone()
+}
+
+// waitDone waits for the next turn to finish.
+func (h *harness) waitDone() event.TurnDoneP {
+	h.t.Helper()
 	deadline := time.After(20 * time.Second)
 	for {
 		select {
@@ -289,5 +296,45 @@ func TestRoleRestrictsTools(t *testing.T) {
 	_ = s
 	if r, _ := h.ag.Role(); r != "plan" {
 		t.Fatalf("role after resume %q", r)
+	}
+}
+
+func TestRetryAfterFailureAndWakeHook(t *testing.T) {
+	h := newHarness(t, config.Permissions{},
+		fakebasalt.Turn{Status: 500, Error: "engine fell over"},
+		fakebasalt.Turn{Content: "recovered answer"})
+	calls := 0
+	h.ag.d.BeforeRequest = func(context.Context) error { calls++; return nil }
+	if d := h.run("do the thing"); d.Status != "error" {
+		t.Fatalf("first turn %+v", d)
+	}
+	if !h.ag.LastTurnFailed() {
+		t.Fatal("LastTurnFailed")
+	}
+	if err := h.ag.Retry(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	d := h.waitDone()
+	if d.Status != "ok" || calls != 2 {
+		t.Fatalf("retry %+v, BeforeRequest calls %d", d, calls)
+	}
+	msgs := history.Project(h.ag.Session().Store.Events(), history.Options{})
+	users := 0
+	for _, m := range msgs {
+		if m.Role == basalt.RoleUser {
+			users++
+		}
+	}
+	if users != 1 || msgs[len(msgs)-1].Text != "recovered answer" {
+		t.Fatalf("history after retry: %+v", msgs)
+	}
+	if err := h.ag.Retry(context.Background()); err != ErrNothingToRetry {
+		t.Fatalf("retry after success: %v", err)
+	}
+	// a failing wake hook fails the turn without calling the engine
+	h.ag.d.BeforeRequest = func(context.Context) error { return errors.New("cannot wake") }
+	n := len(h.srv.Requests)
+	if d := h.run("again"); d.Status != "error" || !strings.Contains(d.Error, "cannot wake") || len(h.srv.Requests) != n {
+		t.Fatalf("%+v", d)
 	}
 }

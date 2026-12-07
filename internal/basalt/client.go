@@ -158,3 +158,21 @@ func (c *Client) Metrics(ctx context.Context) (Snapshot, error) {
 	err := c.do(ctx, http.MethodGet, "/metrics", nil, &s)
 	return s, err
 }
+
+// ServerStatus is the subset of /v1/status lostra uses.
+type ServerStatus struct {
+	Loaded      bool `json:"loaded"`
+	Asleep      bool `json:"asleep"`
+	Concurrency struct {
+		Serving int `json:"serving"`
+		Running int `json:"running"`
+		Queued  int `json:"queued"`
+	} `json:"concurrency"`
+}
+
+// Status returns /v1/status.
+func (c *Client) Status(ctx context.Context) (ServerStatus, error) {
+	var out ServerStatus
+	err := c.do(ctx, http.MethodGet, "/v1/status", nil, &out)
+	return out, err
+}

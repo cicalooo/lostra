@@ -393,3 +393,133 @@ func firstLine(s string) string {
 	}
 	return s
 }
+
+// PromptPart is one measured piece of the next request.
+type PromptPart struct {
+	Name   string
+	Tokens int
+}
+
+// PromptStats tokenizes the pieces of the next request with the engine:
+// system prompt sections, each tool definition, and the history.
+func (a *Agent) PromptStats(ctx context.Context) ([]PromptPart, error) {
+	req, _ := a.buildRequest()
+	count := func(s string) (int, error) {
+		return a.d.Client.Tokenize(ctx, s)
+	}
+	var out []PromptPart
+	sys := req.Messages[0].Text
+	// split the system prompt at its "# " headings
+	sections := strings.Split(sys, "\n# ")
+	for i, s := range sections {
+		name := "instructions"
+		if i > 0 {
+			name = "system: " + firstLine(s)
+			s = "# " + s
+		}
+		n, err := count(s)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, PromptPart{name, n})
+	}
+	for _, t := range req.Tools {
+		b, _ := json.Marshal(t)
+		n, err := count(string(b))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, PromptPart{"tool: " + t.Function.Name, n})
+	}
+	// exact counts from the engine: the real request, then without tools
+	exact := func(r basalt.ChatRequest) (int, error) {
+		r.MaxTokens, r.Effort, r.SessionID = 1, "none", ""
+		res, err := a.d.Client.Stream(ctx, r, func(basalt.StreamEvent) {})
+		if err != nil {
+			return 0, err
+		}
+		return res.Usage.PromptTokens, nil
+	}
+	if full, err := exact(req); err == nil {
+		bare := req
+		bare.Tools = nil
+		if noTools, err := exact(bare); err == nil {
+			out = append(out, PromptPart{"= exact prompt (engine count)", full}, PromptPart{"= of which tools + tool template", full - noTools})
+		}
+	}
+	var hist strings.Builder
+	for _, m := range req.Messages[1:] {
+		b, _ := json.Marshal(m)
+		hist.Write(b)
+	}
+	if hist.Len() > 0 {
+		n, err := count(hist.String())
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, PromptPart{fmt.Sprintf("history (%d messages)", len(req.Messages)-1), n})
+	}
+	return out, nil
+}
+
+// parallel is how many requests the engine serves at once (cached).
+func (a *Agent) parallel() int {
+	a.slotsOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		a.slots = 1
+		if st, err := a.d.Client.Status(ctx); err == nil && st.Concurrency.Serving > 0 {
+			a.slots = st.Concurrency.Serving
+		}
+	})
+	return a.slots
+}
+
+// ErrNothingToRetry means the last turn did not fail.
+var ErrNothingToRetry = errors.New("the last turn did not fail; nothing to retry")
+
+// Retry re-runs the last turn when it ended in an error or was cancelled:
+// the turn is undone (conversation and files) and its prompt, with its
+// attachments, is submitted again.
+func (a *Agent) Retry(ctx context.Context) error {
+	if a.Busy() {
+		return ErrBusy
+	}
+	var last *event.UserMessageP
+	status := ""
+	for _, e := range a.Session().Store.Events() {
+		switch p := e.Typed().(type) {
+		case event.UserMessageP:
+			pp := p
+			last = &pp
+		case event.TurnDoneP:
+			status = p.Status
+		}
+	}
+	if last == nil || status == "" || status == "ok" {
+		return ErrNothingToRetry
+	}
+	if _, err := a.Undo(ctx); err != nil {
+		return fmt.Errorf("retry: %w", err)
+	}
+	a.mu.Lock()
+	a.queue = append(a.queue, queued{text: last.Text, display: last.Display, atts: last.Attachments})
+	a.publishQueueLocked()
+	a.mu.Unlock()
+	select {
+	case a.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// LastTurnFailed reports whether the most recent turn ended in an error.
+func (a *Agent) LastTurnFailed() bool {
+	evs := a.Session().Store.Events()
+	for i := len(evs) - 1; i >= 0; i-- {
+		if p, ok := evs[i].Typed().(event.TurnDoneP); ok {
+			return p.Status == "error"
+		}
+	}
+	return false
+}

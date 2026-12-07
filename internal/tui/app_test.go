@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -15,6 +16,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/charmbracelet/x/ansi/kitty"
 
 	"lostra/internal/agent"
 	"lostra/internal/basalt"
@@ -44,6 +46,7 @@ func newTUI(t *testing.T, perms config.Permissions, turns ...fakebasalt.Turn) *t
 	cfg := config.Defaults()
 	cfg.Workspace = ws
 	cfg.Sessions.AutoName = false
+	cfg.UI.Images = imagesBlocks
 	if perms.Default == "" {
 		perms.Default = "allow"
 	}
@@ -318,5 +321,86 @@ func TestTUIPinsKey(t *testing.T) {
 	h.key('p', tea.ModCtrl)
 	if h.m.modal != modalPills {
 		t.Fatal("ctrl+p did not open pinned files")
+	}
+}
+
+func TestKittyPreview(t *testing.T) {
+	h := newTUI(t, config.Permissions{}, fakebasalt.Turn{Content: "ok"})
+	imageMode = imagesKitty
+	t.Cleanup(func() { imageMode = imagesBlocks })
+	kittyCleanup()
+	takeKittyPending()
+	thumbCache.Range(func(k, _ any) bool { thumbCache.Delete(k); return true })
+	data := testPNG(800, 400)
+	_, cmd := h.m.Update(clipImgMsg{atts: []agent.Attachment{{Name: "big.png", MIME: "image/png", Data: data}}})
+	raw := h.m.View().Content
+	if !strings.ContainsRune(raw, kitty.Placeholder) || !strings.Contains(ansi.Strip(raw), "big.png · 800×400") {
+		t.Fatalf("no placeholders:\n%q", ansi.Strip(raw))
+	}
+	// the transmission rides on the returned command, before the frame
+	var seq string
+	var collect func(c tea.Cmd)
+	collect = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		switch msg := c().(type) {
+		case tea.BatchMsg:
+			for _, x := range msg {
+				collect(x)
+			}
+		case tea.RawMsg:
+			seq += fmt.Sprint(msg.Msg)
+		}
+	}
+	collect(cmd)
+	if !strings.Contains(seq, "\x1b_Ga=t,f=100,t=d,i=") || !strings.Contains(seq, "a=p,U=1,") || !strings.Contains(seq, "c=40,r=10") {
+		t.Fatalf("transmission %.200q", seq)
+	}
+	if takeKittyPending() != "" {
+		t.Fatal("image sent twice")
+	}
+	// placeholder rows are exactly as wide as the placement
+	for _, l := range strings.Split(raw, "\n") {
+		if strings.ContainsRune(l, kitty.Placeholder) && strings.Count(l, string(kitty.Placeholder)) != 40 {
+			t.Fatalf("row has %d cells", strings.Count(l, string(kitty.Placeholder)))
+		}
+	}
+}
+
+func TestFitCells(t *testing.T) {
+	for _, c := range []struct{ iw, ih, mw, mh, cols, rows int }{
+		{800, 400, 40, 10, 40, 10},
+		{1920, 1080, 64, 16, 57, 16},
+		{400, 1600, 40, 10, 5, 10},
+		{64, 64, 40, 10, 8, 4},
+	} {
+		if cols, rows := fitCells(c.iw, c.ih, c.mw, c.mh); cols != c.cols || rows != c.rows {
+			t.Errorf("%dx%d in %dx%d: got %dx%d want %dx%d", c.iw, c.ih, c.mw, c.mh, cols, rows, c.cols, c.rows)
+		}
+	}
+}
+
+func TestTUIAnswerNowFeedback(t *testing.T) {
+	h := newTUI(t, config.Permissions{}, fakebasalt.Turn{Reasoning: strings.Repeat("hmm let me think ", 40), Content: "final", Delay: 15 * time.Millisecond})
+	h.key('g', tea.ModCtrl)
+	if !strings.Contains(h.screen(), "nothing is running") {
+		t.Fatalf("idle ctrl+g:\n%s", h.screen())
+	}
+	h.typeText("q")
+	h.key(tea.KeyEnter, 0)
+	h.pump(func(s string) bool { return h.m.tr.thinking() })
+	_, cmd := h.m.Update(tea.KeyPressMsg{Code: 'g', Mod: tea.ModCtrl})
+	s := h.screen()
+	if !strings.Contains(s, "asked the model to stop thinking") || !strings.Contains(s, "wrapping up") {
+		t.Fatalf("no feedback:\n%s", s)
+	}
+	runCmd(t, h, cmd)
+	if h.srv.AnswerNowCalls != 1 {
+		t.Fatalf("answer_now calls %d", h.srv.AnswerNowCalls)
+	}
+	s = h.pump(func(s string) bool { return strings.Contains(s, "final") && !h.m.ag.Busy() })
+	if strings.Contains(s, "wrapping up") {
+		t.Fatalf("status stuck:\n%s", s)
 	}
 }

@@ -22,6 +22,9 @@ func Run(ctx context.Context, opt Options) error {
 	}
 	p := tea.NewProgram(m, tea.WithContext(ctx), tea.WithFPS(fps))
 	_, err := p.Run()
+	if imageMode == imagesKitty {
+		_, _ = os.Stdout.WriteString(kittyCleanup())
+	}
 	opt.Bus.Unsubscribe(m.sub)
 	if m.ag != nil {
 		m.ag.Close()

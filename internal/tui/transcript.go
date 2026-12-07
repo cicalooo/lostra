@@ -79,6 +79,18 @@ func (t *Transcript) streamingAssistant(turn string) *block {
 	return t.add(&block{kind: bAssistant, turn: turn, streaming: true})
 }
 
+// thinking reports whether the model is streaming reasoning without an answer yet.
+func (t *Transcript) thinking() bool {
+	for i := len(t.blocks) - 1; i >= 0; i-- {
+		b := t.blocks[i]
+		if b.kind == bNotice {
+			continue
+		}
+		return b.kind == bAssistant && b.streaming && b.reasoning != "" && strings.TrimSpace(b.text) == ""
+	}
+	return false
+}
+
 // openAssistant finds the streaming assistant block of turn; tool cards for
 // calls started early may sit after it.
 func (t *Transcript) openAssistant(turn string) *block {
@@ -87,7 +99,7 @@ func (t *Transcript) openAssistant(turn string) *block {
 		if b.kind == bAssistant && b.streaming && b.turn == turn {
 			return b
 		}
-		if b.kind != bTool {
+		if b.kind != bTool && b.kind != bNotice {
 			return nil
 		}
 	}
@@ -285,7 +297,8 @@ func (t *Transcript) renderBlock(b *block, th Theme, md Markdown, width int) str
 				if t.media != nil && a.Kind != "video" {
 					data, _ = t.media(a)
 				}
-				cards = append(cards, mediaCard(th, a.File, a.Name, a.MIME, data, min(32, width/2), 8))
+				cw := min(64, (width-2)/len(b.atts)-2)
+				cards = append(cards, mediaCard(th, a.File, a.Name, a.MIME, data, max(16, cw), 16))
 			}
 			for _, l := range cardRow(cards, 2) {
 				lines = append(lines, " "+l)

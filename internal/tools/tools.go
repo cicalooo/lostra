@@ -51,6 +51,8 @@ type Env struct {
 	ExtraEnv    map[string]string
 	// Output streams partial output (bash); may be nil.
 	Output func(text string)
+	// Parallel is how many requests the engine serves at once (sub-agents fan out up to it).
+	Parallel int
 	// SaveMedia stores media bytes in the session and returns the attachment.
 	SaveMedia func(name, mime string, data []byte) (event.Attachment, error)
 	// Spawn runs a subagent with a role and returns its final answer.

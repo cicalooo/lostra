@@ -46,6 +46,8 @@ type Deps struct {
 	Bus      *bus.Bus
 	// AfterEdit hooks LSP diagnostics into edit/write (optional).
 	AfterEdit func(ctx context.Context, path string) string
+	// BeforeRequest runs before each turn talks to the engine (wakes a parked model).
+	BeforeRequest func(ctx context.Context) error
 }
 
 // Agent is the session runtime.
@@ -53,6 +55,8 @@ type Agent struct {
 	d Deps
 
 	mu        sync.Mutex
+	slotsOnce sync.Once
+	slots     int
 	sess      *session.Session
 	shadow    *checkpoint.Shadow
 	role      string

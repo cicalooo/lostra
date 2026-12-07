@@ -10,6 +10,7 @@ ui:
   theme: dark               # dark | light
   show_reasoning: true
   diff_style: unified       # unified | split
+  images: auto              # auto | kitty | blocks | off (image previews)
 permissions:
   default: ask              # ask | allow | deny
   review_edits: true        # show diffs for edit/write; y / n / h (per hunk)
