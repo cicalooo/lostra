@@ -63,3 +63,31 @@ func TestDiffReviewAlwaysPrompts(t *testing.T) {
 		t.Fatal("auto mode must not prompt")
 	}
 }
+
+func TestFullAccess(t *testing.T) {
+	g, err := New(config.Permissions{Default: "ask", ReviewEdits: true,
+		Ask: []string{"bash(git push*)"}, Deny: []string{"bash(rm -rf /*)"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.SetPrompter(func(context.Context, Request, string) (Answer, error) {
+		t.Fatal("prompted in full access")
+		return Answer{}, nil
+	})
+	g.SetFullAccess(true)
+	if g.ReviewEdits() {
+		t.Fatal("edit review in full access")
+	}
+	for _, r := range []Request{{Tool: "bash", Target: "git push origin main"}, {Tool: "write", Target: "x.go", Diff: "+x"}} {
+		if a, _ := g.Check(context.Background(), r); !a.Allow || a.ByRule != "yeet" {
+			t.Fatalf("%+v → %+v", r, a)
+		}
+	}
+	if a, _ := g.Check(context.Background(), Request{Tool: "bash", Target: "rm -rf /home"}); a.Allow {
+		t.Fatal("deny rule ignored in full access")
+	}
+	g.SetFullAccess(false)
+	if !g.ReviewEdits() {
+		t.Fatal("full access did not turn off")
+	}
+}

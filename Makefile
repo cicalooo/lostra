@@ -26,7 +26,8 @@ test-basalt:
 
 fuzz:
 	go test -run '^$$' -fuzz FuzzSSEReader -fuzztime 30s ./internal/basalt/
-	go test -run '^$$' -fuzz FuzzApply -fuzztime 30s ./internal/hashline/
+	go test -run '^$$' -fuzz 'FuzzApply$$' -fuzztime 30s ./internal/hashline/
+	go test -run '^$$' -fuzz FuzzApplyMoved -fuzztime 30s ./internal/hashline/
 
 clean:
 	rm -rf bin dist

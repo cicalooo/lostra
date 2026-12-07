@@ -34,10 +34,11 @@ cmd/lostra ─ flags ─► app.Setup ─► app.Boot ─► tui.Run | app.Headl
 ## Turn loop (`agent/turn.go`)
 
 `TurnStarted` → `UserMessage` → loop up to `max_steps`:
-compact if over `compact_at` → build request (system prompt + projection,
-tools for the role, effort, `session_id`) → stream. Read-only tool calls start
-as soon as their arguments are complete. On `ErrContextOverflow`: compact
-(keep turns, then none) and retry. After the stream: `AssistantMessage`,
+prune, then compact if still needed, when over `compact_at` → build request
+(system prompt + projection, tools for the role, effort, `session_id`) →
+stream. Read-only tool calls start as soon as their arguments are complete.
+On `ErrContextOverflow`: prune, then compact (keep turns, then none) and
+retry. After the stream: `AssistantMessage`,
 checkpoint before the first mutating tool, run tools (read-only in parallel,
 mutating serially through the gate), emit `ToolResult`s. Loop guard: identical
 calls warn at 3, stop at 5. `TurnDone{status}` ends the turn.
@@ -49,9 +50,25 @@ before the turn's first mutation (files added since are deleted), then emits
 `Undone{ToSeq}`; projection drops everything after `ToSeq`. Undo past a
 compaction is refused.
 
+## Pruning
+
+The first answer to a full window. `compact.StepBoundary` keeps the newest
+four assistant steps verbatim; `Pruned{ThroughSeq}` makes projection pass
+every older message through `history.Prune`: tool outputs over 600 bytes
+become a one-line stub (what it was, how big, how it began), file contents in
+`write`/`edit` arguments and very long bash commands likewise, and reasoning
+is dropped. `todo` results and small `explore` reports are kept. Nothing is
+removed, so the user's request and the sequence of steps stay exact. It is
+done only if it frees 5% of the window, and it is enough only if it gets
+under `compact_at` by a tenth of the window.
+
 ## Compaction
 
-`compact.Boundary` keeps the last `keep_turns` user turns. The older part is
-summarised by the model (`effort: none`, ≤2048 tokens) into Goal/Done/Open/Key
-details, or by `compact.Handoff` if that fails. `Compacted{Summary, ThroughSeq}`
-makes projection replace those events with one `<session_handoff>` message.
+`compact.Boundary` keeps the last `keep_turns` user turns; inside one long
+turn, `compact.StepBoundary` keeps its newest two steps instead. The older
+part is summarised by the model (`effort: none`, ≤8192 tokens) into
+Goal/Done/Open/Key details, or by `compact.Handoff` if that fails. When the
+cut swallows the request still being worked on, the summary starts with that
+request verbatim, and an unfinished `todo` plan is appended as is.
+`Compacted{Summary, ThroughSeq}` makes projection replace those events with
+one `<session_handoff>` message.

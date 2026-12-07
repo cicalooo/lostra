@@ -338,3 +338,161 @@ func TestRetryAfterFailureAndWakeHook(t *testing.T) {
 		t.Fatalf("%+v", d)
 	}
 }
+
+func TestNoRoomWaitsAndRetries(t *testing.T) {
+	old := roomBackoff
+	roomBackoff = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond}
+	defer func() { roomBackoff = old }()
+	noRoom := "engine reported the KV pool has no room for this prompt (the KV pool has no room and no running slot to preempt)"
+	h := newHarness(t, config.Permissions{},
+		fakebasalt.Turn{Status: 500, Error: noRoom},
+		fakebasalt.Turn{Status: 500, Error: noRoom},
+		fakebasalt.Turn{Content: "made it"})
+	if d := h.run("big prompt"); d.Status != "ok" {
+		t.Fatalf("%+v", d)
+	}
+	n := 0
+	for _, e := range h.events(event.Notice) {
+		if strings.Contains(e.Typed().(event.NoticeP).Text, "KV pool") {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("want 2 wait notices, got %d", n)
+	}
+}
+
+func TestYeetRole(t *testing.T) {
+	h := newHarness(t, config.Permissions{Default: "ask"},
+		fakebasalt.Turn{Calls: []fakebasalt.Call{{Name: "bash", Args: `{"command":"echo yeeted > y.txt"}`}}},
+		fakebasalt.Turn{Content: "done"})
+	if err := h.ag.SetRole("yeet"); err != nil {
+		t.Fatal(err)
+	}
+	if !h.ag.d.Gate.FullAccess() {
+		t.Fatal("gate not in full access")
+	}
+	if d := h.run("write it"); d.Status != "ok" {
+		t.Fatalf("%+v", d)
+	}
+	if b, err := os.ReadFile(filepath.Join(h.ag.d.Cfg.Workspace, "y.txt")); err != nil || strings.TrimSpace(string(b)) != "yeeted" {
+		t.Fatalf("command did not run without approval: %q %v", b, err)
+	}
+	_ = h.ag.SetRole("build")
+	if h.ag.d.Gate.FullAccess() {
+		t.Fatal("full access stuck after leaving yeet")
+	}
+}
+
+func TestTurnRepeatNoteAndThinkingBudget(t *testing.T) {
+	g := func(p string) fakebasalt.Turn {
+		return fakebasalt.Turn{Calls: []fakebasalt.Call{{Name: "glob", Args: `{"pattern":"` + p + `"}`}}}
+	}
+	h := newHarness(t, config.Permissions{}, g("*.go"), g("*.md"), g("*.go"), g("*.txt"), g("*.go"), fakebasalt.Turn{Content: "ok"})
+	if d := h.run("look around"); d.Status != "ok" {
+		t.Fatalf("%+v", d)
+	}
+	var notes []bool
+	for _, e := range h.events(event.ToolResult) {
+		notes = append(notes, strings.Contains(e.Typed().(event.ToolResultP).Output, "3rd time you made this exact call"))
+	}
+	if len(notes) != 5 || notes[0] || notes[2] || !notes[4] {
+		t.Fatalf("repeat notes %v", notes)
+	}
+	b, _ := h.srv.Requests[0]["reasoning_budget_tokens"].(float64)
+	if want := config.Defaults().Agent.ThinkingBudget["medium"]; int(b) != want { // build role: medium
+		t.Fatalf("budget %v want %d", b, want)
+	}
+}
+
+// bigStep is a step that reads 16 KB of output and reports promptN tokens in use.
+func bigStep(i, promptN int) fakebasalt.Turn {
+	return fakebasalt.Turn{Reasoning: "thinking about step " + strings.Repeat("r", 2000), PromptN: promptN,
+		Calls: []fakebasalt.Call{{Name: "bash", Args: `{"command":"head -c 20000 /dev/zero | tr '\\0' 'x'; echo ` + string(rune('a'+i)) + `"}`}}}
+}
+
+func TestLongTurnPrunesBeforeCompacting(t *testing.T) {
+	var turns []fakebasalt.Turn
+	for i := 0; i < 7; i++ {
+		// step 7 reports 21000 of 32768; with its 4k-token output the
+		// next request passes compact_at (0.75) once, and pruning the three
+		// oldest outputs brings it well under
+		turns = append(turns, bigStep(i, 3000*(i+1)))
+	}
+	turns = append(turns, fakebasalt.Turn{Content: "done"})
+	h := newHarness(t, config.Permissions{}, turns...)
+	task := "build the thing exactly like this: " + strings.Repeat("spec ", 200)
+	if d := h.run(task); d.Status != "ok" {
+		t.Fatalf("%+v", d)
+	}
+	if n := len(h.events(event.Compacted)); n != 0 {
+		t.Fatalf("compacted %d times; pruning should have been enough", n)
+	}
+	pr := h.events(event.Pruned)
+	if len(pr) != 1 {
+		t.Fatalf("pruned %d times", len(pr))
+	}
+	p := pr[0].Typed().(event.PrunedP)
+	if p.Outputs < 3 || p.TokensAfter >= p.TokensBefore {
+		t.Fatalf("%+v", p)
+	}
+	msgs := h.srv.LastRequest()["messages"].([]any)
+	var tools, stubbed, reasoned int
+	sawTask := false
+	for _, m := range msgs {
+		mm := m.(map[string]any)
+		c, _ := mm["content"].(string)
+		switch mm["role"] {
+		case "user":
+			sawTask = sawTask || c == task
+		case "tool":
+			tools++
+			if strings.HasPrefix(c, "[output pruned") {
+				stubbed++
+			}
+		case "assistant":
+			if r, _ := mm["reasoning_content"].(string); r != "" {
+				reasoned++
+			}
+		}
+	}
+	if !sawTask || tools != 7 || stubbed != 7-pruneKeepSteps || reasoned != pruneKeepSteps {
+		t.Fatalf("task %v tools %d stubbed %d reasoned %d", sawTask, tools, stubbed, reasoned)
+	}
+}
+
+func TestInTurnCompactionKeepsTaskVerbatim(t *testing.T) {
+	small := func(i, n int) fakebasalt.Turn {
+		return fakebasalt.Turn{PromptN: n, Calls: []fakebasalt.Call{{Name: "glob", Args: `{"pattern":"*.` + string(rune('a'+i)) + `"}`}}}
+	}
+	h := newHarness(t, config.Permissions{},
+		small(0, 1000), small(1, 2000), small(2, 30000), // nothing big to prune: compact
+		fakebasalt.Turn{Content: "## Goal\nsummary text"}, // the summarizer call
+		fakebasalt.Turn{Content: "finished"})
+	task := "port the parser to Go; keep the API identical"
+	if d := h.run(task); d.Status != "ok" {
+		t.Fatalf("%+v", d)
+	}
+	c := h.events(event.Compacted)
+	if len(c) != 1 {
+		t.Fatalf("compactions %d", len(c))
+	}
+	sum := c[0].Typed().(event.CompactedP).Summary
+	if !strings.HasPrefix(sum, "## Task in progress") || !strings.Contains(sum, task) || !strings.Contains(sum, "summary text") {
+		t.Fatalf("summary:\n%s", sum)
+	}
+	msgs := history.Project(h.ag.Session().Store.Events(), history.Options{})
+	// handoff, then the newest steps verbatim (assistant → tool …)
+	if !strings.Contains(msgs[0].Text, "<session_handoff>") || msgs[1].Role != basalt.RoleAssistant {
+		t.Fatalf("projection %+v", msgs[:2])
+	}
+	steps := 0
+	for _, m := range msgs {
+		if m.Role == basalt.RoleAssistant && len(m.ToolCalls) > 0 {
+			steps++
+		}
+	}
+	if steps != compactKeepSteps {
+		t.Fatalf("kept %d steps verbatim, want %d", steps, compactKeepSteps)
+	}
+}

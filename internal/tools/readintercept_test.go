@@ -31,6 +31,17 @@ func TestParseReadCommand(t *testing.T) {
 		{"sed -i 's/a/b/' a.go", false, readRequest{}},
 		{"cat $HOME/x", false, readRequest{}},
 		{"go test ./...", false, readRequest{}},
+		{"cd /ws/sub && sed -n '1,80p' a.js", true, readRequest{Path: "/ws/sub/a.js", Offset: 1, Limit: 80}},
+		{"cd 'my dir' && cat /abs/a.js", true, readRequest{Path: "/abs/a.js"}},
+		{"cd sub && head -n 5 b.go", true, readRequest{Path: "sub/b.go", Limit: 5}},
+		{"cd sub && cat a && rm b", false, readRequest{}},
+		{"cd $X && cat a", false, readRequest{}},
+		{`awk 'NR>=2760 && NR<=2841 {printf "%d|%s\n",NR,$0}' y.js`, true, readRequest{Path: "y.js", Offset: 2760, Limit: 82}},
+		{`awk 'NR>=5 && NR<=9' y.js`, true, readRequest{Path: "y.js", Offset: 5, Limit: 5}},
+		{`awk 'NR>=5 && NR<=9 {gsub(/a/,"b"); print}' y.js`, false, readRequest{}},
+		{"nl -ba y.js | sed -n '10,20p'", true, readRequest{Path: "y.js", Offset: 10, Limit: 11}},
+		{"cat -n y.js | sed -n 10,20p", true, readRequest{Path: "y.js", Offset: 10, Limit: 11}},
+		{"nl -ba y.js | sed -n '10,20p' | grep x", false, readRequest{}},
 	} {
 		rs, ok := parseReadCommand(c.cmd)
 		if ok != c.ok || (ok && rs[0] != c.want) {

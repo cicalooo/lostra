@@ -1,6 +1,7 @@
 package history
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -102,5 +103,59 @@ func TestMediaParts(t *testing.T) {
 	// without a loader the text still goes through
 	if ms := Project(l.evs, Options{}); ms[0].Parts != nil {
 		t.Fatal("no loader: plain text")
+	}
+}
+
+func TestPruneStubsBulkKeepsShape(t *testing.T) {
+	big := strings.Repeat("line of code\n", 200)
+	args, _ := json.Marshal(map[string]any{"path": "a.js", "content": big})
+	edit, _ := json.Marshal(map[string]any{"path": "a.js", "ops": []any{map[string]any{"op": "replace", "start": "1:abc", "content": big}}})
+	m := Prune(basalt.Message{Role: basalt.RoleAssistant, ReasoningContent: "long thought",
+		ToolCalls: []basalt.ToolCall{{ID: "1", Function: basalt.FunctionCall{Name: "write", Arguments: string(args)}},
+			{ID: "2", Function: basalt.FunctionCall{Name: "edit", Arguments: string(edit)}},
+			{ID: "3", Function: basalt.FunctionCall{Name: "read", Arguments: `{"path":"a.js"}`}}}})
+	if m.ReasoningContent != "" {
+		t.Fatal("reasoning kept")
+	}
+	for _, tc := range m.ToolCalls[:2] {
+		var v map[string]any
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &v); err != nil || len(tc.Function.Arguments) > 300 || v["path"] != "a.js" {
+			t.Fatalf("%s args %q (%v)", tc.Function.Name, tc.Function.Arguments, err)
+		}
+	}
+	if m.ToolCalls[2].Function.Arguments != `{"path":"a.js"}` {
+		t.Fatal("small args changed")
+	}
+	out := Prune(basalt.Message{Role: basalt.RoleTool, Name: "read", Text: big})
+	if !strings.HasPrefix(out.Text, "[output pruned") || !strings.Contains(out.Text, "201 lines") {
+		t.Fatalf("%q", out.Text)
+	}
+	if p := Prune(out); p.Text != out.Text {
+		t.Fatal("pruning a stub changed it")
+	}
+	if todo := Prune(basalt.Message{Role: basalt.RoleTool, Name: "todo", Text: big}); todo.Text != big {
+		t.Fatal("todo pruned")
+	}
+}
+
+func TestPlaceholdersAreRecognised(t *testing.T) {
+	big := strings.Repeat("x = 1\n", 500)
+	args, _ := json.Marshal(map[string]any{"path": "a.py", "content": big})
+	cmd, _ := json.Marshal(map[string]any{"command": "cat > a.py <<'EOF'\n" + big + "EOF"})
+	m := Prune(basalt.Message{Role: basalt.RoleAssistant, ToolCalls: []basalt.ToolCall{
+		{Function: basalt.FunctionCall{Name: "write", Arguments: string(args)}},
+		{Function: basalt.FunctionCall{Name: "bash", Arguments: string(cmd)}}}})
+	var w, b map[string]string
+	json.Unmarshal([]byte(m.ToolCalls[0].Function.Arguments), &w)
+	json.Unmarshal([]byte(m.ToolCalls[1].Function.Arguments), &b)
+	if !IsPlaceholder(w["content"]) || !IsPlaceholder(b["command"]) {
+		t.Fatalf("stubs not recognised: %q / %q", w["content"], b["command"])
+	}
+	// real content that merely talks about placeholders is not one
+	for _, s := range []string{big, "const contentStub = \"[placeholder: %d lines (%s) pruned from history to save context; the file has them. Never send a placeholder as content]\"\n",
+		"x\n" + w["content"]} {
+		if IsPlaceholder(s) {
+			t.Fatalf("false positive: %.80q", s)
+		}
 	}
 }

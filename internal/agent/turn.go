@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -14,10 +15,17 @@ import (
 	"lostra/internal/tools"
 )
 
+// roomBackoff spaces the retries of a prompt the engine's KV pool had no
+// room for; the next-to-last retry compacts first.
+var roomBackoff = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 15 * time.Second, 20 * time.Second}
+
 // loop guard thresholds: identical tool calls in consecutive steps
 const (
 	loopWarnAt = 3
 	loopStopAt = 5
+	// turnRepeatWarnAt: the same call made this often anywhere in a turn
+	// (not only back to back) gets a note to step back
+	turnRepeatWarnAt = 3
 )
 
 func (a *Agent) runTurn(ctx context.Context, q queued) {
@@ -37,8 +45,10 @@ func (a *Agent) runTurn(ctx context.Context, q queued) {
 	}
 	checkpointed := false
 	overflowRetries := 0
+	roomRetries := 0
 	var lastSig string
 	repeats := 0
+	seen := map[string]int{} // each call's signature: times made this turn
 
 	for done.Steps < a.d.Cfg.Agent.MaxSteps {
 		if ctx.Err() != nil {
@@ -50,16 +60,43 @@ func (a *Agent) runTurn(ctx context.Context, q queued) {
 		}
 		req, active := a.buildRequest()
 		res, early, err := a.stream(ctx, turn, req, active)
-		if errors.Is(err, basalt.ErrContextOverflow) && overflowRetries < 2 && ctx.Err() == nil {
+		if errors.Is(err, basalt.ErrContextOverflow) && overflowRetries < 3 && ctx.Err() == nil {
 			overflowRetries++
+			if overflowRetries == 1 {
+				if _, ok := a.prune(ctx, turn, a.contextTokens(ctx)); ok {
+					a.emit(turn, event.Notice, event.NoticeP{Level: "warn", Text: "context full: pruned old tool output and retrying"})
+					continue
+				}
+				overflowRetries++ // nothing to prune: go straight to compaction
+			}
 			keep := a.d.Cfg.Agent.KeepTurns
-			if overflowRetries > 1 {
-				keep = 0
+			if overflowRetries > 2 {
+				keep = 0 // the second compaction keeps nothing verbatim
 			}
 			a.emit(turn, event.Notice, event.NoticeP{Level: "warn", Text: "context full: compacting and retrying"})
 			if cerr := a.compact(ctx, turn, keep); cerr != nil {
 				done.Status, done.Error = "error", "context overflow and compaction failed: "+cerr.Error()
 				return
+			}
+			continue
+		}
+		if errors.Is(err, basalt.ErrNoRoom) && roomRetries < len(roomBackoff) && ctx.Err() == nil {
+			early.wait()
+			wait := roomBackoff[roomRetries]
+			roomRetries++
+			if roomRetries == len(roomBackoff)-1 {
+				// still no room: shrink what this conversation asks for
+				a.emit(turn, event.Notice, event.NoticeP{Level: "warn", Text: "engine KV pool still full: compacting and retrying"})
+				if cerr := a.compact(ctx, turn, a.d.Cfg.Agent.KeepTurns); cerr != nil {
+					a.emit(turn, event.Notice, event.NoticeP{Level: "warn", Text: "compaction failed: " + cerr.Error()})
+				}
+			} else {
+				a.emit(turn, event.Notice, event.NoticeP{Level: "info", Text: fmt.Sprintf(
+					"engine KV pool full (other requests hold it): retrying in %s (%d/%d)", wait, roomRetries, len(roomBackoff))})
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(wait):
 			}
 			continue
 		}
@@ -98,7 +135,15 @@ func (a *Agent) runTurn(ctx context.Context, q queued) {
 			return
 		}
 
-		if err := a.runTools(ctx, turn, res.Message.ToolCalls, early, &checkpointed, repeats >= loopWarnAt); err != nil {
+		again := map[string]int{}
+		for _, tc := range res.Message.ToolCalls {
+			s := tc.Function.Name + "\x00" + tc.Function.Arguments
+			seen[s]++
+			if seen[s] >= turnRepeatWarnAt {
+				again[tc.ID] = seen[s]
+			}
+		}
+		if err := a.runTools(ctx, turn, res.Message.ToolCalls, early, &checkpointed, repeats >= loopWarnAt, again); err != nil {
 			done.Status = "cancelled"
 			if ctx.Err() == nil {
 				done.Status, done.Error = "error", err.Error()
@@ -107,7 +152,7 @@ func (a *Agent) runTurn(ctx context.Context, q queued) {
 		}
 	}
 	done.Status = "limit"
-	done.Error = fmt.Sprintf("stopped after %d steps (agent.max_steps)", a.d.Cfg.Agent.MaxSteps)
+	done.Error = fmt.Sprintf("paused after %d steps (agent.max_steps): /continue picks up where it stopped", a.d.Cfg.Agent.MaxSteps)
 }
 
 func assistantPayload(res basalt.Result, partial bool) event.AssistantMessageP {
@@ -198,11 +243,13 @@ func (a *Agent) toolEnv(turn, callID string) *tools.Env {
 	cfg := a.d.Cfg
 	sess := a.Session()
 	return &tools.Env{
-		Workspace:   cfg.Workspace,
-		Gate:        a.d.Gate,
-		BashTimeout: cfg.Agent.BashTimeout.D(),
-		OutputLimit: cfg.Agent.ToolOutputLimit,
-		ExtraEnv:    cfg.Env,
+		Workspace:     cfg.Workspace,
+		Gate:          a.d.Gate,
+		BashTimeout:   cfg.Agent.BashTimeout.D(),
+		OutputLimit:   cfg.Agent.ToolOutputLimit,
+		NoSyntaxCheck: cfg.Agent.DisableSyntaxCheck,
+		SpillDir:      filepath.Join(filepath.Dir(sess.Store.Path()), "spill"),
+		ExtraEnv:      cfg.Env,
 		Output: func(s string) {
 			a.d.Bus.Emit(turn, event.ToolOutput, event.ToolOutputP{CallID: callID, Text: s})
 		},
@@ -216,7 +263,7 @@ func (a *Agent) toolEnv(turn, callID string) *tools.Env {
 
 // runTools executes a batch: read-only calls in parallel (some already
 // running), mutating calls one at a time in order after a checkpoint.
-func (a *Agent) runTools(ctx context.Context, turn string, calls []basalt.ToolCall, early *earlyRuns, checkpointed *bool, warnLoop bool) error {
+func (a *Agent) runTools(ctx context.Context, turn string, calls []basalt.ToolCall, early *earlyRuns, checkpointed *bool, warnLoop bool, again map[string]int) error {
 	results := make([]event.ToolResultP, len(calls))
 	var wg sync.WaitGroup
 	exec := func(i int, tc basalt.ToolCall) {
@@ -275,6 +322,9 @@ func (a *Agent) runTools(ctx context.Context, turn string, calls []basalt.ToolCa
 	for _, r := range results {
 		if warnLoop {
 			r.Output += "\n\nnote: you have made this identical call several times in a row; the result will not change. Try a different approach."
+		} else if n := again[r.CallID]; n > 0 {
+			r.Output += fmt.Sprintf("\n\nnote: this is the %s time you made this exact call in this task. If you are going in circles, stop, "+
+				"state what you know and what is still missing, and take a different next step.", ordinal(n))
 		}
 		a.emit(turn, event.ToolResult, r)
 	}
@@ -322,4 +372,16 @@ func (a *Agent) checkpoint(ctx context.Context, turn string) {
 		return
 	}
 	a.emit(turn, event.Checkpointed, event.CheckpointedP{Ref: ref, AtSeq: a.Session().Store.LastSeq(), Reason: "before first change of turn"})
+}
+
+func ordinal(n int) string {
+	switch n {
+	case 1:
+		return "1st"
+	case 2:
+		return "2nd"
+	case 3:
+		return "3rd"
+	}
+	return fmt.Sprintf("%dth", n)
 }

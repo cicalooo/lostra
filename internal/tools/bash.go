@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"lostra/internal/gate"
+	"lostra/internal/history"
 )
 
 // Bash runs a shell command in the workspace.
@@ -64,6 +65,9 @@ func (Bash) Run(ctx context.Context, env *Env, args json.RawMessage) (Result, er
 	}
 	if strings.TrimSpace(a.Command) == "" {
 		return Errorf("command is required"), nil
+	}
+	if history.IsPlaceholder(a.Command) {
+		return placeholderError(), nil
 	}
 	if res, ok := interceptRead(ctx, env, a.Command); ok {
 		return res, nil
@@ -137,6 +141,11 @@ func (Bash) Run(ctx context.Context, env *Env, args json.RawMessage) (Result, er
 	}
 	if text == "" {
 		text = "(no output)"
+	}
+	if !env.NoSyntaxCheck {
+		if chk := checkTouched(ctx, env, a.Command, start.Add(-time.Second)); chk != "" {
+			text += "\n" + chk
+		}
 	}
 	return Result{Output: text, Meta: meta}, nil
 }

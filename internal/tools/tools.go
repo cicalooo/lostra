@@ -3,6 +3,7 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -48,7 +49,10 @@ type Env struct {
 	Gate        *gate.Gate
 	BashTimeout time.Duration
 	OutputLimit int
-	ExtraEnv    map[string]string
+	// SpillDir, when set, keeps the whole of a truncated output there so the
+	// model can read or search the rest instead of re-running the command.
+	SpillDir string
+	ExtraEnv map[string]string
 	// Output streams partial output (bash); may be nil.
 	Output func(text string)
 	// Parallel is how many requests the engine serves at once (sub-agents fan out up to it).
@@ -57,6 +61,8 @@ type Env struct {
 	SaveMedia func(name, mime string, data []byte) (event.Attachment, error)
 	// Spawn runs a subagent with a role and returns its final answer.
 	Spawn func(ctx context.Context, role, prompt string) (string, error)
+	// NoSyntaxCheck turns off the built-in parse check after edit/write.
+	NoSyntaxCheck bool
 	// AfterEdit runs after a file is written (LSP diagnostics); returns extra output.
 	AfterEdit func(ctx context.Context, path string) string
 	// Accepts reports model input modalities (image, video).
@@ -92,7 +98,15 @@ func (e *Env) Limit(s string) string {
 	}
 	head := n * 2 / 3
 	tail := n - head
-	return s[:head] + fmt.Sprintf("\n… [%d bytes omitted] …\n", len(s)-n) + s[len(s)-tail:]
+	note := fmt.Sprintf("\n… [%d bytes omitted] …\n", len(s)-n)
+	if e.SpillDir != "" {
+		sum := sha256.Sum256([]byte(s))
+		path := filepath.Join(e.SpillDir, fmt.Sprintf("out-%x.txt", sum[:6]))
+		if os.MkdirAll(e.SpillDir, 0o700) == nil && os.WriteFile(path, []byte(s), 0o600) == nil {
+			note = fmt.Sprintf("\n… [%d bytes omitted; the whole output is in %s: read it with offset/limit or grep it, don't re-run] …\n", len(s)-n, path)
+		}
+	}
+	return s[:head] + note + s[len(s)-tail:]
 }
 
 // Registry holds the available tools.
@@ -206,5 +220,5 @@ func schema(props string, required ...string) json.RawMessage {
 
 // Core returns the always-available tools.
 func Core() []Tool {
-	return []Tool{Read{}, Edit{}, Write{}, Bash{}, Glob{}, Grep{}}
+	return []Tool{Read{}, Edit{}, Write{}, Bash{}, Glob{}, Grep{}, Todo{}}
 }

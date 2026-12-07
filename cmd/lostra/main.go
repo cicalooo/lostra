@@ -64,6 +64,7 @@ func run(args []string) error {
 	fs.StringVar(&opt.Effort, "effort", "", "reasoning effort (none, low, medium, high, xhigh, max)")
 	fs.BoolVar(&opt.Continue, "c", false, "continue the most recent session")
 	fs.StringVar(&opt.SessionID, "session", "", "resume a session by id (or unique prefix)")
+	yeet := fs.Bool("yeet", false, "start in yeet mode: full access, no approval prompts (deny rules still apply)")
 	fs.BoolVar(&opt.Yes, "yes", false, "headless: approve every tool call not denied by a rule")
 	fs.BoolVar(&opt.NoLaunch, "no-launch", false, "never start the engine; only attach")
 	fs.Var(&prompts, "prompt", "prompt to run (repeatable; implies --headless)")
@@ -76,6 +77,12 @@ func run(args []string) error {
 			return nil
 		}
 		return err
+	}
+	if *yeet {
+		if opt.Role != "" && opt.Role != "yeet" {
+			return errors.New("--yeet and --role are exclusive")
+		}
+		opt.Role = "yeet"
 	}
 	if fs.NArg() > 0 {
 		prompts = append(prompts, strings.Join(fs.Args(), " "))

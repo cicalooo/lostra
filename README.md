@@ -29,8 +29,10 @@ Nothing leaves your machine.
 - **Reasoning control.** Six effort levels (`none` … `max`), reasoning shown or
   folded, and *answer now* to cut thinking short and get the answer.
 - **Safe edits.** Edits use hash-anchored lines (`12:a3f| code`), so a stale
-  edit is rejected instead of corrupting a file. Every diff can be reviewed
-  unified or split, and accepted whole or hunk by hunk.
+  edit is rejected instead of corrupting a file; a line that only moved is
+  followed when the match is unambiguous. Exact `old_string` replacement works
+  too. Every diff can be reviewed unified or split, and accepted whole or hunk
+  by hunk.
 - **Undo that covers everything.** A shadow git repository snapshots the
   workspace before any batch of changes, including `bash`. `/undo` restores
   both the files and the conversation.
@@ -38,8 +40,16 @@ Nothing leaves your machine.
   which resume, fork and replay all rebuild from. Logs can be encrypted with
   AES-256-GCM.
 - **Context management.** Token counts come from the engine and the context
-  window from the model. Compaction is automatic when the window fills: an
-  LLM-written handoff, with a deterministic fallback.
+  window from the model. When the window fills, lostra first prunes: old tool
+  output, file contents in old tool calls and earlier thinking become short
+  stubs, while every message, the task and the plan stay verbatim. Only if
+  that is not enough does it compact into an LLM-written handoff (with a
+  deterministic fallback) that carries the open task word for word and keeps
+  the newest steps.
+- **Built for long tasks on a small model.** A `todo` plan that survives
+  pruning and compaction, paged reads that never cut a file in the middle, a
+  syntax check after every edit (`node --check`, `gofmt -e`, Python `ast`,
+  `bash -n`, JSON, YAML), and a loop guard for repeated calls.
 - **Vision.** Paste images from the clipboard, attach images or videos with
   `@path`, or let the agent open them with `view_media`. Previews render at
   full resolution through the Kitty graphics protocol (kwi, Ghostty, kitty),
@@ -112,6 +122,7 @@ lostra --session ses_2026    # resume by id prefix
 lostra --role plan --effort high
 
 lostra --prompt "run the tests and fix what fails" --yes      # headless
+lostra --yeet                                                 # full access: no approval prompts
 echo "summarize main.go" | lostra --headless
 lostra --prompt "…" --json                                    # NDJSON event stream
 
@@ -129,7 +140,7 @@ lostra --replay <session-id> --replay-mode messages   # exact model input
 | `ctrl+c` | cancel · clear input · press twice to quit |
 | `ctrl+g` | answer now: stop thinking and answer (status shows "wrapping up") |
 | `ctrl+t` | cycle reasoning effort |
-| `shift+tab` | cycle role (build → plan → chat) |
+| `shift+tab` | cycle role (build → plan → chat → yeet) |
 | `ctrl+r` | sessions (switch, fork, delete) |
 | `ctrl+p` | pinned files |
 | `ctrl+e` | engine panel |
@@ -146,7 +157,7 @@ lostra --replay <session-id> --replay-mode messages   # exact model input
 
 ### Commands
 
-`/new` `/sessions` `/fork` `/undo` `/retry` `/compact` `/context` `/role` `/effort`
+`/new` `/sessions` `/fork` `/undo` `/retry` `/continue` `/compact` `/context` `/role` `/effort`
 `/pin` `/unpin` `/title` `/reload` `/grants` `/tools` `/copy` `/engine`
 `/help` `/quit`. The same commands work in headless mode (`--prompt /compact`).
 
@@ -155,8 +166,9 @@ lostra --replay <session-id> --replay-mode messages   # exact model input
 | tool | what it does |
 |---|---|
 | `read` | files with hash anchors, directory listings |
-| `edit` | anchored replace / insert / delete, applied atomically |
-| `write` | create or overwrite a file (diff reviewed) |
+| `edit` | anchored replace / insert / delete, applied atomically (anchors that moved are followed when unambiguous), or exact `old_string` → `new_string` |
+| `write` | create or overwrite a file, or `append` to it to build a large file in parts (diff reviewed) |
+| `todo` | the plan for a multi-step task, kept through pruning and compaction |
 | `bash` | run a command in the workspace, streaming output, with a timeout |
 | `glob`, `grep` | find files and text (ripgrep when available) |
 | `explore` | read-only sub-agents for broad searches; several tasks run in parallel |
@@ -168,8 +180,12 @@ lostra --replay <session-id> --replay-mode messages   # exact model input
 
 Read-only tools run in parallel and start while the model is still
 streaming; changes run in order through the permission gate. File-viewing
-shell commands (`cat`, `head`, `tail`, `sed -n`) are served by `read`, so the
-model always gets line anchors it can edit with.
+shell commands (`cat`, `head`, `tail`, `sed -n`, also after `cd dir &&`) are
+served by `read`, so the model always gets line anchors it can edit with.
+Reads are paged by size: whole lines, with the offset to continue from.
+Every `edit` and `write` reports a syntax check of the file, and so does
+`bash` for files a command names and changes (heredocs, `sed -i`);
+`agent.disable_syntax_check: true` turns it off.
 
 ## Configuration
 
@@ -204,7 +220,16 @@ roles:
 from `.agents/skills/`, `.lostra/skills/` and `~/.config/lostra/v2/skills/`.
 
 **Roles.** `build` (all tools), `plan` (read-only, high effort), `explore`
-(fast read-only search), `chat` (no tools), plus any you define.
+(fast read-only search), `chat` (no tools), `yeet` (full access), plus any
+you define.
+
+**Yeet mode.** `yeet` is full access: every tool call runs without asking.
+Ask rules, the default policy and edit review are skipped; only `deny` rules
+still apply, so keep your hard stops there. The status bar shows a red
+`YEET · full access` badge while it is on. Enter it with `shift+tab`,
+`/role yeet` or `lostra --yeet`. A resumed session never comes back in yeet
+unless lostra was started with `--yeet`. Any role can be made full access
+with `full_access: true` in its config.
 
 **State.** Sessions, checkpoints and engine logs live under
 `~/.local/state/lostra/`, never inside your repository.

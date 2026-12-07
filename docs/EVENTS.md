@@ -20,6 +20,7 @@ ignored on read.
 | tool_result | call_id, name, args, output, is_error, diff, paths, media, meta, ms |
 | turn_done | status: ok · cancelled · error · limit · loop; error; steps |
 | compacted | summary, through_seq, method (llm · handoff), tokens_before/after |
+| pruned | through_seq, outputs, tokens_before/after: tool outputs and file contents up to through_seq stubbed, reasoning dropped |
 | checkpointed | ref, at_seq, reason |
 | undone | to_seq, ref, prompt, restored |
 | setting_changed | key (role · effort · …), value |

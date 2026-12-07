@@ -56,6 +56,71 @@ func Boundary(evs []event.Envelope, keepTurns int) (through int64, ok bool) {
 	return 0, false
 }
 
+// StepBoundary is Boundary for one long turn: it returns the seq through
+// which history may be summarized or pruned so that the newest keepSteps
+// assistant steps (with their tool results) stay verbatim. Boundaries sit
+// just before an assistant message, so a tool call and its results are
+// never split.
+func StepBoundary(evs []event.Envelope, keepSteps int) (through int64, ok bool) {
+	start := 0
+	for i, e := range evs {
+		if e.Type == event.Compacted {
+			start = i + 1
+		}
+	}
+	var steps []int
+	for i := start; i < len(evs); i++ {
+		if evs[i].Type == event.AssistantMessage {
+			steps = append(steps, i)
+		}
+	}
+	if keepSteps < 1 {
+		keepSteps = 1
+	}
+	if len(steps) <= keepSteps {
+		return 0, false
+	}
+	cut := steps[len(steps)-keepSteps]
+	for i := cut - 1; i >= start; i-- {
+		if evs[i].Seq > 0 {
+			return evs[i].Seq, true
+		}
+	}
+	return 0, false
+}
+
+// OpenTask returns the newest user message when history through seq would
+// swallow it: the request still being worked on, which a summary must carry
+// word for word rather than paraphrase.
+func OpenTask(evs []event.Envelope, through int64) string {
+	for i := len(evs) - 1; i >= 0; i-- {
+		if p, ok := evs[i].Typed().(event.UserMessageP); ok {
+			if evs[i].Seq > through {
+				return ""
+			}
+			return clip(strings.TrimSpace(p.Text), 12000)
+		}
+	}
+	return ""
+}
+
+// LatestPlan returns the newest todo list in evs through seq while it still
+// has open items (the plan being worked on), or "".
+func LatestPlan(evs []event.Envelope, through int64) string {
+	for i := len(evs) - 1; i >= 0; i-- {
+		if evs[i].Seq > through {
+			continue
+		}
+		if p, ok := evs[i].Typed().(event.ToolResultP); ok && p.Name == "todo" && !p.IsError {
+			if strings.Contains(p.Output, "[ ]") || strings.Contains(p.Output, "[>]") {
+				return strings.TrimSpace(p.Output)
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
 // SummaryPrompt is the instruction for model-written summaries.
 const SummaryPrompt = `Summarize the conversation so far into a handoff note that lets you continue the work without the original messages. Write plain Markdown with these sections:
 

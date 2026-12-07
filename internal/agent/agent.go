@@ -122,7 +122,9 @@ func (a *Agent) attach(sess *session.Session) {
 		case event.SettingChangedP:
 			switch p.Key {
 			case "role":
-				if _, ok := a.d.Cfg.Roles[p.Value]; ok {
+				// a resumed session never comes back in full access unless
+				// lostra was started in it
+				if r, ok := a.d.Cfg.Roles[p.Value]; ok && (!r.FullAccess || a.d.Cfg.Roles[a.d.Cfg.Agent.Role].FullAccess) {
 					a.role = p.Value
 				}
 			case "effort":
@@ -135,6 +137,7 @@ func (a *Agent) attach(sess *session.Session) {
 			}
 		}
 	}
+	a.d.Gate.SetFullAccess(a.d.Cfg.Roles[a.role].FullAccess)
 }
 
 // --- read-only accessors (for the UI) ---
@@ -158,6 +161,13 @@ func (a *Agent) Pills() []string {
 
 // Busy reports whether a turn is running.
 func (a *Agent) Busy() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.running }
+
+// Pending reports a turn running or queued (Busy can lag a Submit).
+func (a *Agent) Pending() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.running || len(a.queue) > 0
+}
 
 // Model returns the served model.
 func (a *Agent) Model() basalt.Model { return a.d.Model }
@@ -350,6 +360,14 @@ func (a *Agent) SetRole(role string) error {
 	}
 	a.mu.Lock()
 	a.role = role
+	a.d.Gate.SetFullAccess(r.FullAccess)
+	if r.FullAccess {
+		// approvals already waiting go through too
+		for id, ch := range a.approvals {
+			ch <- gate.Answer{Allow: true, ByRule: "yeet"}
+			delete(a.approvals, id)
+		}
+	}
 	if r.Effort != "" {
 		a.effort = r.Effort
 	}
@@ -531,7 +549,8 @@ func (a *Agent) buildRequest() (basalt.ChatRequest, []tools.Tool) {
 	msgs := append([]basalt.Message{{Role: basalt.RoleSystem, Text: sys}},
 		history.Project(sess.Store.Events(), history.Options{Media: sess.LoadMedia, KeepReasoning: true})...)
 	req := basalt.ChatRequest{Model: a.d.Model.ID, Messages: msgs, Tools: tools.Definitions(active),
-		MaxTokens: a.d.Cfg.Agent.MaxTokens, Effort: effort, SessionID: sess.ID}
+		MaxTokens: a.d.Cfg.Agent.MaxTokens, Effort: effort, SessionID: sess.ID,
+		ReasoningBudget: a.d.Cfg.Agent.ThinkingBudget[effort]}
 	req.Temperature, req.TopP, req.TopK = role.Temperature, role.TopP, role.TopK
 	return req, active
 }

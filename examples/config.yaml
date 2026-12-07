@@ -6,6 +6,14 @@ agent:
   compact_target: 0.45
   keep_turns: 2
   bash_timeout: 2m
+  max_steps: 64             # tool round-trips per turn; /continue resumes a paused turn
+  tool_output_limit: 16384  # bytes per tool result (reads page at this size); the rest is saved to a file the model can read
+  disable_syntax_check: false  # parse check after edit/write: node --check, gofmt -e, python ast, bash -n, JSON, YAML
+  thinking_budget:          # thinking tokens per step by effort (absent = no cap)
+    low: 2048
+    medium: 8192
+    high: 16384
+    xhigh: 32768
 ui:
   theme: dark               # dark | light
   show_reasoning: true

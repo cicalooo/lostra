@@ -27,7 +27,7 @@ func (a *Agent) contextTokens(ctx context.Context) int {
 	var tail strings.Builder
 	for i := len(evs) - 1; i >= 0; i-- {
 		e := evs[i]
-		if e.Type == event.AssistantMessage || e.Type == event.Compacted {
+		if e.Type == event.AssistantMessage || e.Type == event.Compacted || e.Type == event.Pruned {
 			break
 		}
 		switch p := e.Typed().(type) {
@@ -58,10 +58,84 @@ func (a *Agent) maybeCompact(ctx context.Context, turn string, force bool) error
 		return nil
 	}
 	used := a.contextTokens(ctx)
-	if !force && float64(used) < a.d.Cfg.Agent.CompactAt*float64(window) {
+	limit := a.d.Cfg.Agent.CompactAt * float64(window)
+	if !force && float64(used) < limit {
 		return nil
 	}
+	// pruning first: cheap, deterministic, and it keeps every message, so
+	// the task and the steps taken stay word for word. Summarize only when
+	// it does not buy a real margin.
+	if !force {
+		if after, ok := a.prune(ctx, turn, used); ok && float64(after) < limit-0.1*float64(window) {
+			return nil
+		}
+	}
 	return a.compact(ctx, turn, a.d.Cfg.Agent.KeepTurns)
+}
+
+// pruneKeepSteps: the newest assistant steps (and their tool results) that
+// pruning leaves verbatim; compactKeepSteps: the same for a compaction that
+// has to cut into the running turn.
+const (
+	pruneKeepSteps   = 4
+	compactKeepSteps = 2
+)
+
+// prune stubs bulky old tool outputs, file contents in old tool calls and
+// old reasoning (see history.Prune), keeping the newest steps verbatim. It
+// reports the estimated context after, and false when there was too little
+// to gain (under 5% of the window).
+func (a *Agent) prune(ctx context.Context, turn string, before int) (int, bool) {
+	sess := a.Session()
+	evs := sess.Store.Events()
+	through, ok := compact.StepBoundary(evs, pruneKeepSteps)
+	if !ok {
+		return before, false
+	}
+	opts := history.Options{KeepReasoning: true}
+	cur := history.Project(evs, opts)
+	hyp := history.Project(append(evs[:len(evs):len(evs)],
+		event.New(sess.ID, turn, event.Pruned, event.PrunedP{ThroughSeq: through})), opts)
+	if len(hyp) != len(cur) {
+		return before, false
+	}
+	var gone, added strings.Builder
+	n := 0
+	for i := range cur {
+		c, h := cur[i], hyp[i]
+		if c.Text != h.Text {
+			gone.WriteString(c.Text)
+			added.WriteString(h.Text)
+			n++
+		}
+		if c.ReasoningContent != h.ReasoningContent {
+			gone.WriteString(c.ReasoningContent)
+		}
+		for j := range c.ToolCalls {
+			if ca, ha := c.ToolCalls[j].Function.Arguments, h.ToolCalls[j].Function.Arguments; ca != ha {
+				gone.WriteString(ca)
+				added.WriteString(ha)
+				n++
+			}
+		}
+	}
+	count := func(s string) int {
+		if s == "" {
+			return 0
+		}
+		t, err := a.d.Client.Tokenize(ctx, s)
+		if err != nil {
+			return len(s) / 3
+		}
+		return t
+	}
+	saved := count(gone.String()) - count(added.String())
+	if window := a.d.Model.MaxModelLen; saved < window/20 {
+		return before, false
+	}
+	after := max(0, before-saved)
+	a.emit(turn, event.Pruned, event.PrunedP{ThroughSeq: through, Outputs: n, TokensBefore: before, TokensAfter: after})
+	return after, true
 }
 
 // Compact compacts now (the /compact command).
@@ -77,7 +151,11 @@ func (a *Agent) compact(ctx context.Context, turn string, keep int) error {
 	evs := sess.Store.Events()
 	through, ok := compact.Boundary(evs, keep)
 	if !ok && keep > 0 {
-		through, ok = compact.Boundary(evs, 0)
+		// one long turn: summarize its older steps, keep the newest verbatim
+		through, ok = compact.StepBoundary(evs, compactKeepSteps)
+		if !ok {
+			through, ok = compact.Boundary(evs, 0)
+		}
 	}
 	if !ok {
 		return errors.New("nothing to compact")
@@ -97,6 +175,13 @@ func (a *Agent) compact(ctx context.Context, turn string, keep int) error {
 			return ctx.Err()
 		}
 		method, summary = "handoff", compact.Handoff(evs, through)
+	}
+	if plan := compact.LatestPlan(evs, through); plan != "" {
+		summary += "\n\n## Plan (your latest todo list)\n" + plan
+	}
+	if task := compact.OpenTask(evs, through); task != "" {
+		// the request still being worked on goes through word for word
+		summary = "## Task in progress (the user's request, verbatim)\n" + task + "\n\n" + summary
 	}
 	// measure what remains: the summary plus the turns kept verbatim
 	var kept []event.Envelope
@@ -122,7 +207,7 @@ func (a *Agent) summarize(ctx context.Context, msgs []basalt.Message) (string, e
 	if window > 0 {
 		budget = window * 2 // ~bytes for half the window at ~4 bytes/token
 	}
-	req := basalt.ChatRequest{Model: a.d.Model.ID, Effort: basalt.EffortNone, MaxTokens: 2048,
+	req := basalt.ChatRequest{Model: a.d.Model.ID, Effort: basalt.EffortNone, MaxTokens: 8192,
 		SessionID: a.Session().ID + "-compact",
 		Messages: []basalt.Message{
 			{Role: basalt.RoleSystem, Text: "You write precise handoff summaries of coding sessions."},

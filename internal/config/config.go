@@ -39,16 +39,22 @@ type Config struct {
 
 // Agent tunes the turn loop.
 type Agent struct {
-	Role             string   `yaml:"role"`              // default role
-	MaxSteps         int      `yaml:"max_steps"`         // tool round-trips per turn
-	CompactAt        float64  `yaml:"compact_at"`        // fraction of context that triggers auto-compaction
-	CompactTarget    float64  `yaml:"compact_target"`    // fraction to aim for after compaction
-	KeepTurns        int      `yaml:"keep_turns"`        // recent user turns kept verbatim
-	MaxTokens        int      `yaml:"max_tokens"`        // answer cap per request (0 = rest of context)
-	BashTimeout      Duration `yaml:"bash_timeout"`      // default bash tool timeout
-	ToolOutputLimit  int      `yaml:"tool_output_limit"` // bytes of tool output sent back to the model
-	Rules            []string `yaml:"rules"`             // extra rule files to load
-	DisableRuleFiles bool     `yaml:"disable_rule_files"`
+	Role            string   `yaml:"role"`              // default role
+	MaxSteps        int      `yaml:"max_steps"`         // tool round-trips per turn
+	CompactAt       float64  `yaml:"compact_at"`        // fraction of context that triggers auto-compaction
+	CompactTarget   float64  `yaml:"compact_target"`    // fraction to aim for after compaction
+	KeepTurns       int      `yaml:"keep_turns"`        // recent user turns kept verbatim
+	MaxTokens       int      `yaml:"max_tokens"`        // answer cap per request (0 = rest of context)
+	BashTimeout     Duration `yaml:"bash_timeout"`      // default bash tool timeout
+	ToolOutputLimit int      `yaml:"tool_output_limit"` // bytes of tool output sent back to the model
+	// ThinkingBudget caps thinking tokens per request by effort (0 or absent
+	// = no cap). A step that thinks past it is made to answer.
+	ThinkingBudget   map[string]int `yaml:"thinking_budget"`
+	Rules            []string       `yaml:"rules"` // extra rule files to load
+	DisableRuleFiles bool           `yaml:"disable_rule_files"`
+	// DisableSyntaxCheck turns off the parse check (node --check, gofmt -e,
+	// python ast, bash -n, JSON/YAML) that follows every edit and write.
+	DisableSyntaxCheck bool `yaml:"disable_syntax_check"`
 }
 
 // UI tunes the terminal client.
@@ -86,6 +92,9 @@ type Role struct {
 	Description string   `yaml:"description"`
 	Tools       []string `yaml:"tools"` // empty = all
 	ReadOnly    bool     `yaml:"read_only"`
+	// FullAccess runs every tool call without asking: ask rules, the default
+	// policy and edit review are skipped. Deny rules still apply.
+	FullAccess  bool     `yaml:"full_access"`
 	Effort      string   `yaml:"effort"`
 	Temperature *float64 `yaml:"temperature"`
 	TopP        *float64 `yaml:"top_p"`
@@ -164,7 +173,8 @@ func Defaults() Config {
 			CompactTarget:   0.45,
 			KeepTurns:       2,
 			BashTimeout:     Duration(2 * time.Minute),
-			ToolOutputLimit: 48 * 1024,
+			ToolOutputLimit: 16 * 1024,
+			ThinkingBudget:  map[string]int{"low": 2048, "medium": 8192, "high": 16384, "xhigh": 32768},
 		},
 		UI:          UI{Theme: "dark", FPS: 60, ShowReasoning: true, DiffStyle: "unified", Mouse: true, Images: "auto"},
 		Permissions: Permissions{Default: "ask", ReviewEdits: true},
@@ -183,6 +193,8 @@ func DefaultRoles() map[string]Role {
 		"explore": {Description: "fast read-only search subagent", ReadOnly: true, Effort: "low",
 			Tools: []string{"read", "glob", "grep", "ast_search"}},
 		"chat": {Description: "conversation without tools", Effort: "none", Tools: []string{"-"}},
+		"yeet": {Description: "full access: every tool call runs without asking (deny rules still apply)",
+			Effort: "medium", FullAccess: true},
 	}
 }
 

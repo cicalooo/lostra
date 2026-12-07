@@ -18,6 +18,7 @@ type statusState struct {
 	ctxUsed   int
 	ctxWindow int
 	role      string
+	fullRoles map[string]bool // roles with full access (shown as a warning badge)
 	effort    string
 	busy      bool
 	queued    int
@@ -105,6 +106,9 @@ func (s statusState) render(th Theme, width int) string {
 		}
 	}
 	right := []string{th.Key.Render(s.role)}
+	if s.fullRoles[s.role] {
+		right[0] = th.Badge.Background(th.Err).Render("YEET · full access")
+	}
 	if s.effort != "" {
 		right = append(right, th.Dim.Render("think "+s.effort))
 	}

@@ -157,6 +157,9 @@ func init() {
 		}
 		return err
 	}})
+	register(Command{Name: "continue", Help: "keep going after a turn paused at the step limit", Run: func(e *Env, _ string) error {
+		return e.Agent.Submit("Continue the task from where you stopped. Briefly recall what is done and what is left, then take the next step.", "/continue", nil)
+	}})
 	register(Command{Name: "retry", Help: "re-run the last turn if it failed (undoes it first)", Run: func(e *Env, _ string) error {
 		return e.Agent.Retry(e.Ctx)
 	}})

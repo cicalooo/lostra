@@ -190,6 +190,9 @@ func (t *Transcript) Apply(e event.Envelope) bool {
 	case event.CompactedP:
 		t.add(&block{kind: bCompacted, seq: e.Seq, text: p.Summary,
 			stats: fmt.Sprintf("context compacted (%s): %d → %d tokens", p.Method, p.TokensBefore, p.TokensAfter)})
+	case event.PrunedP:
+		t.add(&block{kind: bCompacted, seq: e.Seq,
+			stats: fmt.Sprintf("context pruned: %d old outputs stubbed, %d → %d tokens", p.Outputs, p.TokensBefore, p.TokensAfter)})
 	case event.UndoneP:
 		var keep []*block
 		for _, b := range t.blocks {

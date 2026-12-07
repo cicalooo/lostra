@@ -34,9 +34,11 @@ func Headless(ctx context.Context, e *Env, prompts []string, out io.Writer, json
 			if err := commands.Run(env, p); err != nil {
 				return err
 			}
-			continue
-		}
-		if err := ag.Submit(p, "", nil); err != nil {
+			if !ag.Pending() {
+				continue
+			}
+			// the command started a turn (/continue, /retry): follow it
+		} else if err := ag.Submit(p, "", nil); err != nil {
 			return err
 		}
 		done := pump(ctx, sub, out, jsonOut, showReasoning)
@@ -101,6 +103,14 @@ func pump(ctx context.Context, sub interface {
 			case event.NoticeP:
 				if !jsonOut {
 					fmt.Fprintf(os.Stderr, "[%s] %s\n", p.Level, p.Text)
+				}
+			case event.CompactedP:
+				if !jsonOut {
+					fmt.Fprintf(os.Stderr, "[compacted] %s: %d → %d tokens\n", p.Method, p.TokensBefore, p.TokensAfter)
+				}
+			case event.PrunedP:
+				if !jsonOut {
+					fmt.Fprintf(os.Stderr, "[pruned] %d old outputs stubbed: %d → %d tokens\n", p.Outputs, p.TokensBefore, p.TokensAfter)
 				}
 			case event.TurnDoneP:
 				if !jsonOut {
@@ -174,6 +184,8 @@ func Replay(path string, e *Env, mode string, out io.Writer) error {
 			fmt.Fprintf(out, "  — %s (%d steps)\n\n", p.Status, p.Steps)
 		case event.CompactedP:
 			fmt.Fprintf(out, "  ⟲ compacted (%s)\n\n", p.Method)
+		case event.PrunedP:
+			fmt.Fprintf(out, "  ⟲ pruned %d old outputs\n\n", p.Outputs)
 		case event.UndoneP:
 			fmt.Fprintf(out, "  ↶ undo to #%d\n\n", p.ToSeq)
 		case event.NoticeP:

@@ -50,6 +50,7 @@ type Gate struct {
 	review   bool
 	prompter Prompter
 	auto     bool // approve everything not denied (headless --yes)
+	full     bool // full access (yeet): like auto, and ask rules are skipped too
 }
 
 type rule struct {
@@ -80,8 +81,19 @@ func (g *Gate) SetPrompter(p Prompter) { g.mu.Lock(); g.prompter = p; g.mu.Unloc
 // SetAuto approves every call not denied by a rule (headless --yes).
 func (g *Gate) SetAuto(v bool) { g.mu.Lock(); g.auto = v; g.mu.Unlock() }
 
+// SetFullAccess turns full access (the yeet role) on or off: every call not
+// denied by a rule runs without asking, ask rules and edit review included.
+func (g *Gate) SetFullAccess(v bool) { g.mu.Lock(); g.full = v; g.mu.Unlock() }
+
+// FullAccess reports whether full access is on.
+func (g *Gate) FullAccess() bool { g.mu.Lock(); defer g.mu.Unlock(); return g.full }
+
 // ReviewEdits reports whether edits should show a diff for approval.
-func (g *Gate) ReviewEdits() bool { g.mu.Lock(); defer g.mu.Unlock(); return g.review && !g.auto }
+func (g *Gate) ReviewEdits() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.review && !g.auto && !g.full
+}
 
 // Grant adds a session rule (e.g. from "always allow").
 func (g *Gate) Grant(pattern string) error {
@@ -111,11 +123,14 @@ func (g *Gate) Grants() []string {
 func (g *Gate) Check(ctx context.Context, r Request) (Answer, error) {
 	g.mu.Lock()
 	deny, ask, allow, session := match(g.deny, r), match(g.ask, r), match(g.allow, r), match(g.session, r)
-	def, prompter, auto, review := g.def, g.prompter, g.auto, g.review
+	def, prompter, auto, review, full := g.def, g.prompter, g.auto, g.review, g.full
 	g.mu.Unlock()
 
 	if deny != "" {
 		return Answer{Allow: false, ByRule: deny, Feedback: "denied by rule " + deny}, nil
+	}
+	if full {
+		return Answer{Allow: true, ByRule: "yeet"}, nil
 	}
 	needDiff := review && r.Diff != "" && !auto
 	if ask == "" && !needDiff {

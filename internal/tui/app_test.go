@@ -404,3 +404,24 @@ func TestTUIAnswerNowFeedback(t *testing.T) {
 		t.Fatalf("status stuck:\n%s", s)
 	}
 }
+
+func TestYeetMode(t *testing.T) {
+	h := newTUI(t, config.Permissions{Default: "ask"})
+	h.pump(func(s string) bool { return strings.Contains(s, "build") })
+	cycle := func() {
+		if err := h.m.ag.SetRole(nextRole(h.m.ag)); err != nil { // what shift+tab runs
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []string{"plan", "chat"} {
+		cycle()
+		h.pump(func(s string) bool { return strings.Contains(s, want+" · think") })
+	}
+	cycle()
+	s := h.pump(func(s string) bool { return strings.Contains(s, "YEET · full access") })
+	if !strings.Contains(s, "full access on") {
+		t.Fatalf("no yeet notice:\n%s", s)
+	}
+	cycle() // back to build
+	h.pump(func(s string) bool { return strings.Contains(s, "build · think") && !strings.Contains(s, "YEET ·") })
+}

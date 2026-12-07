@@ -17,6 +17,10 @@ var (
 	ErrUnauthorized    = errors.New("unauthorized")
 	ErrStalled         = errors.New("stream stalled")
 	ErrNotFound        = errors.New("not found")
+	// ErrNoRoom: the engine's KV pool could not back the prompt right now
+	// (other conversations hold it). Transient: the conversation is kept and
+	// asking again continues it once room returns.
+	ErrNoRoom = errors.New("engine KV pool has no room")
 )
 
 // APIError is an error reported by the server, classified into a Kind.
@@ -53,6 +57,8 @@ func classify(status int, typ, code, msg string) error {
 	switch {
 	case strings.HasPrefix(msg, overflowPrefix):
 		return ErrContextOverflow
+	case strings.Contains(msg, "KV pool") && strings.Contains(msg, "no room"):
+		return ErrNoRoom
 	case status == 401 || typ == "authentication_error":
 		return ErrUnauthorized
 	case status == 404:

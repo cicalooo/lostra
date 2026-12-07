@@ -28,6 +28,7 @@ const (
 	TurnStarted      Type = "turn_started"
 	TurnDone         Type = "turn_done"
 	Compacted        Type = "compacted"
+	Pruned           Type = "pruned"
 	Checkpointed     Type = "checkpointed"
 	Undone           Type = "undone"
 	SettingChanged   Type = "setting_changed"
@@ -52,7 +53,7 @@ const (
 
 var persisted = map[Type]bool{
 	SessionStarted: true, UserMessage: true, AssistantMessage: true, ToolResult: true,
-	TurnStarted: true, TurnDone: true, Compacted: true, Checkpointed: true, Undone: true,
+	TurnStarted: true, TurnDone: true, Compacted: true, Pruned: true, Checkpointed: true, Undone: true,
 	SettingChanged: true, TitleSet: true, PillsChanged: true, Notice: true,
 }
 
@@ -106,6 +107,8 @@ func (e Envelope) Typed() any {
 		v = &TurnDoneP{}
 	case Compacted:
 		v = &CompactedP{}
+	case Pruned:
+		v = &PrunedP{}
 	case Checkpointed:
 		v = &CheckpointedP{}
 	case Undone:
@@ -144,6 +147,8 @@ func deref(v any) any {
 	case *TurnDoneP:
 		return *p
 	case *CompactedP:
+		return *p
+	case *PrunedP:
 		return *p
 	case *CheckpointedP:
 		return *p
@@ -237,6 +242,18 @@ type CompactedP struct {
 	Method       string `json:"method"` // llm | handoff
 	TokensBefore int    `json:"tokens_before"`
 	TokensAfter  int    `json:"tokens_after"`
+}
+
+// PrunedP shrinks history up to ThroughSeq in place: tool outputs over a
+// size are replaced by a short stub, as are big file contents in tool call
+// arguments, and reasoning is dropped. Every message stays, so the task and
+// the steps taken remain visible verbatim; only bulk the model can fetch
+// again goes.
+type PrunedP struct {
+	ThroughSeq   int64 `json:"through_seq"`
+	Outputs      int   `json:"outputs"` // tool outputs and arguments stubbed
+	TokensBefore int   `json:"tokens_before"`
+	TokensAfter  int   `json:"tokens_after"`
 }
 
 // CheckpointedP records a workspace snapshot taken before mutating tools ran.

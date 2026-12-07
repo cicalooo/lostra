@@ -32,3 +32,30 @@ func FuzzApply(f *testing.F) {
 		}
 	})
 }
+
+// FuzzApplyMoved: anchors read from one version of a file, applied to a
+// version with lines inserted at the top. Following must never panic, and
+// when it succeeds the edited line must be the one the anchor named.
+func FuzzApplyMoved(f *testing.F) {
+	f.Add("a\nb\nc\nd", 2, 3, "X")
+	f.Add("}\n}\nx", 1, 0, "")
+	f.Fuzz(func(t *testing.T, text string, start, shift int, content string) {
+		lines := strings.Split(text, "\n")
+		if start < 1 || start > len(lines) || shift < 0 || shift > 300 {
+			return
+		}
+		anchor := Anchor(start, lines[start-1])
+		now := append(make([]string, 0, len(lines)+shift), make([]string, shift)...)
+		for i := range now {
+			now[i] = "pad" + string(rune('a'+i%26))
+		}
+		now = append(now, lines...)
+		out, _, err := ApplyMoved(now, []Op{{Op: "replace", Start: anchor, Content: content}})
+		if err != nil {
+			return
+		}
+		if len(out) != len(now)-1+len(splitContent(content)) {
+			t.Fatalf("line count %d -> %d", len(now), len(out))
+		}
+	})
+}

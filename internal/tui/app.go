@@ -112,6 +112,10 @@ func New(ctx context.Context, opt Options) *Model {
 	m.vp.MouseWheelEnabled = true
 	m.vp.MouseWheelDelta = 3
 	m.status.role = opt.Cfg.Agent.Role
+	m.status.fullRoles = map[string]bool{}
+	for n, r := range opt.Cfg.Roles {
+		m.status.fullRoles[n] = r.FullAccess
+	}
 	m.history = loadHistory()
 	return m
 }
@@ -307,7 +311,13 @@ func (m *Model) applyEvent(e event.Envelope, cmds *[]tea.Cmd) bool {
 	case event.SettingChangedP:
 		switch p.Key {
 		case "role":
+			entering := m.status.fullRoles[p.Value] && !m.status.fullRoles[m.status.role]
 			m.status.role = p.Value
+			if entering {
+				m.tr.add(&block{kind: bNotice, level: "warn",
+					text: "yeet: full access on. Tool calls run without asking (deny rules still apply); shift+tab leaves it"})
+				return true
+			}
 		case "effort":
 			m.status.effort = p.Value
 		}
@@ -589,7 +599,7 @@ func (m *Model) onKey(k tea.KeyPressMsg) tea.Cmd {
 }
 
 func nextRole(ag *agent.Agent) string {
-	order := []string{"build", "plan", "chat"}
+	order := []string{"build", "plan", "chat", "yeet"}
 	cur, _ := ag.Role()
 	for i, r := range order {
 		if r == cur {

@@ -140,8 +140,11 @@ type ChatRequest struct {
 	Tools     []Tool    `json:"tools,omitempty"`
 	MaxTokens int       `json:"max_tokens,omitempty"`
 	// Effort is the reasoning effort; "none" turns thinking off. Empty = model default.
-	Effort    string `json:"-"`
-	SessionID string `json:"session_id,omitempty"`
+	Effort string `json:"-"`
+	// ReasoningBudget caps the thinking tokens of this request (0 = no cap):
+	// past it Basalt closes the thinking and the model answers.
+	ReasoningBudget int    `json:"reasoning_budget_tokens,omitempty"`
+	SessionID       string `json:"session_id,omitempty"`
 	Sampling
 }
 

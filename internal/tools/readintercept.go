@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -19,6 +20,10 @@ type readRequest struct {
 var (
 	reSedRange = regexp.MustCompile(`^'?(\d+),(\d+)p'?$`)
 	reSedLine  = regexp.MustCompile(`^'?(\d+)p'?$`)
+	// awk 'NR>=a && NR<=b {…print…}' file, and nl/cat -n piped into sed -n 'a,bp'
+	reAwkRange = regexp.MustCompile(`^awk\s+'NR\s*>=\s*(\d+)\s*&&\s*NR\s*<=\s*(\d+)\s*(\{\s*(?:printf?\b[^'{};]*\$0[^'{};]*|print\s*)\})?\s*'\s+([^\s;&|<>$` + "`" + `*?(){}"'\\]+)$`)
+	reNumbered = regexp.MustCompile(`^(?:nl(?:\s+-ba)?|cat\s+-n)\s+([^\s;&|<>$` + "`" + `*?(){}"'\\]+)\s*\|\s*sed\s+-n\s+'?(\d+),(\d+)p'?$`)
+	reCdPrefix = regexp.MustCompile(`^cd\s+('[^']+'|[^\s;&|<>$` + "`" + `*?(){}"\\]+)\s*&&\s*`)
 )
 
 // parseReadCommand recognises plain file viewing (cat, head, tail, nl,
@@ -26,6 +31,38 @@ var (
 // out of habit; served through read they get hash anchors edit can use.
 func parseReadCommand(cmd string) ([]readRequest, bool) {
 	cmd = strings.TrimSpace(cmd)
+	// "cd <dir> && sed -n …": models often prefix the workspace (or a
+	// subdirectory); relative paths then resolve against it
+	dir := ""
+	if m := reCdPrefix.FindStringSubmatch(cmd); m != nil {
+		dir, cmd = strings.Trim(m[1], "'"), strings.TrimSpace(cmd[len(m[0]):])
+	}
+	rs, ok := parseViewCommand(cmd)
+	if ok && dir != "" {
+		for i := range rs {
+			if !filepath.IsAbs(rs[i].Path) && !strings.HasPrefix(rs[i].Path, "~/") {
+				rs[i].Path = filepath.Join(dir, rs[i].Path)
+			}
+		}
+	}
+	return rs, ok
+}
+
+func parseViewCommand(cmd string) ([]readRequest, bool) {
+	ranged := func(path, from, to string) ([]readRequest, bool) {
+		a, _ := strconv.Atoi(from)
+		b, _ := strconv.Atoi(to)
+		if a < 1 || b < a {
+			return nil, false
+		}
+		return []readRequest{{Path: path, Offset: a, Limit: b - a + 1}}, true
+	}
+	if m := reAwkRange.FindStringSubmatch(cmd); m != nil {
+		return ranged(m[4], m[1], m[2])
+	}
+	if m := reNumbered.FindStringSubmatch(cmd); m != nil {
+		return ranged(m[1], m[2], m[3])
+	}
 	if cmd == "" || strings.ContainsAny(cmd, "|;&<>$`*?(){}\n\\\"") {
 		return nil, false
 	}

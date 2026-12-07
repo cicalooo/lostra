@@ -96,14 +96,75 @@ type span struct {
 // Apply applies ops atomically. All anchors are checked against the original
 // lines first; ops must not overlap. Returns the new lines.
 func Apply(lines []string, ops []Op) ([]string, error) {
+	out, _, err := apply(lines, ops, false)
+	return out, err
+}
+
+// RelocateWindow is how far (in lines) ApplyMoved looks for a moved anchor.
+const RelocateWindow = 150
+
+// ApplyMoved is Apply that follows lines which moved since they were read
+// (lines inserted or deleted above them by an earlier edit): an anchor whose
+// hash no longer matches its line number is taken at the one line within
+// RelocateWindow that has that hash, if there is exactly one. A range moves
+// as a whole: its end must match at the same offset as its start, so a range
+// that grew or shrank inside is still refused. moved describes each
+// relocation (n→m).
+func ApplyMoved(lines []string, ops []Op) (out []string, moved []string, err error) {
+	return apply(lines, ops, true)
+}
+
+// relocate finds the single line near n whose hash is h, or returns -1.
+func relocate(lines []string, n int, h string) int {
+	found := -1
+	for i := max(1, n-RelocateWindow); i <= min(len(lines), n+RelocateWindow); i++ {
+		if Hash(lines[i-1]) == h {
+			if found > 0 {
+				return -1 // ambiguous
+			}
+			found = i
+		}
+	}
+	return found
+}
+
+func apply(lines []string, ops []Op, follow bool) ([]string, []string, error) {
 	var spans []span
-	var problems []string
+	var problems, moved []string
 	ctxLines := map[int]bool{}
-	check := func(a string) int {
+	delta := 0 // offset of the op's start anchor, applied to its end anchor
+	check := func(a string, isStart bool) int {
 		n, h, err := ParseAnchor(a)
 		if err != nil {
 			problems = append(problems, err.Error())
 			return -1
+		}
+		if follow && h != "" {
+			at := n
+			if !isStart {
+				at = n + delta
+			}
+			switch {
+			case at >= 1 && at <= len(lines) && Hash(lines[at-1]) == h:
+				if !isStart && delta != 0 {
+					moved = append(moved, fmt.Sprintf("%d→%d", n, at))
+				}
+				return at
+			case isStart:
+				if m := relocate(lines, n, h); m > 0 {
+					delta = m - n
+					moved = append(moved, fmt.Sprintf("%d→%d", n, m))
+					return m
+				}
+			case delta != 0:
+				problems = append(problems, fmt.Sprintf("range end %d:%s did not move with its start (lines were added or removed inside the range); re-read it", n, h))
+				for i := at - 3; i <= at+3; i++ {
+					if i >= 1 && i <= len(lines) {
+						ctxLines[i] = true
+					}
+				}
+				return -1
+			}
 		}
 		if n < 1 || n > len(lines) {
 			problems = append(problems, fmt.Sprintf("line %d out of range (file has %d lines)", n, len(lines)))
@@ -124,10 +185,11 @@ func Apply(lines []string, ops []Op) ([]string, error) {
 		content := splitContent(op.Content)
 		switch op.Op {
 		case "replace", "delete":
-			s := check(op.Start)
+			delta = 0
+			s := check(op.Start, true)
 			e := s
-			if op.End != "" {
-				e = check(op.End)
+			if op.End != "" && s >= 0 {
+				e = check(op.End, false)
 			}
 			if s < 0 || e < 0 {
 				continue
@@ -145,13 +207,13 @@ func Apply(lines []string, ops []Op) ([]string, error) {
 				spans = append(spans, span{start: 1, end: 0, insert: content, idx: i})
 				continue
 			}
-			s := check(op.Start)
+			s := check(op.Start, true)
 			if s < 0 {
 				continue
 			}
 			spans = append(spans, span{start: s + 1, end: s, insert: content, idx: i})
 		case "insert_before":
-			s := check(op.Start)
+			s := check(op.Start, true)
 			if s < 0 {
 				continue
 			}
@@ -170,7 +232,7 @@ func Apply(lines []string, ops []Op) ([]string, error) {
 		for _, k := range keys {
 			fmt.Fprintf(&b, "%d:%s| %s\n", k, Hash(lines[k-1]), lines[k-1])
 		}
-		return nil, &StaleError{Problems: problems, Context: b.String()}
+		return nil, nil, &StaleError{Problems: problems, Context: b.String()}
 	}
 	sort.SliceStable(spans, func(a, b int) bool {
 		if spans[a].start != spans[b].start {
@@ -181,7 +243,7 @@ func Apply(lines []string, ops []Op) ([]string, error) {
 	for i := 1; i < len(spans); i++ {
 		prev, cur := spans[i-1], spans[i]
 		if cur.start <= prev.end {
-			return nil, fmt.Errorf("ops %d and %d overlap (lines %d-%d and %d-%d)", prev.idx+1, cur.idx+1,
+			return nil, nil, fmt.Errorf("ops %d and %d overlap (lines %d-%d and %d-%d)", prev.idx+1, cur.idx+1,
 				prev.start, prev.end, cur.start, cur.end)
 		}
 	}
@@ -193,7 +255,7 @@ func Apply(lines []string, ops []Op) ([]string, error) {
 		pos = sp.end + 1
 	}
 	out = append(out, lines[pos-1:]...)
-	return out, nil
+	return out, moved, nil
 }
 
 func splitContent(c string) []string {

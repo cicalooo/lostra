@@ -42,3 +42,19 @@ func TestRulesSkillsBuild(t *testing.T) {
 		t.Error("pinned files must come last")
 	}
 }
+
+func TestGuidanceFollowsTools(t *testing.T) {
+	build := Build(Input{Workspace: t.TempDir(), Tools: []string{"read", "edit", "write", "bash", "todo"}})
+	for _, want := range []string{"Build big things in pieces", "plan it with `todo`", "what changed (files)"} {
+		if !strings.Contains(build, want) {
+			t.Errorf("build prompt missing %q", want)
+		}
+	}
+	ro := Build(Input{Workspace: t.TempDir(), Tools: []string{"read", "grep"}})
+	if strings.Contains(ro, "Build big things") || strings.Contains(ro, "`todo`") {
+		t.Error("read-only prompt carries editing or planning guidance")
+	}
+	if none := Build(Input{Workspace: t.TempDir()}); strings.Contains(none, "Keep going until the task is done") {
+		t.Error("tool-less prompt tells the model to keep working")
+	}
+}
