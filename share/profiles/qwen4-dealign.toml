@@ -1,0 +1,32 @@
+# Needs DealignAI's licence: personal and internal use only, no hosting for others.
+engine = "ninfer"
+model = "Qwen4-35B-A3B-Uncensored-DealignAI-Q4_K_M-ninferall-v4.ninfer"
+ngram_table = "Qwen4-35B-A3B-ngram-table-Q8_0-ninfer-v3.ninfer"
+ngram_residency = "ram"
+expert_residency = "host"
+vision = true
+spec = "mtp"
+draft_tokens = 6
+ctx = 131072
+kv_dtype = "rk8v4"
+reasoning_effort = "high"
+image_budget_px = 1_000_000
+
+[sampling.thinking]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+
+[sampling.direct]
+temperature = 0.7
+top_p = 0.8
+top_k = 20
+presence_penalty = 1.5
+
+[[download]]
+repo = "WaveCut/Qwen4-35B-A3B-Uncensored-DealignAI-Q4_K_M-NInfer-all"
+file = "Qwen4-35B-A3B-Uncensored-DealignAI-Q4_K_M-ninferall-v4.ninfer"
+
+[[download]]
+repo = "WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all"
+file = "Qwen4-35B-A3B-ngram-table-Q8_0-ninfer-v3.ninfer"

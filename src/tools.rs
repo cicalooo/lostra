@@ -1,0 +1,550 @@
+//! Built-in tools. The model has no refusals, so every safeguard is here: permissions, roots and a sandbox.
+use crate::config::{Config, Permission, expand, write_private};
+use crate::context::{CUT, clip};
+use crate::mcp::Mcp;
+use crate::media;
+use crate::store::{Part, Store};
+use crate::web;
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+
+const PAGE: usize = 12_000;
+const MAX_OUTPUT: u64 = 4 << 20;
+
+#[derive(Clone)]
+pub struct Ctx {
+    pub cfg: Arc<Config>,
+    pub runtime: PathBuf,
+    pub store: Arc<Mutex<Store>>,
+    pub session: String,
+    pub mcp: Arc<Mcp>,
+    pub budget_px: u32,
+    pub vision: bool,
+    pub max_frames: usize,
+}
+
+#[derive(Debug)]
+pub struct Output {
+    pub text: String,
+    pub ok: bool,
+    pub handle: Option<String>,
+    pub images: Vec<Part>,
+}
+
+fn spec(name: &str, description: &str, required: &[&str], properties: Value) -> Value {
+    json!({"type": "function", "function": {"name": name, "description": description,
+        "parameters": {"type": "object", "properties": properties, "required": required}}})
+}
+
+/// Tool definitions for the engine, without the ones the user denied.
+pub fn specs(cfg: &Config, vision: bool, mcp: &Mcp) -> Vec<Value> {
+    let s = |d: &str| json!({"type": "string", "description": d});
+    let n = |d: &str| json!({"type": "integer", "description": d});
+    let mut all = vec![
+        spec("web_search", "Search the web. Returns titles, URLs and snippets.", &["query"], json!({"query": s("Search terms"), "page": n("Result page, from 1")})),
+        spec("web_fetch", "Read one web page as markdown.", &["url"], json!({"url": s("Full http(s) URL")})),
+        spec("web_map", "List the URLs of a website.", &["url"], json!({"url": s("Site URL"), "limit": n("At most 500")})),
+        spec("web_crawl", "Read several linked pages of a website.", &["url"], json!({"url": s("Start URL"), "limit": n("Pages, at most 25"), "depth": n("Link depth, at most 3")})),
+        spec("read_file", "Read a text file with line numbers.", &["path"], json!({"path": s("File path"), "offset": n("First line, from 1"), "limit": n("Lines, default 400")})),
+        spec("list_dir", "List a directory.", &["path"], json!({"path": s("Directory path")})),
+        spec("grep", "Search file contents with a regular expression.", &["pattern", "path"], json!({"pattern": s("Regular expression"), "path": s("File or directory")})),
+        spec("write_file", "Create or replace a file.", &["path", "content"], json!({"path": s("File path"), "content": s("The complete new content"), "append": {"type": "boolean", "description": "Add to the end instead"}})),
+        spec("edit_file", "Replace text that occurs exactly once in a file.", &["path", "old_string", "new_string"], json!({"path": s("File path"), "old_string": s("Exact text to replace"), "new_string": s("New text")})),
+        spec("shell", "Run a bash command in a sandbox that sees only the allowed folders. No network unless you ask for it.", &["command"], json!({"command": s("Bash command"), "cwd": s("Working directory"), "network": {"type": "boolean", "description": "Needs internet access"}, "timeout": n("Seconds")})),
+        spec("pdf_pages", "Read pages of a PDF.", &["path"], json!({"path": s("PDF path"), "pages": s("For example 1-5,9")})),
+        spec("session_search", "Search the user's past chats.", &["query"], json!({"query": s("Words to find")})),
+        spec("notes", "Your scratchpad for this chat. It survives when older messages are summarised. Leave content out to read it.", &[], json!({"content": s("Replaces the whole scratchpad")})),
+        spec("read_result", "Read more of a long or removed tool result.", &["handle"], json!({"handle": s("Handle from the result"), "offset": n("Character offset")})),
+    ];
+    if vision {
+        all.push(spec("video_frames", "Look at frames of a video file.", &["path"], json!({"path": s("Video path"), "start": n("From second"), "end": n("To second")})));
+    }
+    all.extend(mcp.tools.iter().cloned());
+    all.retain(|t| permission(cfg, t["function"]["name"].as_str().unwrap_or("")) != Permission::Deny);
+    all
+}
+
+pub fn permission(cfg: &Config, tool: &str) -> Permission {
+    match tool.split_once("__").and_then(|(server, _)| cfg.mcp.get(server)) {
+        Some(server) => cfg.tools.permissions.get(tool).copied().unwrap_or(server.permission),
+        None => cfg.permission(tool),
+    }
+}
+
+fn glob(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == name,
+        Some((head, rest)) => name.strip_prefix(head).is_some_and(|tail| {
+            (0..=tail.len()).filter(|i| tail.is_char_boundary(*i)).any(|i| glob(rest, &tail[i..]))
+        }),
+    }
+}
+
+fn roots(cfg: &Config) -> Vec<PathBuf> {
+    cfg.tools.roots.iter().filter_map(|r| expand(r).canonicalize().ok()).collect()
+}
+
+fn denied(cfg: &Config, path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::Normal(n) if cfg.tools.deny.iter().any(|d| glob(d, &n.to_string_lossy()))))
+}
+
+/// The real path behind what the model asked for, if it lies inside an allowed root. Symlinks are resolved first.
+pub fn resolve(cfg: &Config, path: &str) -> Result<PathBuf> {
+    let roots = roots(cfg);
+    let asked = expand(path);
+    let asked = if asked.is_absolute() { asked } else { roots.first().context("no allowed folders are set in tools.roots")?.join(asked) };
+    let mut existing = asked.as_path();
+    let mut missing = Vec::new();
+    let real = loop {
+        match existing.canonicalize() {
+            Ok(real) => break real,
+            Err(_) => {
+                // A dangling symlink or a ".." after a missing folder must not slip past the check.
+                if existing.is_symlink() {
+                    bail!("{path} is a broken link");
+                }
+                missing.push(existing.file_name().with_context(|| format!("bad path {path}"))?.to_os_string());
+                existing = existing.parent().with_context(|| format!("bad path {path}"))?;
+            }
+        }
+    };
+    let real = missing.iter().rev().fold(real, |p, name| p.join(name));
+    if !roots.iter().any(|r| real.starts_with(r)) {
+        bail!("{path} is outside the allowed folders ({})", cfg.tools.roots.join(", "));
+    }
+    if denied(cfg, &real) {
+        bail!("{path} is blocked by tools.deny");
+    }
+    Ok(real)
+}
+
+fn arg<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
+    args[name].as_str().with_context(|| format!("missing argument {name:?}"))
+}
+
+fn refuse_stub(text: &str) -> Result<()> {
+    if text.contains(CUT) {
+        bail!("that text contains a \"{CUT}\" placeholder, which stands for content Lostra removed from your view. Read the original again and use the real text.");
+    }
+    Ok(())
+}
+
+fn read_text(path: &Path) -> Result<String> {
+    if std::fs::metadata(path)?.len() > MAX_OUTPUT {
+        bail!("the file is larger than 4 MiB; use grep or shell");
+    }
+    String::from_utf8(std::fs::read(path)?).map_err(|_| anyhow!("not a text file"))
+}
+
+/// The new content of a write or edit, worked out before asking the user, so they approve exactly what is written.
+fn new_content(cfg: &Config, name: &str, args: &Value) -> Result<(PathBuf, String, String)> {
+    let path = resolve(cfg, arg(args, "path")?)?;
+    let old = if path.exists() { read_text(&path)? } else { String::new() };
+    let new = if name == "write_file" {
+        let content = arg(args, "content")?;
+        refuse_stub(content)?;
+        if args["append"] == json!(true) { format!("{old}{content}") } else { content.to_string() }
+    } else {
+        let (from, to) = (arg(args, "old_string")?, arg(args, "new_string")?);
+        refuse_stub(to)?;
+        match old.matches(from).count() {
+            _ if from.is_empty() => bail!("old_string is empty"),
+            0 => bail!("old_string was not found; read the file again"),
+            1 => old.replacen(from, to, 1),
+            n => bail!("old_string occurs {n} times; include more surrounding text"),
+        }
+    };
+    Ok((path, old, new))
+}
+
+/// The changed lines with three lines of context. One hunk, from the first to the last difference.
+pub fn diff(old: &str, new: &str) -> String {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let mut out = format!("@@ line {} @@\n", head + 1);
+    let mut push = |sign: &str, lines: &[&str]| lines.iter().for_each(|l| out.push_str(&format!("{sign}{l}\n")));
+    push(" ", &a[head.saturating_sub(3)..head]);
+    push("-", &a[head..a.len() - tail]);
+    push("+", &b[head..b.len() - tail]);
+    push(" ", &a[a.len() - tail..(a.len() - tail + 3).min(a.len())]);
+    out
+}
+
+/// What the approval card shows. An error here goes straight back to the model without asking.
+pub fn preview(cfg: &Config, name: &str, args: &Value) -> Result<String> {
+    Ok(match name {
+        "write_file" | "edit_file" => {
+            let (path, old, new) = new_content(cfg, name, args)?;
+            format!("{}\n{}", path.display(), diff(&old, &new))
+        }
+        "shell" => {
+            let net = if args["network"] == json!(true) { "\n(with internet access)" } else { "" };
+            format!("{}{net}", arg(args, "command")?)
+        }
+        _ => serde_json::to_string_pretty(args)?,
+    })
+}
+
+fn grep(cfg: &Config, pattern: &str, root: &Path) -> Result<String> {
+    let re = regex::Regex::new(pattern).context("bad regular expression")?;
+    let mut out = String::new();
+    let (mut stack, mut files, mut hits) = (vec![root.to_path_buf()], 0, 0);
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = path.symlink_metadata() else { continue };
+        if denied(cfg, &path) {
+            continue;
+        }
+        if meta.is_dir() {
+            let name = media::file_name(&path);
+            if path != root && [".git", "node_modules", "target", ".venv", "__pycache__"].contains(&name.as_str()) {
+                continue;
+            }
+            let mut entries: Vec<_> = std::fs::read_dir(&path).into_iter().flatten().flatten().map(|e| e.path()).collect();
+            entries.sort_unstable_by(|a, b| b.cmp(a));
+            stack.extend(entries);
+        } else if meta.is_file() && meta.len() < 2 << 20 {
+            files += 1;
+            if files > 50_000 {
+                out.push_str("[stopped after 50000 files]\n");
+                break;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            for (i, line) in text.lines().enumerate().filter(|(_, l)| re.is_match(l)) {
+                out.push_str(&format!("{}:{}: {}\n", path.display(), i + 1, clip(line, 300)));
+                hits += 1;
+                if hits == 200 {
+                    return Ok(out + "[stopped after 200 matches]\n");
+                }
+            }
+        }
+    }
+    Ok(if out.is_empty() { "No matches.".into() } else { out })
+}
+
+async fn shell(cfg: &Config, args: &Value) -> Result<(String, bool)> {
+    let command = arg(args, "command")?;
+    refuse_stub(command)?;
+    let roots = roots(cfg);
+    let cwd = match args["cwd"].as_str() {
+        Some(dir) => resolve(cfg, dir)?,
+        None => roots.first().context("no allowed folders are set in tools.roots")?.clone(),
+    };
+    let mut bwrap = tokio::process::Command::new("bwrap");
+    bwrap.args(["--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]);
+    bwrap.args(["--setenv", "PATH", "/usr/local/bin:/usr/bin", "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8", "--setenv", "TERM", "dumb"]);
+    bwrap.args(["--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin"]);
+    bwrap.args(["--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+    for file in ["/etc/ld.so.cache", "/etc/passwd", "/etc/group", "/etc/ssl", "/etc/ca-certificates", "/etc/localtime"] {
+        bwrap.args(["--ro-bind-try", file, file]);
+    }
+    if args["network"] == json!(true) {
+        bwrap.args(["--share-net", "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf", "--ro-bind-try", "/etc/hosts", "/etc/hosts"]);
+    }
+    for root in &roots {
+        bwrap.arg("--bind").arg(root).arg(root);
+    }
+    // Hide blocked files the sandbox would otherwise expose through a root.
+    for path in blocked_files(cfg, &roots) {
+        if path.is_dir() {
+            bwrap.arg("--tmpfs").arg(path);
+        } else {
+            bwrap.arg("--ro-bind").arg("/dev/null").arg(path);
+        }
+    }
+    bwrap.arg("--chdir").arg(&cwd).args(["bash", "-c"]).arg(format!("exec 2>&1\n{command}"));
+    let mut child = bwrap
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("bubblewrap is not installed")?;
+    let mut stdout = child.stdout.take().context("no stdout")?.take(MAX_OUTPUT);
+    let mut stderr = child.stderr.take().context("no stderr")?.take(MAX_OUTPUT);
+    let limit = args["timeout"].as_u64().unwrap_or(cfg.tools.timeout_seconds).clamp(1, 3600);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let finished = tokio::time::timeout(Duration::from_secs(limit), async {
+        let (a, b) = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+        a.and(b)?;
+        if out.len() as u64 >= MAX_OUTPUT {
+            let _ = child.start_kill();
+        }
+        child.wait().await
+    })
+    .await;
+    let mut text = format!("{}{}", String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+    match finished {
+        Ok(status) => {
+            let status = status?;
+            if !status.success() {
+                text.push_str(&format!("\n[{status}]"));
+            }
+            Ok((if text.is_empty() { "[no output]".into() } else { text }, status.success()))
+        }
+        Err(_) => Ok((format!("{text}\n[stopped after {limit} s]"), false)),
+    }
+}
+
+/// Files and folders inside the roots that match tools.deny.
+// shortcut: looks 6 levels deep and at 20000 folders, deepen it if secrets live further down.
+fn blocked_files(cfg: &Config, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack: Vec<(PathBuf, u8)> = roots.iter().map(|r| (r.clone(), 0)).collect();
+    let mut seen = 0;
+    while let Some((dir, depth)) = stack.pop() {
+        seen += 1;
+        if seen > 20_000 {
+            break;
+        }
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(kind) = entry.file_type() else { continue };
+            if cfg.tools.deny.iter().any(|d| glob(d, &name)) && !kind.is_symlink() {
+                found.push(entry.path());
+            } else if kind.is_dir() && depth < 6 && !["node_modules", "target", ".git"].contains(&name.as_str()) {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    found
+}
+
+fn media_parts(ctx: &Ctx, name: &str, args: &Value) -> Result<Vec<Part>> {
+    let path = resolve(&ctx.cfg, arg(args, "path")?)?;
+    let target = media::Target {
+        cfg: &ctx.cfg,
+        runtime: &ctx.runtime,
+        store: &ctx.store,
+        session: &ctx.session,
+        budget_px: ctx.budget_px,
+        vision: ctx.vision,
+        max_frames: ctx.max_frames,
+    };
+    if name == "pdf_pages" {
+        return media::pdf_parts(&target, &path, args["pages"].as_str().unwrap_or("1-10"));
+    }
+    let range = (args["start"].is_number() || args["end"].is_number())
+        .then(|| (args["start"].as_f64().unwrap_or(0.0), args["end"].as_f64().unwrap_or(f64::MAX)));
+    media::video_parts(&target, &path, range)
+}
+
+fn file_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
+    let cfg = &ctx.cfg;
+    match name {
+        "read_file" => {
+            let text = read_text(&resolve(cfg, arg(args, "path")?)?)?;
+            let from = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
+            let limit = args["limit"].as_u64().unwrap_or(400) as usize;
+            let total = text.lines().count();
+            let mut out: String = text.lines().enumerate().skip(from - 1).take(limit).map(|(i, l)| format!("{:>5} {l}\n", i + 1)).collect();
+            if from - 1 + limit < total {
+                out.push_str(&format!("[{total} lines in total; continue with offset={}]", from + limit));
+            }
+            Ok(if out.is_empty() { format!("[nothing at line {from}; the file has {total} lines]") } else { out })
+        }
+        "list_dir" => {
+            let dir = resolve(cfg, arg(args, "path")?)?;
+            let mut rows: Vec<String> = std::fs::read_dir(&dir)?
+                .flatten()
+                .filter_map(|e| {
+                    let meta = e.metadata().ok()?;
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    Some(if meta.is_dir() { format!("{name}/") } else { format!("{name}  {} bytes", meta.len()) })
+                })
+                .collect();
+            rows.sort();
+            let extra = rows.len().saturating_sub(500);
+            rows.truncate(500);
+            Ok(format!("{}\n{}{}", dir.display(), rows.join("\n"), if extra > 0 { format!("\n[{extra} more]") } else { String::new() }))
+        }
+        "grep" => grep(cfg, arg(args, "pattern")?, &resolve(cfg, arg(args, "path")?)?),
+        "write_file" | "edit_file" => {
+            let (path, old, new) = new_content(cfg, name, args)?;
+            std::fs::create_dir_all(path.parent().context("no parent folder")?)?;
+            if path.exists() {
+                // Keeps the file's own mode and links.
+                std::fs::write(&path, &new)?;
+            } else {
+                write_private(&path, new.as_bytes())?;
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+            }
+            Ok(format!("Wrote {} ({} lines).\n{}", path.display(), new.lines().count(), clip(&diff(&old, &new), 1500)))
+        }
+        "session_search" => {
+            let hits = ctx.store.lock().unwrap().search(arg(args, "query")?, None, 12)?;
+            let rows: Vec<String> = hits.iter().map(|h| format!("[{}] {}", h.title, h.snippet)).collect();
+            Ok(if rows.is_empty() { "No matches.".into() } else { rows.join("\n") })
+        }
+        "notes" => {
+            let store = ctx.store.lock().unwrap();
+            match args["content"].as_str() {
+                Some(text) => {
+                    refuse_stub(text)?;
+                    let text = clip(text, 12_000);
+                    store.update_session(&ctx.session, |s| s.notes = text)?;
+                    Ok("Saved.".into())
+                }
+                None => Ok(Some(store.session(&ctx.session)?.notes).filter(|n| !n.is_empty()).unwrap_or("The scratchpad is empty.".into())),
+            }
+        }
+        "read_result" => {
+            let handle = arg(args, "handle")?;
+            let store = ctx.store.lock().unwrap();
+            let text = if store.blob_in_session(handle, &ctx.session)? {
+                String::from_utf8_lossy(&store.blob(handle)?).into_owned()
+            } else {
+                store.message(handle).ok().filter(|m| m.session == ctx.session).context("unknown handle")?.text()
+            };
+            let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+            let page: String = text.chars().skip(offset).take(PAGE).collect();
+            let total = text.chars().count();
+            let more = if offset + PAGE < total { format!("\n[continue with offset={}]", offset + PAGE) } else { String::new() };
+            Ok(format!("{page}{more}\n[{total} characters in total]"))
+        }
+        _ => bail!("there is no tool named {name:?}"),
+    }
+}
+
+async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<(String, bool, Vec<Part>)> {
+    let text = match name {
+        "web_search" => web::search(&ctx.cfg, arg(args, "query")?, args["page"].as_u64().unwrap_or(1)).await?,
+        "web_fetch" => web::fetch(&ctx.cfg, arg(args, "url")?).await?,
+        "web_map" => web::map(&ctx.cfg, arg(args, "url")?, args["limit"].as_u64().unwrap_or(100)).await?,
+        "web_crawl" => web::crawl(&ctx.cfg, arg(args, "url")?, args["limit"].as_u64().unwrap_or(10), args["depth"].as_u64().unwrap_or(2)).await?,
+        "shell" => {
+            let (text, ok) = shell(&ctx.cfg, args).await?;
+            return Ok((text, ok, vec![]));
+        }
+        _ if name.contains("__") => ctx.mcp.call(name, args).await?,
+        _ => {
+            let (ctx, name, args) = (ctx.clone(), name.to_string(), args.clone());
+            return tokio::task::spawn_blocking(move || {
+                if name != "video_frames" && name != "pdf_pages" {
+                    return Ok((file_tool(&ctx, &name, &args)?, true, vec![]));
+                }
+                let mut text = String::new();
+                let mut images = Vec::new();
+                for part in media_parts(&ctx, &name, &args)? {
+                    match part {
+                        Part::Image { .. } => images.push(part),
+                        Part::Text { text: t } => text.push_str(&format!("{t}\n")),
+                        Part::Document { name, text: t } => text.push_str(&format!("## {name}\n{t}\n")),
+                        _ => {}
+                    }
+                }
+                Ok((text, true, images))
+            })
+            .await?;
+        }
+    };
+    Ok((text, true, vec![]))
+}
+
+/// Run one approved call. Errors become text for the model; a long result goes to a blob with a handle.
+pub async fn run(ctx: &Ctx, name: &str, args: &Value) -> Output {
+    let limit = Duration::from_secs(if name == "shell" { 3700 } else { ctx.cfg.tools.timeout_seconds.max(1) });
+    let (text, ok, images) = match tokio::time::timeout(limit, dispatch(ctx, name, args)).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => (format!("Error: {e:#}"), false, vec![]),
+        Err(_) => (format!("Error: {name} took longer than {} s", limit.as_secs()), false, vec![]),
+    };
+    let total = text.chars().count();
+    if total <= PAGE * 4 / 3 || name == "read_result" {
+        return Output { text, ok, handle: None, images };
+    }
+    let head: String = text.chars().take(PAGE).collect();
+    match ctx.store.lock().unwrap().put_blob(&ctx.session, "result", name, text.as_bytes()) {
+        Ok(handle) => {
+            let more = format!("\n[{total} characters in total; read_result handle={handle:?} offset={PAGE} shows more]");
+            Output { text: head + &more, ok, handle: Some(handle), images }
+        }
+        Err(e) => Output { text: format!("{head}\n[the rest was lost: {e:#}]"), ok, handle: None, images },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::test_paths;
+    use crate::vault::Key;
+
+    fn ctx(dir: &Path) -> Ctx {
+        let p = test_paths(dir);
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&p.config).unwrap();
+        std::fs::write(p.config.join("config.toml"), format!("[tools]\nroots = [{root:?}]\n")).unwrap();
+        let store = Store::open(&p.data, &Key::random()).unwrap();
+        let session = store.create_session("p", "high", true).unwrap().id;
+        Ctx {
+            cfg: Arc::new(Config::load(&p).unwrap()),
+            runtime: p.runtime,
+            store: Arc::new(Mutex::new(store)),
+            session,
+            mcp: Arc::default(),
+            budget_px: 1_000_000,
+            vision: true,
+            max_frames: 8,
+        }
+    }
+
+    #[test]
+    fn paths_stay_inside_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let root = dir.path().join("root");
+        std::fs::write(dir.path().join("outside"), "x").unwrap();
+        std::os::unix::fs::symlink(dir.path(), root.join("link")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/x", root.join("dangling")).unwrap();
+        std::fs::write(root.join(".env"), "KEY=1").unwrap();
+        for bad in ["/etc/passwd", "../outside", "link/outside", "new/../../outside", "dangling", ".env", "sub/id_rsa.pub", "a/.ssh/x"] {
+            assert!(resolve(&c.cfg, bad).is_err(), "{bad} must be refused");
+        }
+        assert_eq!(resolve(&c.cfg, "new/file.txt").unwrap(), root.canonicalize().unwrap().join("new/file.txt"));
+    }
+
+    #[tokio::test]
+    async fn write_edit_read_and_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        assert!(run(&c, "write_file", &json!({"path": "a/b.txt", "content": "one\ntwo\n"})).await.ok);
+        let edit = json!({"path": "a/b.txt", "old_string": "two", "new_string": "2"});
+        assert!(preview(&c.cfg, "edit_file", &edit).unwrap().contains("-two\n+2\n"));
+        assert!(run(&c, "edit_file", &edit).await.ok);
+        assert!(!run(&c, "edit_file", &edit).await.ok, "old text is gone");
+        assert!(run(&c, "read_file", &json!({"path": "a/b.txt"})).await.text.contains("2 2"));
+        let stub = run(&c, "write_file", &json!({"path": "a/b.txt", "content": format!("{CUT} old result]")})).await;
+        assert!(!stub.ok && stub.text.contains("placeholder"));
+        let big = "x".repeat(30_000) + "END";
+        assert!(run(&c, "write_file", &json!({"path": "big", "content": big})).await.ok);
+        let out = run(&c, "read_file", &json!({"path": "big"})).await;
+        let more = run(&c, "read_result", &json!({"handle": out.handle.unwrap(), "offset": 24_000})).await;
+        assert!(more.text.contains("END"));
+        assert!(!run(&c, "nonsense", &json!({})).await.ok);
+    }
+
+    #[tokio::test]
+    async fn shell_is_sandboxed() {
+        if std::process::Command::new("bwrap").args(["--unshare-all", "--ro-bind", "/", "/", "true"]).status().map_or(true, |s| !s.success()) {
+            eprintln!("skipped: bubblewrap does not work here");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        std::fs::write(dir.path().join("root/.env"), "TOPSECRET").unwrap();
+        let sh = |cmd: &str| json!({"command": cmd, "timeout": 5});
+        let out = run(&c, "shell", &sh("echo hi > f && cat f && ls -d /home /root 2>&1; cat .env")).await;
+        assert!(out.text.contains("hi") && out.text.contains("cannot access '/home'"), "{}", out.text);
+        assert!(!out.text.contains("TOPSECRET"));
+        assert!(dir.path().join("root/f").exists());
+        assert!(!run(&c, "shell", &sh("exec 3<>/dev/tcp/1.1.1.1/80")).await.ok, "no network by default");
+        assert!(run(&c, "shell", &json!({"command": "sleep 30", "timeout": 1})).await.text.contains("stopped after 1 s"));
+    }
+}

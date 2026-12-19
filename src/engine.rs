@@ -1,0 +1,478 @@
+//! Starts the pinned engine a profile asks for and speaks OpenAI chat completions to it.
+//! NInfer-all, llama-server and UnbiasedStrata share one wire format; only the launch arguments differ.
+use crate::config::{Config, EngineKind, Paths, Profile, expand, write_private};
+use anyhow::{Context, Result, anyhow, bail};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+
+const START_TIMEOUT: Duration = Duration::from_secs(900);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum State {
+    Stopped,
+    Starting { profile: String },
+    Ready { profile: String },
+    Failed { error: String },
+}
+
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    base: String,
+    key: String,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub args: String,
+}
+
+#[derive(Debug)]
+pub enum Delta {
+    Text(String),
+    Reasoning(String),
+    Progress { done: u64, total: u64 },
+    /// A tool call's name is known; its arguments are still streaming.
+    Tool(String),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Reply {
+    pub text: String,
+    pub reasoning: String,
+    pub reasoning_secs: f32,
+    pub tools: Vec<ToolCall>,
+    pub prompt_tokens: u64,
+    pub output_tokens: u64,
+    pub prefill_secs: f64,
+    pub secs: f64,
+    pub finish: String,
+}
+
+impl Reply {
+    pub fn tps(&self) -> f64 {
+        self.output_tokens as f64 / (self.secs - self.prefill_secs).max(0.001)
+    }
+
+    fn apply(&mut self, chunk: &Value, on: &mut impl FnMut(Delta)) -> Result<()> {
+        if let Some(error) = chunk.get("error") {
+            bail!("engine: {}", error["message"].as_str().unwrap_or(&error.to_string()));
+        }
+        if let Some(p) = chunk.get("prompt_progress").filter(|p| p.is_object()) {
+            on(Delta::Progress { done: p["processed"].as_u64().unwrap_or(0), total: p["total"].as_u64().unwrap_or(0) });
+        }
+        if let Some(u) = chunk.get("usage").filter(|u| u.is_object()) {
+            self.prompt_tokens = u["prompt_tokens"].as_u64().unwrap_or(self.prompt_tokens);
+            self.output_tokens = u["completion_tokens"].as_u64().unwrap_or(self.output_tokens);
+        }
+        let choice = &chunk["choices"][0];
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            self.finish = reason.into();
+        }
+        let delta = &choice["delta"];
+        if let Some(t) = delta["reasoning_content"].as_str().or(delta["reasoning"].as_str()).filter(|t| !t.is_empty()) {
+            self.reasoning.push_str(t);
+            on(Delta::Reasoning(t.into()));
+        }
+        if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
+            self.text.push_str(t);
+            on(Delta::Text(t.into()));
+        }
+        for call in delta["tool_calls"].as_array().into_iter().flatten() {
+            let index = call["index"].as_u64().unwrap_or(self.tools.len() as u64) as usize;
+            if index > 63 {
+                bail!("engine sent too many tool calls");
+            }
+            if self.tools.len() <= index {
+                self.tools.resize(index + 1, ToolCall::default());
+            }
+            let slot = &mut self.tools[index];
+            if let Some(id) = call["id"].as_str().filter(|i| !i.is_empty()) {
+                slot.id = id.into();
+            }
+            if let Some(name) = call["function"]["name"].as_str().filter(|n| !n.is_empty()) {
+                slot.name.push_str(name);
+                on(Delta::Tool(slot.name.clone()));
+            }
+            slot.args.push_str(call["function"]["arguments"].as_str().unwrap_or(""));
+        }
+        Ok(())
+    }
+}
+
+impl Client {
+    fn post(&self, path: &str, body: &Value) -> reqwest::RequestBuilder {
+        self.http.post(format!("{}{path}", self.base)).bearer_auth(&self.key).json(body)
+    }
+
+    /// Stream one chat completion. Dropping the future closes the connection, which stops the engine.
+    pub async fn chat(&self, mut body: Value, mut on: impl FnMut(Delta)) -> Result<Reply> {
+        body["model"] = json!(self.model);
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({"include_usage": true});
+        body["return_progress"] = json!(true);
+        let start = Instant::now();
+        let response = self.post("/v1/chat/completions", &body).send().await.context("the engine is not answering")?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            let message = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(str::to_string));
+            bail!("engine: {status}: {}", message.unwrap_or_else(|| text.chars().take(300).collect()));
+        }
+        let mut reply = Reply::default();
+        let mut first: Option<Instant> = None;
+        let mut thinking: Option<Instant> = None;
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut stream = response.bytes_stream();
+        let mut finished = false;
+        'read: while let Some(bytes) = stream.next().await {
+            buffer.extend_from_slice(&bytes.context("the engine closed the stream")?);
+            let mut used = 0;
+            while let Some(end) = buffer[used..].iter().position(|b| *b == b'\n') {
+                let line = String::from_utf8_lossy(&buffer[used..used + end]).trim().to_string();
+                used += end + 1;
+                let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
+                if data == "[DONE]" {
+                    finished = true;
+                    break 'read;
+                }
+                let before = (reply.reasoning.len(), reply.text.len() + reply.tools.len());
+                reply.apply(&serde_json::from_str(data).context("the engine sent bad JSON")?, &mut on)?;
+                let after = (reply.reasoning.len(), reply.text.len() + reply.tools.len());
+                if before != after {
+                    first.get_or_insert_with(Instant::now);
+                }
+                if after.0 > before.0 {
+                    thinking.get_or_insert_with(Instant::now);
+                } else if after.1 > before.1
+                    && let Some(t) = thinking.take()
+                {
+                    reply.reasoning_secs += t.elapsed().as_secs_f32();
+                }
+            }
+            buffer.drain(..used);
+        }
+        if !finished && reply.finish.is_empty() {
+            bail!("the engine stopped in the middle of a reply");
+        }
+        if let Some(t) = thinking {
+            reply.reasoning_secs += t.elapsed().as_secs_f32();
+        }
+        reply.secs = start.elapsed().as_secs_f64();
+        reply.prefill_secs = first.map_or(reply.secs, |f| (f - start).as_secs_f64());
+        reply.tools.retain(|t| !t.name.is_empty());
+        for (i, tool) in reply.tools.iter_mut().enumerate() {
+            if tool.id.is_empty() {
+                tool.id = format!("call_{}_{i}", crate::store::new_id());
+            }
+        }
+        Ok(reply)
+    }
+
+    pub async fn count_tokens(&self, text: &str) -> Result<usize> {
+        // Control spellings quoted in chat text are plain text to the engine, so count them that way.
+        let body = json!({"content": text, "parse_special": false, "add_special": false});
+        let v: Value = self.post("/tokenize", &body).timeout(Duration::from_secs(20)).send().await?.error_for_status()?.json().await?;
+        Ok(v["tokens"].as_array().context("no tokens in the reply")?.len())
+    }
+}
+
+struct Running {
+    profile_name: String,
+    profile: Profile,
+    child: Child,
+    client: Client,
+    tail: Arc<StdMutex<VecDeque<String>>>,
+}
+
+pub struct Supervisor {
+    paths: Paths,
+    running: Mutex<Option<Running>>,
+    state: StdMutex<State>,
+    failures: StdMutex<u32>,
+    notify: Box<dyn Fn(State) + Send + Sync>,
+}
+
+fn binary(configured: &str, dir: &str, name: &str) -> Result<PathBuf> {
+    if !configured.is_empty() {
+        let path = expand(configured);
+        return path.exists().then_some(path).with_context(|| format!("{configured} does not exist"));
+    }
+    std::iter::once(PathBuf::from("/usr/lib/lostra/engines").join(dir))
+        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+        .with_context(|| format!("{name} is not installed (package lostra-{dir}) and not in PATH"))
+}
+
+pub fn engine_binary(cfg: &Config, kind: EngineKind) -> Result<PathBuf> {
+    match kind {
+        EngineKind::Ninfer => binary(&cfg.engines.ninfer, "ninfer", "ninfer-serve"),
+        EngineKind::Llama => binary(&cfg.engines.llama, "llama", "llama-server"),
+        EngineKind::Strata => binary(&cfg.engines.strata, "unbiased-strata", "unbiased-strata"),
+    }
+}
+
+/// Program arguments for a profile. `secret` is a 0600 file that holds the API key where the engine can read one.
+pub fn launch_args(cfg: &Config, p: &Profile, port: u16, key: &str, secret: &std::path::Path) -> Result<Vec<String>> {
+    let model = cfg.find_model(&p.model)?.display().to_string();
+    let mut args: Vec<String> = Vec::new();
+    let mut add = |items: &[&str]| args.extend(items.iter().map(|s| s.to_string()));
+    let (port, ctx) = (port.to_string(), p.ctx.to_string());
+    match p.engine {
+        EngineKind::Ninfer => {
+            write_private(secret, format!("api-key = {key}\n").as_bytes())?;
+            add(&[&model, "--config", &secret.display().to_string(), "--model-id", "lostra"]);
+            add(&["--host", "127.0.0.1", "--port", &port, "--max-context", &ctx, "--kv-capacity", &ctx]);
+            if let Some(table) = &p.ngram_table {
+                add(&["--ngram-table", &cfg.find_model(table)?.display().to_string()]);
+                add(&["--ngram-residency", p.ngram_residency.as_deref().unwrap_or("disk")]);
+            }
+            for (flag, value) in [("--expert-residency", &p.expert_residency), ("--kv-dtype", &p.kv_dtype), ("--spec", &p.spec)] {
+                if let Some(value) = value {
+                    add(&[flag, value]);
+                }
+            }
+            if let Some(n) = p.draft_tokens.filter(|_| p.spec.is_some()) {
+                add(&["--draft-tokens", &n.to_string()]);
+            }
+            if p.vision {
+                add(&["--vision"]);
+            }
+            args.extend(p.extra_args.iter().cloned());
+        }
+        EngineKind::Llama => {
+            write_private(secret, format!("{key}\n").as_bytes())?;
+            add(&["-m", &model, "--alias", "lostra", "--host", "127.0.0.1", "--port", &port, "-c", &ctx, "-np", "1", "--jinja"]);
+            add(&["--api-key-file", &secret.display().to_string()]);
+            if let Some(mmproj) = p.mmproj.as_ref().filter(|_| p.vision) {
+                add(&["--mmproj", &cfg.find_model(mmproj)?.display().to_string()]);
+            }
+            args.extend(p.extra_args.iter().cloned());
+        }
+        EngineKind::Strata => {
+            // shortcut: the key is visible in /proc to other local users, because this engine reads no key file.
+            add(&["-m", &model, "--alias", "lostra", "--host", "127.0.0.1", "--port", &port, "--api-key", key]);
+            if let Some(mmproj) = p.mmproj.as_ref().filter(|_| p.vision) {
+                add(&["--mmproj", &cfg.find_model(mmproj)?.display().to_string()]);
+            }
+            add(&["--", "--model", &model, "--max-context", &ctx]);
+            args.extend(p.extra_args.iter().cloned());
+        }
+    }
+    Ok(args)
+}
+
+impl Supervisor {
+    pub fn new(paths: Paths, notify: impl Fn(State) + Send + Sync + 'static) -> Self {
+        Self {
+            paths,
+            running: Mutex::new(None),
+            state: StdMutex::new(State::Stopped),
+            failures: StdMutex::new(0),
+            notify: Box::new(notify),
+        }
+    }
+
+    pub fn state(&self) -> State {
+        self.state.lock().unwrap().clone()
+    }
+
+    fn set(&self, state: State) {
+        *self.state.lock().unwrap() = state.clone();
+        (self.notify)(state);
+    }
+
+    /// The running engine for a profile, started (or swapped in) if needed.
+    pub async fn ensure(&self, cfg: &Config, name: &str, profile: &Profile) -> Result<Client> {
+        let mut running = self.running.lock().await;
+        if let Some(r) = running.as_mut() {
+            if r.child.try_wait()?.is_none() && r.profile_name == name && r.profile == *profile {
+                return Ok(r.client.clone());
+            }
+            shutdown(running.take()).await;
+        }
+        self.set(State::Starting { profile: name.into() });
+        let failures = *self.failures.lock().unwrap();
+        if failures > 0 {
+            tokio::time::sleep(Duration::from_secs(1 << failures.min(5))).await;
+        }
+        // Reset if this future is dropped half way, for example when the user cancels the turn.
+        let mut guard = StartGuard { sup: self, done: false };
+        let started = self.start(cfg, name, profile).await;
+        guard.done = true;
+        match started {
+            Ok(r) => {
+                let client = r.client.clone();
+                *running = Some(r);
+                *self.failures.lock().unwrap() = 0;
+                self.set(State::Ready { profile: name.into() });
+                Ok(client)
+            }
+            Err(e) => {
+                *self.failures.lock().unwrap() += 1;
+                self.set(State::Failed { error: format!("{e:#}") });
+                Err(e)
+            }
+        }
+    }
+
+    async fn start(&self, cfg: &Config, name: &str, profile: &Profile) -> Result<Running> {
+        let bin = engine_binary(cfg, profile.engine)?;
+        // shortcut: another process could take the port between this check and the engine's bind; it then fails to start and is retried.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let key = crate::vault::Key::random().bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let args = launch_args(cfg, profile, port, &key, &self.paths.runtime.join("engine.key"))?;
+        let mut command = Command::new(&bin);
+        command.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+        // Keep engine cache files on tmpfs: they can hold prompt text.
+        command.current_dir(&self.paths.runtime);
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().with_context(|| format!("start {}", bin.display()))?;
+        let tail = Arc::new(StdMutex::new(VecDeque::new()));
+        let (sink, stderr) = (tail.clone(), child.stderr.take().context("no stderr")?);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut tail = sink.lock().unwrap();
+                if tail.len() == 12 {
+                    tail.pop_front();
+                }
+                tail.push_back(line.chars().take(400).collect());
+            }
+        });
+        let http = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
+        let client = Client { http: http.clone(), base: format!("http://127.0.0.1:{port}"), key, model: "lostra".into() };
+        let begun = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let log = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
+                bail!("{} stopped while loading ({status})\n{log}", bin.display());
+            }
+            let health = http.get(format!("{}/health", client.base)).timeout(Duration::from_secs(5)).send().await;
+            if health.is_ok_and(|r| r.status().is_success()) {
+                break;
+            }
+            if begun.elapsed() > START_TIMEOUT {
+                return Err(anyhow!("{} did not become ready in {} minutes", bin.display(), START_TIMEOUT.as_secs() / 60));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Ok(Running { profile_name: name.into(), profile: profile.clone(), child, client, tail })
+    }
+
+    /// If the engine died, record why. Returns true when it is gone.
+    pub async fn check_dead(&self) -> bool {
+        let mut running = self.running.lock().await;
+        let Some(r) = running.as_mut() else { return true };
+        match r.child.try_wait() {
+            Ok(Some(status)) => {
+                let last = r.tail.lock().unwrap().back().cloned().unwrap_or_default();
+                *running = None;
+                *self.failures.lock().unwrap() += 1;
+                self.set(State::Failed { error: format!("engine stopped ({status}) {last}") });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The client of an engine that is already up; never starts one.
+    pub async fn current(&self) -> Option<Client> {
+        self.running.try_lock().ok()?.as_ref().map(|r| r.client.clone())
+    }
+
+    pub async fn stop(&self) {
+        let mut running = self.running.lock().await;
+        shutdown(running.take()).await;
+        *self.failures.lock().unwrap() = 0;
+        self.set(State::Stopped);
+    }
+}
+
+struct StartGuard<'a> {
+    sup: &'a Supervisor,
+    done: bool,
+}
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.sup.set(State::Stopped);
+        }
+    }
+}
+
+async fn shutdown(running: Option<Running>) {
+    let Some(mut r) = running else { return };
+    if let Some(pid) = r.child.id() {
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        if tokio::time::timeout(Duration::from_secs(20), r.child.wait()).await.is_err() {
+            let _ = r.child.kill().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, test_paths};
+
+    #[test]
+    fn reply_joins_streamed_pieces() {
+        let mut r = Reply::default();
+        let mut seen = 0;
+        for chunk in [
+            json!({"prompt_progress": {"total": 10, "processed": 5}, "choices": [{"delta": {}}]}),
+            json!({"choices": [{"delta": {"reasoning_content": "hm"}}]}),
+            json!({"choices": [{"delta": {"content": "Hi"}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "b", "function": {"name": "y", "arguments": "{}"}}]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "a", "function": {"name": "x", "arguments": "{\"q\""}}]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": ":1}"}}]}, "finish_reason": "tool_calls"}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 3}}),
+        ] {
+            r.apply(&chunk, &mut |_| seen += 1).unwrap();
+        }
+        assert_eq!((r.text.as_str(), r.reasoning.as_str(), r.prompt_tokens, r.output_tokens), ("Hi", "hm", 7, 3));
+        assert_eq!((r.tools[0].args.as_str(), r.tools[1].name.as_str(), seen), ("{\"q\":1}", "y", 5));
+        assert!(r.apply(&json!({"error": {"message": "boom"}}), &mut |_| ()).is_err());
+    }
+
+    #[test]
+    fn ninfer_arguments_follow_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = test_paths(dir.path());
+        std::fs::create_dir_all(&p.config).unwrap();
+        std::fs::write(p.config.join("config.toml"), format!("[models]\ndirs = [{:?}]\n", dir.path())).unwrap();
+        let cfg = Config::load(&p).unwrap();
+        let prof = Config::profile(&p, "qwen4-dealign").unwrap();
+        let secret = dir.path().join("k");
+        assert!(launch_args(&cfg, &prof, 1, "K", &secret).is_err(), "missing model must be reported");
+        std::fs::write(dir.path().join(&prof.model), "").unwrap();
+        std::fs::write(dir.path().join(prof.ngram_table.as_ref().unwrap()), "").unwrap();
+        let args = launch_args(&cfg, &prof, 47811, "SECRET", &secret).unwrap().join(" ");
+        for want in ["--spec mtp --draft-tokens 6", "--expert-residency host", "--ngram-residency ram", "--max-context 131072", "--vision", "--kv-dtype rk8v4"] {
+            assert!(args.contains(want), "{want} missing in {args}");
+        }
+        assert!(!args.contains("SECRET"), "the key must not show in the process list");
+        assert_eq!(std::fs::read_to_string(secret).unwrap(), "api-key = SECRET\n");
+    }
+}

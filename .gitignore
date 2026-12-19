@@ -1,0 +1,5 @@
+/target
+/.superpowers
+/packaging/aur/*/pkg
+/packaging/aur/*/src
+*.pkg.tar.zst

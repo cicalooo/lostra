@@ -1,0 +1,384 @@
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use toml::{Table, Value};
+
+pub const DEFAULT_CONFIG: &str = include_str!("../share/config.toml");
+const PROFILES: [(&str, &str); 3] = [
+    ("qwen4-dealign", include_str!("../share/profiles/qwen4-dealign.toml")),
+    ("qwen4-dealign-llama", include_str!("../share/profiles/qwen4-dealign-llama.toml")),
+    ("qwen36-strata", include_str!("../share/profiles/qwen36-strata.toml")),
+];
+
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub config: PathBuf,
+    pub data: PathBuf,
+    pub runtime: PathBuf,
+}
+
+impl Paths {
+    pub fn from_env() -> Result<Self> {
+        let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
+        let dir = |var: &str, fallback: &str| {
+            std::env::var_os(var).filter(|v| !v.is_empty()).map_or_else(|| home.join(fallback), PathBuf::from).join("lostra")
+        };
+        // No fallback to /tmp: the runtime dir holds sockets and keys, and must be a private tmpfs.
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+        Ok(Self {
+            config: dir("XDG_CONFIG_HOME", ".config"),
+            data: dir("XDG_DATA_HOME", ".local/share"),
+            runtime: PathBuf::from(runtime).join("lostra"),
+        })
+    }
+    pub fn socket(&self) -> PathBuf {
+        self.runtime.join("lostrad.sock")
+    }
+}
+
+pub fn private_dir(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// Write a 0600 file through a synced temp file, so a crash leaves the old one or the new one.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut name = path.file_name().context("path has no file name")?.to_os_string();
+    name.push(".tmp");
+    let tmp = path.with_file_name(name);
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))
+}
+
+pub fn expand(path: &str) -> PathBuf {
+    match path.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub ui: Ui,
+    pub session: Session,
+    pub security: Security,
+    pub tools: Tools,
+    pub web: Web,
+    pub media: Media,
+    pub models: Models,
+    pub engines: Engines,
+    #[serde(default)]
+    pub mcp: BTreeMap<String, McpServer>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ui {
+    pub theme: String,
+    pub reduced_motion: bool,
+    pub send_key: String,
+    pub images: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Session {
+    pub default_profile: String,
+    pub auto_compact: bool,
+    pub compact_at: [f64; 3],
+    pub keep_recent_turns: usize,
+    pub system_prompt: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Security {
+    pub unlock: Vec<String>,
+    pub idle_lock_minutes: u64,
+    pub clipboard_clear_seconds: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permission {
+    Allow,
+    Ask,
+    Deny,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tools {
+    pub roots: Vec<String>,
+    pub deny: Vec<String>,
+    pub max_rounds: usize,
+    pub timeout_seconds: u64,
+    pub permissions: BTreeMap<String, Permission>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Web {
+    pub searxng_url: String,
+    pub firecrawl_url: String,
+    pub firecrawl_key_file: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Media {
+    pub max_frames: usize,
+    pub tokens_per_frame: usize,
+    pub whisper_model: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Models {
+    pub dirs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Engines {
+    pub ninfer: String,
+    pub llama: String,
+    pub strata: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServer {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "ask")]
+    pub permission: Permission,
+}
+fn ask() -> Permission {
+    Permission::Ask
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineKind {
+    Ninfer,
+    Llama,
+    Strata,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub engine: EngineKind,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ngram_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ngram_residency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_residency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<String>,
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_tokens: Option<u32>,
+    pub ctx: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_dtype: Option<String>,
+    #[serde(default = "high")]
+    pub reasoning_effort: String,
+    #[serde(default = "megapixel")]
+    pub image_budget_px: u32,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    pub sampling: Sampling,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub download: Vec<Download>,
+    /// Filled in by `lostra bench`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<Measured>,
+}
+fn high() -> String {
+    "high".into()
+}
+fn megapixel() -> u32 {
+    1_000_000
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sampling {
+    pub thinking: Table,
+    pub direct: Table,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Download {
+    pub repo: String,
+    pub file: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Measured {
+    pub prompt_tokens: u64,
+    pub prefill_tps: f64,
+    pub decode_tps: f64,
+    pub vram_peak_mib: u64,
+}
+
+fn merge(base: &mut Table, over: Table) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(Value::Table(b)), Value::Table(o)) => merge(b, o),
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+fn read_table(path: &Path) -> Result<Table> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.parse().with_context(|| format!("parse {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Table::new()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+impl Config {
+    pub fn load(paths: &Paths) -> Result<Self> {
+        let file = paths.config.join("config.toml");
+        let mut table: Table = DEFAULT_CONFIG.parse()?;
+        merge(&mut table, read_table(&file)?);
+        let cfg: Config = table.try_into().with_context(|| format!("invalid setting in {}", file.display()))?;
+        let [a, b, c] = cfg.session.compact_at;
+        if !(0.0 < a && a <= b && b <= c && c < 1.0) {
+            bail!("session.compact_at must be three rising fractions below 1");
+        }
+        if !["enter", "alt+enter"].contains(&cfg.ui.send_key.as_str()) {
+            bail!("ui.send_key must be \"enter\" or \"alt+enter\"");
+        }
+        Ok(cfg)
+    }
+
+    /// Set one dotted key in the user's file, keeping everything else in it.
+    pub fn set(paths: &Paths, file: &str, dotted: &[&str], value: Value) -> Result<()> {
+        let path = paths.config.join(file);
+        let mut root = read_table(&path)?;
+        let (last, parents) = dotted.split_last().context("empty key")?;
+        let mut table = &mut root;
+        for part in parents {
+            table = table
+                .entry(*part)
+                .or_insert_with(|| Value::Table(Table::new()))
+                .as_table_mut()
+                .with_context(|| format!("{part} is not a table"))?;
+        }
+        table.insert((*last).into(), value);
+        std::fs::create_dir_all(path.parent().context("no parent")?)?;
+        write_private(&path, toml::to_string_pretty(&root)?.as_bytes())
+    }
+
+    pub fn profile_names(paths: &Paths) -> Vec<String> {
+        let mut names: Vec<String> = PROFILES.iter().map(|p| p.0.to_string()).collect();
+        for entry in std::fs::read_dir(paths.config.join("profiles")).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "toml")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && !names.iter().any(|n| n == stem)
+            {
+                names.push(stem.into());
+            }
+        }
+        names
+    }
+
+    pub fn profile(paths: &Paths, name: &str) -> Result<Profile> {
+        if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+            bail!("bad profile name {name:?}");
+        }
+        let mut table = match PROFILES.iter().find(|p| p.0 == name) {
+            Some(p) => p.1.parse()?,
+            None => Table::new(),
+        };
+        merge(&mut table, read_table(&paths.config.join(format!("profiles/{name}.toml")))?);
+        if table.is_empty() {
+            bail!("no profile named {name:?}; known: {}", Self::profile_names(paths).join(", "));
+        }
+        table.try_into().with_context(|| format!("invalid profile {name}"))
+    }
+
+    pub fn find_model(&self, file: &str) -> Result<PathBuf> {
+        let direct = expand(file);
+        if direct.is_absolute() && direct.exists() {
+            return Ok(direct);
+        }
+        self.models
+            .dirs
+            .iter()
+            .map(|d| expand(d).join(file))
+            .find(|p| p.exists())
+            .with_context(|| format!("{file} is not in {}; run `lostra setup`", self.models.dirs.join(", ")))
+    }
+
+    pub fn permission(&self, tool: &str) -> Permission {
+        self.tools.permissions.get(tool).copied().unwrap_or(Permission::Ask)
+    }
+}
+
+#[cfg(test)]
+pub fn test_paths(dir: &Path) -> Paths {
+    Paths { config: dir.join("c"), data: dir.join("d"), runtime: dir.join("r") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layers_merge_and_typos_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = test_paths(dir.path());
+        assert_eq!(Config::load(&p).unwrap().tools.max_rounds, 25);
+        Config::set(&p, "config.toml", &["tools", "max_rounds"], Value::Integer(3)).unwrap();
+        Config::set(&p, "config.toml", &["tools", "permissions", "shell"], Value::String("deny".into())).unwrap();
+        let c = Config::load(&p).unwrap();
+        assert_eq!((c.tools.max_rounds, c.permission("shell")), (3, Permission::Deny));
+        assert_eq!(c.permission("web_search"), Permission::Allow);
+        assert_eq!(c.permission("never_heard_of_it"), Permission::Ask);
+        std::fs::write(p.config.join("config.toml"), "[tools]\nmax_round = 3\n").unwrap();
+        assert!(Config::load(&p).is_err());
+    }
+
+    #[test]
+    fn profiles_load_and_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = test_paths(dir.path());
+        for name in Config::profile_names(&p) {
+            Config::profile(&p, &name).unwrap();
+        }
+        Config::set(&p, "profiles/qwen4-dealign.toml", &["ctx"], Value::Integer(65536)).unwrap();
+        let prof = Config::profile(&p, "qwen4-dealign").unwrap();
+        assert_eq!((prof.ctx, prof.draft_tokens), (65536, Some(6)));
+        assert!(Config::profile(&p, "../x").is_err());
+        assert!(Config::profile(&p, "nope").is_err());
+    }
+}

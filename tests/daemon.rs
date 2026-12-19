@@ -1,0 +1,193 @@
+//! Runs the real lostrad against a scripted engine. No model is involved.
+use lostra::client::Client;
+use lostra::config::Paths;
+use lostra::proto::{Approval, Event};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::{Child, Command};
+use std::time::Duration;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+struct Rig {
+    dir: tempfile::TempDir,
+    paths: Paths,
+    daemon: Child,
+    client: Client,
+    events: UnboundedReceiver<Event>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = Command::new("kill").arg(self.daemon.id().to_string()).status();
+        let _ = self.daemon.wait();
+    }
+}
+
+fn spawn(dir: &Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_lostrad"))
+        .env("XDG_CONFIG_HOME", dir.join("c"))
+        .env("XDG_DATA_HOME", dir.join("d"))
+        .env("XDG_RUNTIME_DIR", dir.join("r"))
+        .spawn()
+        .unwrap()
+}
+
+async fn connect(paths: &Paths) -> (Client, UnboundedReceiver<Event>) {
+    for _ in 0..100 {
+        if paths.socket().exists()
+            && let Ok(c) = Client::connect(paths).await
+        {
+            return c;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("lostrad did not start");
+}
+
+async fn rig(ctx: usize) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let paths = Paths { config: d.join("c/lostra"), data: d.join("d/lostra"), runtime: d.join("r/lostra") };
+    std::fs::create_dir_all(paths.config.join("profiles")).unwrap();
+    std::fs::create_dir_all(d.join("root")).unwrap();
+    std::fs::create_dir_all(d.join("r")).unwrap();
+    std::fs::write(d.join("fake.ninfer"), "").unwrap();
+    let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_engine.py");
+    std::fs::write(
+        paths.config.join("config.toml"),
+        format!(
+            "[session]\ndefault_profile = \"fake\"\n[security]\nunlock = [\"passphrase\"]\n[tools]\nroots = [{:?}]\n[models]\ndirs = [{d:?}]\n[engines]\nninfer = {engine:?}\n",
+            d.join("root")
+        ),
+    )
+    .unwrap();
+    let profile = format!("engine = \"ninfer\"\nmodel = \"fake.ninfer\"\nctx = {ctx}\nvision = true\n[sampling.thinking]\ntemperature = 1.0\n[sampling.direct]\ntemperature = 0.7\n");
+    std::fs::write(paths.config.join("profiles/fake.toml"), profile).unwrap();
+    let daemon = spawn(d);
+    let (client, events) = connect(&paths).await;
+    Rig { dir, paths, daemon, client, events }
+}
+
+impl Rig {
+    async fn call(&self, method: &str, p: Value) -> Value {
+        self.client.call(method, p).await.unwrap_or_else(|e| panic!("{method}: {e:#}"))
+    }
+    async fn session(&self) -> String {
+        self.call("vault.create", json!({"passphrase": "correct horse"})).await;
+        self.call("session.create", json!({})).await["id"].as_str().unwrap().into()
+    }
+    /// Wait for the end of the turn; answer approvals with `allow`.
+    async fn turn_end(&mut self, allow: bool) -> (Option<String>, Vec<Approval>) {
+        let mut asked = Vec::new();
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(30), self.events.recv()).await.expect("timed out").unwrap();
+            match e {
+                Event::TurnEnd { error, .. } => return (error, asked),
+                Event::Approval { data } => {
+                    self.call("approve", json!({"id": data.id, "allow": allow})).await;
+                    asked.push(data);
+                }
+                _ => {}
+            }
+        }
+    }
+    async fn say(&mut self, id: &str, text: &str) -> Option<String> {
+        self.call("send", json!({"session": id, "text": text})).await;
+        self.turn_end(true).await.0
+    }
+    async fn last(&self, id: &str) -> String {
+        let v = self.call("session.get", json!({"session": id})).await;
+        let m = v["messages"].as_array().unwrap().last().unwrap().clone();
+        serde_json::from_value::<lostra::store::Message>(m).unwrap().text()
+    }
+}
+
+#[tokio::test]
+async fn chat_branch_lock_and_unlock() {
+    let mut r = rig(32_768).await;
+    assert!(r.client.call("sessions", json!({})).await.is_err(), "locked before a vault exists");
+    let id = r.session().await;
+    assert_eq!(r.say(&id, "hello").await, None);
+    assert_eq!(r.last(&id).await, "echo: hello");
+    let v = r.call("session.get", json!({"session": id})).await;
+    let (question, answer) = (v["messages"][0]["id"].clone(), v["messages"][1]["id"].clone());
+    assert_eq!(v["messages"][1]["parts"][0]["type"], "reasoning");
+
+    r.call("regenerate", json!({"session": id, "message": answer})).await;
+    assert_eq!(r.turn_end(true).await.0, None);
+    r.call("send", json!({"session": id, "text": "edited", "edit": question})).await;
+    assert_eq!(r.turn_end(true).await.0, None);
+    assert_eq!(r.last(&id).await, "echo: edited");
+    r.call("session.goto", json!({"session": id, "message": answer})).await;
+    let v = r.call("session.get", json!({"session": id})).await;
+    assert_eq!((&v["siblings"][question.as_str().unwrap()], &v["siblings"][answer.as_str().unwrap()]), (&json!([1, 2]), &json!([1, 2])));
+
+    r.call("lock", json!({})).await;
+    assert!(r.client.call("session.get", json!({"session": id})).await.is_err());
+    assert!(r.client.call("unlock", json!({"passphrase": "wrong one"})).await.is_err());
+    r.call("unlock", json!({"passphrase": "correct horse"})).await;
+    assert_eq!(r.call("search", json!({"query": "edit"})).await.as_array().unwrap().len(), 2);
+
+    // A second daemon for the same user must refuse to start.
+    assert!(!spawn(r.dir.path()).wait().unwrap().success());
+    // Nothing the user typed is on disk in plain text, apart from the fake engine's own log.
+    let raw = std::fs::read(r.paths.data.join("store.db")).unwrap();
+    assert!(!raw.windows(6).any(|w| w == b"edited"));
+}
+
+#[tokio::test]
+async fn tools_ask_run_in_order_and_respect_a_no() {
+    let mut r = rig(32_768).await;
+    let id = r.session().await;
+    let calls = json!([
+        {"name": "write_file", "args": {"path": "a.txt", "content": "v1"}},
+        {"name": "edit_file", "args": {"path": "a.txt", "old_string": "v1", "new_string": "v2"}},
+        {"name": "read_file", "args": {"path": "a.txt"}},
+        {"name": "read_file", "args": {"path": "/etc/passwd"}},
+    ]);
+    r.call("send", json!({"session": id, "text": format!("TOOL {calls}")})).await;
+    let (error, asked) = r.turn_end(true).await;
+    assert_eq!((error, asked.len()), (None, 2));
+    assert!(asked[1].preview.contains("-v1\n+v2"), "{}", asked[1].preview);
+    assert_eq!(std::fs::read_to_string(r.dir.path().join("root/a.txt")).unwrap(), "v2");
+    let v = r.call("session.get", json!({"session": id})).await;
+    let results: Vec<bool> = v["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["parts"][0]["ok"] == true).collect();
+    assert_eq!(results, [true, true, true, false]);
+
+    let call = json!([{"name": "write_file", "args": {"path": "no.txt", "content": "x"}}]);
+    r.call("send", json!({"session": id, "text": format!("TOOL {call}")})).await;
+    assert_eq!(r.turn_end(false).await.0, None);
+    assert!(!r.dir.path().join("root/no.txt").exists());
+}
+
+#[tokio::test]
+async fn needle_survives_two_compactions() {
+    let mut r = rig(16_384).await;
+    let id = r.session().await;
+    r.say(&id, "Remember FACT-zebra42 and the path FACT-srv9").await;
+    let filler = "lorem ipsum dolor ".repeat(200);
+    for i in 0..45 {
+        assert_eq!(r.say(&id, &format!("{i} {filler}")).await, None, "turn {i}");
+    }
+    let v = r.call("session.get", json!({"session": id})).await;
+    let summaries = v["compactions"].as_array().unwrap().iter().filter(|c| c["kind"] == "summary").count();
+    assert!(summaries >= 2, "only {summaries} summaries");
+    assert_eq!(v["messages"].as_array().unwrap().len(), 92, "the stored chat keeps every message");
+    r.say(&id, "RECALL").await;
+    assert_eq!(r.last(&id).await, "I know FACT-zebra42 FACT-srv9");
+}
+
+#[tokio::test]
+async fn stop_crash_and_restart() {
+    let mut r = rig(32_768).await;
+    let id = r.session().await;
+    r.call("send", json!({"session": id, "text": "SLOW"})).await;
+    while !matches!(r.events.recv().await.unwrap(), Event::Text { .. }) {}
+    assert!(r.client.call("send", json!({"session": id, "text": "x"})).await.is_err(), "one turn at a time");
+    r.call("cancel", json!({"session": id})).await;
+    assert_eq!(r.turn_end(true).await.0.as_deref(), Some("stopped"));
+    assert!(r.last(&id).await.starts_with("tick"), "the partial reply is kept");
+    assert_eq!(r.say(&id, "CRASH").await, None, "an engine crash before any output is retried");
+    assert_eq!(r.last(&id).await, "echo: CRASH");
+    assert_eq!(r.call("bench", json!({"tokens": 4000})).await["prompt_tokens"].as_u64().map(|t| t > 2000), Some(true));
+}

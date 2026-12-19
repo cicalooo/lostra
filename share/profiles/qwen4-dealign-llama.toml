@@ -1,0 +1,27 @@
+# Fallback on llama-server. Its fit on a 24 GB card has not been measured.
+engine = "llama"
+model = "Qwen4-35B-A3B-Q4_K_M.gguf"
+mmproj = "mmproj-Qwen4-35B-A3B-BF16.gguf"
+vision = true
+ctx = 131072
+reasoning_effort = "high"
+extra_args = ["--load-mode", "mmap", "--lazy-mode", "on", "--cpu-moe"]
+
+[sampling.thinking]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+
+[sampling.direct]
+temperature = 0.7
+top_p = 0.8
+top_k = 20
+presence_penalty = 1.5
+
+[[download]]
+repo = "dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF"
+file = "Qwen4-35B-A3B-Q4_K_M.gguf"
+
+[[download]]
+repo = "dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF"
+file = "mmproj-Qwen4-35B-A3B-BF16.gguf"

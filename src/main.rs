@@ -1,0 +1,302 @@
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use lostra::client::Client;
+use lostra::config::{Config, DEFAULT_CONFIG, Paths};
+use lostra::proto::Event;
+use lostra::store::{Message, Part, Session};
+use lostra::{setup, tui};
+use serde_json::json;
+use std::io::{IsTerminal, Read, Write};
+use std::path::PathBuf;
+
+/// Encrypted terminal chat for local LLMs. Without a command it opens the chat.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    /// Model profile for a new chat
+    #[arg(short, long, global = true)]
+    profile: Option<String>,
+    #[command(subcommand)]
+    command: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// First run: pick placement, get the model, create the vault
+    Setup {
+        /// Folder that already holds the model files
+        #[arg(long)]
+        models: Option<PathBuf>,
+        /// Write the settings and stop
+        #[arg(long)]
+        config_only: bool,
+    },
+    /// Ask one question and print the answer. Reads stdin too.
+    Ask {
+        prompt: Vec<String>,
+        /// Continue the most recent chat
+        #[arg(short, long)]
+        r#continue: bool,
+        /// high, low or off
+        #[arg(long)]
+        think: Option<String>,
+        /// Attach a file
+        #[arg(short, long)]
+        file: Vec<PathBuf>,
+    },
+    /// Manage model files: list, pull, verify or rm
+    Models {
+        #[arg(default_value = "list")]
+        action: String,
+        /// Profile name, default all for list
+        name: Option<String>,
+    },
+    /// Check the machine, engines, tools and services
+    Doctor,
+    /// Time the engine at full context and save the result in the profile
+    Bench {
+        /// Prompt size; the default fills the window
+        #[arg(long)]
+        tokens: Option<u64>,
+    },
+    /// List chats with their ids
+    Sessions,
+    /// Export a chat. Encrypted with age unless --plain is given.
+    Export {
+        session: String,
+        path: PathBuf,
+        /// Write readable markdown (or JSON for a .json path)
+        #[arg(long)]
+        plain: bool,
+        /// Only the active branch
+        #[arg(long)]
+        branch: bool,
+    },
+    /// Import an exported chat
+    Import { path: PathBuf },
+    /// check or show the settings
+    Config {
+        #[arg(default_value = "show")]
+        action: String,
+    },
+    /// Change the passphrase
+    Passwd,
+    /// Unlock through the desktop keyring from now on
+    Keyring,
+    /// Forget the keys until the next unlock
+    Lock,
+    /// Stop the engine and free its memory
+    Stop,
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(e) = run().await {
+        eprintln!("lostra: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn open(paths: &Paths) -> Result<(Client, tokio::sync::mpsc::UnboundedReceiver<Event>)> {
+    let (client, events) = Client::connect(paths).await?;
+    setup::unlock(&client).await?;
+    Ok((client, events))
+}
+
+async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let paths = Paths::from_env()?;
+    let Some(command) = cli.command else {
+        if !std::io::stdout().is_terminal() {
+            bail!("the chat needs a terminal; use `lostra ask` in scripts");
+        }
+        let (client, events) = Client::connect(&paths).await?;
+        return tui::run(paths, client, events, cli.profile).await;
+    };
+    match command {
+        Cmd::Setup { models, config_only } => setup::setup(&paths, models, config_only).await?,
+        Cmd::Ask { prompt, r#continue, think, file } => ask(&paths, cli.profile, prompt.join(" "), r#continue, think, file).await?,
+        Cmd::Models { action, name } => models(&paths, &action, name.or(cli.profile)).await?,
+        Cmd::Doctor => {
+            if !setup::doctor(&paths).await? {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Bench { tokens } => {
+            let (client, _events) = open(&paths).await?;
+            let name = cli.profile.unwrap_or(Config::load(&paths)?.session.default_profile);
+            setup::bench(&paths, &client, &name, tokens).await?;
+        }
+        Cmd::Sessions => {
+            let (client, _events) = open(&paths).await?;
+            for s in client.get::<Vec<Session>>("sessions", json!({})).await? {
+                println!("{}  {}", s.id, s.title);
+            }
+        }
+        Cmd::Export { session, path, plain, branch } => {
+            let (client, _events) = open(&paths).await?;
+            let path = std::path::absolute(path)?;
+            let json_path = path.extension().is_some_and(|e| e == "json");
+            let (format, passphrase) = match plain {
+                true if !setup::ask_yes("This file will be readable by anyone who gets it. Continue?")? => return Ok(()),
+                true => (if json_path { "json" } else { "markdown" }, String::new()),
+                false => ("age", setup::ask_secret("Passphrase for the file: ")?),
+            };
+            client
+                .call("export", json!({"session": session, "path": path, "format": format, "branch": branch, "passphrase": passphrase}))
+                .await?;
+            println!("{}", path.display());
+        }
+        Cmd::Import { path } => {
+            let (client, _events) = open(&paths).await?;
+            let path = std::path::absolute(path)?;
+            let mut head = [0u8; 18];
+            let sealed = std::fs::File::open(&path)?.read_exact(&mut head).is_ok() && &head == b"age-encryption.org";
+            let passphrase = if sealed { setup::ask_secret("Passphrase of the file: ")? } else { String::new() };
+            let s: Session = client.get("import", json!({"path": path, "passphrase": passphrase})).await?;
+            println!("{}  {}", s.id, s.title);
+        }
+        Cmd::Config { action } => {
+            let cfg = Config::load(&paths)?;
+            for name in Config::profile_names(&paths) {
+                Config::profile(&paths, &name)?;
+            }
+            match action.as_str() {
+                "check" => println!("ok"),
+                "show" => print!("{}", toml::to_string_pretty(&cfg)?),
+                "default" => print!("{DEFAULT_CONFIG}"),
+                _ => bail!("use `config check`, `config show` or `config default`"),
+            }
+        }
+        Cmd::Passwd => {
+            let (client, _events) = open(&paths).await?;
+            let old = setup::ask_secret("Current passphrase or recovery code: ")?;
+            let new = setup::ask_secret("New passphrase: ")?;
+            if new != setup::ask_secret("Again: ")? {
+                bail!("the two passphrases differ");
+            }
+            client.call("vault.passphrase", json!({"old": old, "new": new})).await?;
+            println!("Changed.");
+        }
+        Cmd::Keyring => {
+            let (client, _events) = open(&paths).await?;
+            client.call("vault.keyring", json!({})).await?;
+            println!("Lostra now unlocks with your desktop keyring.");
+        }
+        Cmd::Lock | Cmd::Stop => {
+            let (client, _events) = Client::connect(&paths).await?;
+            client.call(if matches!(command, Cmd::Lock) { "lock" } else { "engine.stop" }, json!({})).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn models(paths: &Paths, action: &str, name: Option<String>) -> Result<()> {
+    let cfg = Config::load(paths)?;
+    let named = || name.clone().context("name a profile, for example `lostra models pull qwen4-dealign`");
+    match action {
+        "list" => {
+            for profile in Config::profile_names(paths).into_iter().filter(|p| name.as_ref().is_none_or(|n| n == p)) {
+                println!("{profile}");
+                for file in setup::needed(&Config::profile(paths, &profile)?) {
+                    match cfg.find_model(file) {
+                        Ok(path) => println!("  {:>6.1} GiB  {}", std::fs::metadata(&path)?.len() as f64 / (1u64 << 30) as f64, path.display()),
+                        Err(_) => println!("  missing     {file}"),
+                    }
+                }
+            }
+        }
+        "pull" => {
+            for d in Config::profile(paths, &named()?)?.download {
+                setup::pull(&cfg, &d).await?;
+            }
+        }
+        "verify" => {
+            let p = Config::profile(paths, &named()?)?;
+            for mut d in p.download.clone() {
+                // Setup may have picked another table than the one in the download list.
+                if d.file.contains("ngram-table") {
+                    d.file = p.ngram_table.clone().unwrap_or(d.file);
+                }
+                setup::verify(&cfg, &d).await?;
+            }
+        }
+        "rm" => {
+            // Only Lostra's own download folder: files elsewhere may belong to other programs.
+            let dir = setup::download_dir(&cfg)?;
+            let p = Config::profile(paths, &named()?)?;
+            for path in setup::needed(&p).into_iter().map(|f| dir.join(f)).filter(|f| f.exists()) {
+                if setup::ask_yes(&format!("Delete {}?", path.display()))? {
+                    std::fs::remove_file(&path)?;
+                }
+            }
+        }
+        _ => bail!("use list, pull, verify or rm"),
+    }
+    Ok(())
+}
+
+async fn ask(paths: &Paths, profile: Option<String>, mut prompt: String, resume: bool, think: Option<String>, files: Vec<PathBuf>) -> Result<()> {
+    if !std::io::stdin().is_terminal() {
+        let mut piped = String::new();
+        std::io::stdin().read_to_string(&mut piped)?;
+        if !piped.trim().is_empty() {
+            prompt = format!("{prompt}\n\n{piped}");
+        }
+    }
+    if prompt.trim().is_empty() && files.is_empty() {
+        bail!("nothing to ask");
+    }
+    let (client, mut events) = open(paths).await?;
+    let latest = if resume { client.get::<Vec<Session>>("sessions", json!({})).await?.into_iter().max_by_key(|s| s.updated) } else { None };
+    let session = match latest {
+        Some(s) => s.id,
+        None => client.get::<Session>("session.create", json!({"profile": profile})).await?.id,
+    };
+    if let Some(think) = think {
+        client.call("session.update", json!({"session": session, "think": think})).await?;
+    }
+    let mut parts: Vec<Part> = Vec::new();
+    for file in files {
+        let path = std::path::absolute(&file)?;
+        let v = client.call("attach", json!({"session": session, "path": path})).await?;
+        if let Some(pages) = v["choose_pages"].as_u64() {
+            bail!("{} has {pages} pages; attach it in the chat, where you can pick pages", file.display());
+        }
+        parts.extend(serde_json::from_value::<Vec<Part>>(v["parts"].clone())?);
+    }
+    client.call("send", json!({"session": session, "text": prompt, "parts": parts})).await?;
+    let mut out = std::io::stdout();
+    while let Some(e) = events.recv().await {
+        match e {
+            Event::Text { session: s, text } if s == session => {
+                write!(out, "{text}")?;
+                out.flush()?;
+            }
+            Event::Message { session: s, data } if s == session => note_tools(&data),
+            Event::Approval { data } if data.session == session => {
+                let allow = std::io::stdin().is_terminal() && {
+                    eprintln!("\n{}:\n{}", data.tool, data.preview);
+                    setup::ask_yes("Allow?")?
+                };
+                client.call("approve", json!({"id": data.id, "allow": allow})).await?;
+            }
+            Event::TurnEnd { session: s, error } if s == session => {
+                println!();
+                return error.map_or(Ok(()), |e| bail!("{e}"));
+            }
+            _ => {}
+        }
+    }
+    bail!("lostrad closed the connection")
+}
+
+fn note_tools(m: &Message) {
+    for part in &m.parts {
+        match part {
+            Part::ToolCall { name, args, .. } => eprintln!("[{name} {}]", lostra::context::clip(args, 200)),
+            Part::ToolResult { name, ok: false, text, .. } => eprintln!("[{name} failed: {}]", lostra::context::clip(text, 200)),
+            _ => {}
+        }
+    }
+}

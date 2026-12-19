@@ -1,0 +1,568 @@
+//! Sessions as message trees in one SQLCipher database, media as separately encrypted files.
+use crate::config::private_dir;
+use crate::vault::{Key, decrypt_blob, encrypt_blob, keyed_id};
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Assistant,
+    Tool,
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Part {
+    Text { text: String },
+    Reasoning { text: String, secs: f32 },
+    Image { blob: String, name: String, w: u32, h: u32 },
+    Document { name: String, text: String },
+    ToolCall { id: String, name: String, args: String },
+    ToolResult { id: String, name: String, text: String, ok: bool, handle: Option<String> },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Stats {
+    pub prompt_tokens: u64,
+    pub output_tokens: u64,
+    pub tps: f64,
+    pub secs: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: String,
+    pub session: String,
+    pub parent: Option<String>,
+    pub role: Role,
+    pub parts: Vec<Part>,
+    pub tokens: usize,
+    pub model: String,
+    pub stats: Option<Stats>,
+    pub created: i64,
+    pub pinned: bool,
+}
+
+impl Message {
+    pub fn new(session: &str, parent: Option<String>, role: Role, parts: Vec<Part>) -> Self {
+        Self {
+            id: new_id(),
+            session: session.into(),
+            parent,
+            role,
+            parts,
+            tokens: 0,
+            model: String::new(),
+            stats: None,
+            created: now(),
+            pinned: false,
+        }
+    }
+    /// The visible text: no reasoning, no tool arguments.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for part in &self.parts {
+            if let Part::Text { text } | Part::Document { text, .. } | Part::ToolResult { text, .. } = part {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(text);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+    pub profile: String,
+    pub created: i64,
+    pub updated: i64,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub archived: bool,
+    pub leaf: Option<String>,
+    pub draft: String,
+    /// "high", "low" or "off"
+    pub think: String,
+    pub auto_compact: bool,
+    pub ctx_tokens: usize,
+    pub notes: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlobInfo {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub size: usize,
+    pub caption: String,
+}
+
+/// `cut`: older tool output and images are stubbed up to `upto`. `summary`: a summary replaces them.
+/// `draft`: a summary written ahead of time and not in use yet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Compaction {
+    pub id: String,
+    pub session: String,
+    pub kind: String,
+    pub upto: String,
+    pub summary: String,
+    pub turns: usize,
+    pub saved: usize,
+    pub created: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Hit {
+    pub session: String,
+    pub title: String,
+    pub message: String,
+    pub snippet: String,
+}
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+pub fn new_id() -> String {
+    uuid::Uuid::now_v7().simple().to_string()
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, title TEXT NOT NULL, profile TEXT NOT NULL, created INTEGER NOT NULL,
+  updated INTEGER NOT NULL, tags TEXT NOT NULL DEFAULT '[]', pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+  leaf TEXT, draft TEXT NOT NULL DEFAULT '', think TEXT NOT NULL DEFAULT 'high', auto_compact INTEGER NOT NULL DEFAULT 1,
+  ctx_tokens INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
+  session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, parent TEXT, role TEXT NOT NULL, parts TEXT NOT NULL,
+  tokens INTEGER NOT NULL, model TEXT NOT NULL, stats TEXT, created INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS messages_session ON messages(session);
+CREATE TABLE IF NOT EXISTS blobs(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, caption TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS blobs_session ON blobs(session);
+CREATE TABLE IF NOT EXISTS compactions(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL, upto TEXT NOT NULL, summary TEXT NOT NULL, turns INTEGER NOT NULL, saved INTEGER NOT NULL, created INTEGER NOT NULL);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, message UNINDEXED, session UNINDEXED);
+PRAGMA user_version = 1;";
+
+pub struct Store {
+    db: Connection,
+    blobs: PathBuf,
+    blob_key: Key,
+    id_key: Key,
+}
+
+fn json<T: serde::de::DeserializeOwned>(text: String) -> rusqlite::Result<T> {
+    serde_json::from_str(&text).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
+}
+
+fn message(row: &Row) -> rusqlite::Result<Message> {
+    let role: String = row.get("role")?;
+    Ok(Message {
+        id: row.get("id")?,
+        session: row.get("session")?,
+        parent: row.get("parent")?,
+        role: json(format!("\"{role}\""))?,
+        parts: json(row.get("parts")?)?,
+        tokens: row.get::<_, i64>("tokens")? as usize,
+        model: row.get("model")?,
+        stats: row.get::<_, Option<String>>("stats")?.map(json).transpose()?,
+        created: row.get("created")?,
+        pinned: row.get("pinned")?,
+    })
+}
+
+fn session(row: &Row) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: row.get("id")?,
+        title: row.get("title")?,
+        profile: row.get("profile")?,
+        created: row.get("created")?,
+        updated: row.get("updated")?,
+        tags: json(row.get("tags")?)?,
+        pinned: row.get("pinned")?,
+        archived: row.get("archived")?,
+        leaf: row.get("leaf")?,
+        draft: row.get("draft")?,
+        think: row.get("think")?,
+        auto_compact: row.get("auto_compact")?,
+        ctx_tokens: row.get::<_, i64>("ctx_tokens")? as usize,
+        notes: row.get("notes")?,
+    })
+}
+
+impl Store {
+    pub fn open(data: &Path, master: &Key) -> Result<Self> {
+        private_dir(data)?;
+        let blobs = data.join("blobs");
+        private_dir(&blobs)?;
+        let db = Connection::open(data.join("store.db"))?;
+        let key = master.derive("db");
+        let hex = Zeroizing::new(key.bytes().iter().map(|b| format!("{b:02x}")).collect::<String>());
+        db.execute_batch(&Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", hex.as_str())))?;
+        let cipher: Option<String> = db.query_row("PRAGMA cipher_version", [], |r| r.get(0)).optional()?;
+        if cipher.is_none_or(|v| v.is_empty()) {
+            bail!("this build has no SQLCipher; refusing to write an unencrypted store");
+        }
+        db.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).context("the store does not open with this key")?;
+        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA secure_delete = ON;")?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > 1 {
+            bail!("the store was written by a newer Lostra");
+        }
+        db.execute_batch(SCHEMA)?;
+        Ok(Self { db, blobs, blob_key: master.derive("blob"), id_key: master.derive("id") })
+    }
+
+    // Sessions
+
+    pub fn create_session(&self, profile: &str, think: &str, auto_compact: bool) -> Result<Session> {
+        let s = Session {
+            id: new_id(),
+            title: "New chat".into(),
+            profile: profile.into(),
+            created: now(),
+            updated: now(),
+            think: think.into(),
+            auto_compact,
+            ..Default::default()
+        };
+        self.save_session(&s)?;
+        Ok(s)
+    }
+
+    pub fn save_session(&self, s: &Session) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO sessions(id,title,profile,created,updated,tags,pinned,archived,leaf,draft,think,auto_compact,ctx_tokens,notes)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+             ON CONFLICT(id) DO UPDATE SET title=?2,profile=?3,updated=?5,tags=?6,pinned=?7,archived=?8,leaf=?9,draft=?10,think=?11,
+             auto_compact=?12,ctx_tokens=?13,notes=?14",
+            params![
+                s.id, s.title, s.profile, s.created, s.updated, serde_json::to_string(&s.tags)?, s.pinned, s.archived, s.leaf,
+                s.draft, s.think, s.auto_compact, s.ctx_tokens as i64, s.notes
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Change a session through a closure, so callers never write back a stale copy.
+    pub fn update_session(&self, id: &str, change: impl FnOnce(&mut Session)) -> Result<Session> {
+        let mut s = self.session(id)?;
+        change(&mut s);
+        self.save_session(&s)?;
+        Ok(s)
+    }
+
+    pub fn session(&self, id: &str) -> Result<Session> {
+        self.db.query_row("SELECT * FROM sessions WHERE id=?1", [id], session).optional()?.context("no such session")
+    }
+
+    pub fn sessions(&self) -> Result<Vec<Session>> {
+        let mut q = self.db.prepare("SELECT * FROM sessions ORDER BY pinned DESC, updated DESC, id DESC")?;
+        Ok(q.query_map([], session)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn delete_session(&self, id: &str) -> Result<()> {
+        let files: Vec<String> =
+            self.db.prepare("SELECT id FROM blobs WHERE session=?1")?.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM messages_fts WHERE session=?1", [id])?;
+        tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+        tx.commit()?;
+        for file in files {
+            let _ = std::fs::remove_file(self.blobs.join(file));
+        }
+        Ok(())
+    }
+
+    // Messages
+
+    /// Store a message and make it the session's active leaf.
+    pub fn add_message(&self, m: &Message) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        self.insert_message(m)?;
+        tx.execute("UPDATE sessions SET leaf=?2, updated=?3 WHERE id=?1", params![m.session, m.id, now()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_message(&self, m: &Message) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO messages(id,session,parent,role,parts,tokens,model,stats,created,pinned) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                m.id, m.session, m.parent, m.role.name(), serde_json::to_string(&m.parts)?, m.tokens as i64, m.model,
+                m.stats.as_ref().map(serde_json::to_string).transpose()?, m.created, m.pinned
+            ],
+        )?;
+        self.db.execute("INSERT INTO messages_fts(text,message,session) VALUES(?1,?2,?3)", params![m.text(), m.id, m.session])?;
+        Ok(())
+    }
+
+    pub fn message(&self, id: &str) -> Result<Message> {
+        self.db.query_row("SELECT * FROM messages WHERE id=?1", [id], message).optional()?.context("no such message")
+    }
+
+    pub fn set_tokens(&self, id: &str, tokens: usize) -> Result<()> {
+        self.db.execute("UPDATE messages SET tokens=?2 WHERE id=?1", params![id, tokens as i64])?;
+        Ok(())
+    }
+
+    pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        self.db.execute("UPDATE messages SET pinned=?2 WHERE id=?1", params![id, pinned])?;
+        Ok(())
+    }
+
+    /// Every message of a session, oldest first.
+    pub fn tree(&self, session: &str) -> Result<Vec<Message>> {
+        let mut q = self.db.prepare("SELECT * FROM messages WHERE session=?1 ORDER BY seq")?;
+        Ok(q.query_map([session], message)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The branch that ends at `leaf`, oldest first.
+    pub fn path(&self, session: &str, leaf: Option<&str>) -> Result<Vec<Message>> {
+        let mut q = self.db.prepare(
+            "WITH RECURSIVE up(id, parent, depth) AS (
+               SELECT id, parent, 0 FROM messages WHERE id=?2 AND session=?1
+               UNION ALL SELECT m.id, m.parent, up.depth+1 FROM messages m JOIN up ON m.id=up.parent)
+             SELECT messages.* FROM up JOIN messages ON messages.id=up.id ORDER BY up.depth DESC",
+        )?;
+        Ok(q.query_map(params![session, leaf], message)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Follow the newest child down from a message, so stepping to a sibling shows its latest continuation.
+    pub fn newest_leaf(&self, session: &str, from: &str) -> Result<String> {
+        let mut newest: HashMap<String, String> = HashMap::new();
+        for m in self.tree(session)? {
+            if let Some(parent) = m.parent {
+                newest.insert(parent, m.id);
+            }
+        }
+        let mut id = from.to_string();
+        while let Some(next) = newest.get(&id) {
+            id = next.clone();
+        }
+        Ok(id)
+    }
+
+    pub fn search(&self, query: &str, session: Option<&str>, limit: usize) -> Result<Vec<Hit>> {
+        let terms: Vec<String> = query.split_whitespace().map(|t| format!("\"{}\"*", t.replace('"', "\"\""))).collect();
+        if terms.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut q = self.db.prepare(
+            "SELECT f.session, s.title, f.message, snippet(messages_fts, 0, '', '', ' … ', 16) FROM messages_fts f
+             JOIN sessions s ON s.id=f.session WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR f.session=?2) ORDER BY rank LIMIT ?3",
+        )?;
+        let rows = q.query_map(params![terms.join(" "), session, limit as i64], |r| {
+            Ok(Hit { session: r.get(0)?, title: r.get(1)?, message: r.get(2)?, snippet: r.get(3)? })
+        })?;
+        let mut hits: Vec<Hit> = rows.collect::<rusqlite::Result<_>>()?;
+        if session.is_none() {
+            let needle = query.to_lowercase();
+            for s in self.sessions()?.into_iter().filter(|s| s.title.to_lowercase().contains(&needle)) {
+                if let Some(leaf) = s.leaf {
+                    hits.insert(0, Hit { session: s.id, snippet: s.title.clone(), title: s.title, message: leaf });
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    // Blobs
+
+    pub fn put_blob(&self, session: &str, kind: &str, name: &str, data: &[u8]) -> Result<String> {
+        let id = keyed_id(&self.id_key, &[session.as_bytes(), data]);
+        let path = self.blobs.join(&id);
+        if !path.exists() {
+            crate::config::write_private(&path, &encrypt_blob(&self.blob_key, &id, data)?)?;
+        }
+        self.db.execute(
+            "INSERT INTO blobs(id,session,kind,name,size) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",
+            params![id, session, kind, name, data.len() as i64],
+        )?;
+        Ok(id)
+    }
+
+    pub fn blob(&self, id: &str) -> Result<Vec<u8>> {
+        let info = self.blob_info(id)?;
+        decrypt_blob(&self.blob_key, &info.id, &std::fs::read(self.blobs.join(&info.id))?)
+    }
+
+    pub fn blob_info(&self, id: &str) -> Result<BlobInfo> {
+        self.db
+            .query_row("SELECT id,kind,name,size,caption FROM blobs WHERE id=?1", [id], |r| {
+                Ok(BlobInfo { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, size: r.get::<_, i64>(3)? as usize, caption: r.get(4)? })
+            })
+            .optional()?
+            .context("no such blob")
+    }
+
+    pub fn blob_in_session(&self, id: &str, session: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT 1 FROM blobs WHERE id=?1 AND session=?2", [id, session], |_| Ok(())).optional()?.is_some())
+    }
+
+    pub fn set_caption(&self, id: &str, caption: &str) -> Result<()> {
+        self.db.execute("UPDATE blobs SET caption=?2 WHERE id=?1", [id, caption])?;
+        Ok(())
+    }
+
+    pub fn uncaptioned(&self, session: &str) -> Result<Vec<BlobInfo>> {
+        let mut q = self.db.prepare("SELECT id FROM blobs WHERE session=?1 AND kind='image' AND caption='' LIMIT 8")?;
+        let ids: Vec<String> = q.query_map([session], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        ids.iter().map(|id| self.blob_info(id)).collect()
+    }
+
+    // Compactions
+
+    pub fn add_compaction(&self, c: &Compaction) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        if c.kind == "draft" {
+            tx.execute("DELETE FROM compactions WHERE session=?1 AND kind='draft'", [&c.session])?;
+        }
+        tx.execute(
+            "INSERT INTO compactions(id,session,kind,upto,summary,turns,saved,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![c.id, c.session, c.kind, c.upto, c.summary, c.turns as i64, c.saved as i64, c.created],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Oldest first.
+    pub fn compactions(&self, session: &str) -> Result<Vec<Compaction>> {
+        let mut q = self.db.prepare("SELECT * FROM compactions WHERE session=?1 ORDER BY created, id")?;
+        let rows = q.query_map([session], |r| {
+            Ok(Compaction {
+                id: r.get("id")?,
+                session: r.get("session")?,
+                kind: r.get("kind")?,
+                upto: r.get("upto")?,
+                summary: r.get("summary")?,
+                turns: r.get::<_, i64>("turns")? as usize,
+                saved: r.get::<_, i64>("saved")? as usize,
+                created: r.get("created")?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Import a whole session under fresh ids. `blobs` maps old blob ids to (info, bytes).
+    pub fn import(
+        &self,
+        mut s: Session,
+        messages: Vec<Message>,
+        compactions: Vec<Compaction>,
+        blobs: Vec<(BlobInfo, Vec<u8>)>,
+    ) -> Result<Session> {
+        let mut ids: HashMap<String, String> = HashMap::new();
+        for m in &messages {
+            ids.insert(m.id.clone(), new_id());
+        }
+        let map = |ids: &HashMap<String, String>, id: &str| ids.get(id).cloned().context("the bundle refers to a missing item");
+        s.id = new_id();
+        let leaf = s.leaf.take();
+        let tx = self.db.unchecked_transaction()?;
+        self.save_session(&s)?;
+        for (info, data) in blobs {
+            let id = self.put_blob(&s.id, &info.kind, &info.name, &data)?;
+            self.set_caption(&id, &info.caption)?;
+            ids.insert(info.id, id);
+        }
+        for mut m in messages {
+            m.id = map(&ids, &m.id)?;
+            m.session = s.id.clone();
+            m.parent = m.parent.map(|p| map(&ids, &p)).transpose()?;
+            for part in &mut m.parts {
+                match part {
+                    Part::Image { blob, .. } => *blob = map(&ids, blob)?,
+                    Part::ToolResult { handle: Some(h), .. } => *h = map(&ids, h)?,
+                    _ => {}
+                }
+            }
+            self.insert_message(&m)?;
+        }
+        for mut c in compactions {
+            (c.id, c.session, c.upto) = (new_id(), s.id.clone(), map(&ids, &c.upto)?);
+            self.db.execute(
+                "INSERT INTO compactions(id,session,kind,upto,summary,turns,saved,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![c.id, c.session, c.kind, c.upto, c.summary, c.turns as i64, c.saved as i64, c.created],
+            )?;
+        }
+        s.leaf = leaf.map(|l| map(&ids, &l)).transpose()?;
+        self.save_session(&s)?;
+        tx.commit()?;
+        Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(s: &Session, parent: Option<String>, role: Role, t: &str) -> Message {
+        Message::new(&s.id, parent, role, vec![Part::Text { text: t.into() }])
+    }
+
+    #[test]
+    fn nothing_readable_on_disk_and_wrong_key_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Key::random();
+        let store = Store::open(dir.path(), &key).unwrap();
+        let s = store.create_session("p", "high", true).unwrap();
+        store.add_message(&text(&s, None, Role::User, "PLAINTEXTNEEDLE")).unwrap();
+        let blob = store.put_blob(&s.id, "image", "a.png", b"PLAINTEXTNEEDLE blob").unwrap();
+        assert_eq!(store.blob(&blob).unwrap(), b"PLAINTEXTNEEDLE blob");
+        for entry in std::fs::read_dir(dir.path()).unwrap().chain(std::fs::read_dir(dir.path().join("blobs")).unwrap()) {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let raw = std::fs::read(&path).unwrap();
+                assert!(!raw.windows(15).any(|w| w == b"PLAINTEXTNEEDLE"), "{path:?} leaks text");
+                assert!(!raw.starts_with(b"SQLite format 3"), "{path:?} is not encrypted");
+            }
+        }
+        drop(store);
+        assert!(Store::open(dir.path(), &Key::random()).is_err());
+        assert_eq!(Store::open(dir.path(), &key).unwrap().sessions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn branches_search_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), &Key::random()).unwrap();
+        let s = store.create_session("p", "high", true).unwrap();
+        let q = text(&s, None, Role::User, "what is a zebra");
+        let a1 = text(&s, Some(q.id.clone()), Role::Assistant, "an animal");
+        let a2 = text(&s, Some(q.id.clone()), Role::Assistant, "a striped animal");
+        let next = text(&s, Some(a1.id.clone()), Role::User, "thanks");
+        for m in [&q, &a1, &a2, &next] {
+            store.add_message(m).unwrap();
+        }
+        let path = store.path(&s.id, Some(&next.id)).unwrap();
+        assert_eq!(path.iter().map(|m| &m.id).collect::<Vec<_>>(), [&q.id, &a1.id, &next.id]);
+        assert_eq!(store.newest_leaf(&s.id, &a1.id).unwrap(), next.id);
+        assert_eq!(store.search("stri", None, 5).unwrap()[0].message, a2.id);
+        assert!(store.search("\" OR (", None, 5).is_ok(), "query syntax must not reach FTS5");
+        let blob = store.put_blob(&s.id, "image", "a", b"x").unwrap();
+        store.delete_session(&s.id).unwrap();
+        assert!(store.search("zebra", None, 5).unwrap().is_empty());
+        assert!(!dir.path().join("blobs").join(blob).exists());
+        assert!(store.tree(&s.id).unwrap().is_empty());
+    }
+}
