@@ -1,0 +1,17 @@
+[Unit]
+Description=Lostra daemon: keys, chats, tools and engines
+Requires=lostrad.socket
+After=lostrad.socket
+
+[Service]
+ExecStart=/usr/bin/lostrad
+Restart=on-failure
+RestartSec=2
+# Experts are pinned in RAM; the hard limit of the user manager still applies (see lostra doctor).
+LimitMEMLOCK=infinity
+LimitCORE=0
+NoNewPrivileges=yes
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

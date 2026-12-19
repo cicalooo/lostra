@@ -1,0 +1,32 @@
+# Maintainer: cicalooo
+pkgname=lostra-unbiasedstrata
+_commit=84445bc744e9b513debde956de1e2bc61546efed
+pkgver=20261219
+pkgrel=1
+pkgdesc='UnbiasedStrata engine pinned for Lostra, built for the RTX 30 series'
+arch=(x86_64)
+url=https://github.com/robertkarl/UnbiasedStrata
+license=(MIT)
+depends=(cuda gcc-libs)
+makedepends=(git cmake)
+options=(!lto !debug)
+source=("UnbiasedStrata::git+$url.git#commit=$_commit")
+sha256sums=(SKIP)
+
+prepare() {
+  cd UnbiasedStrata
+  git submodule update --init
+}
+
+build() {
+  cd UnbiasedStrata
+  export PATH="/opt/cuda/bin:$PATH"
+  make build CUDA_ARCHS=86 JOBS="$(nproc)"
+}
+
+package() {
+  cd UnbiasedStrata
+  # The front end looks for its engines and library next to itself.
+  install -Dm755 -t "$pkgdir/usr/lib/lostra/engines/unbiased-strata" build/bin/*
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE
+}

@@ -1,0 +1,12 @@
+[Unit]
+Description=Firecrawl Local for Lostra, on 127.0.0.1 only
+
+[Service]
+ExecStart=/usr/lib/lostra/helpers/firecrawl-local serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+MemoryMax=4G
+
+[Install]
+WantedBy=default.target

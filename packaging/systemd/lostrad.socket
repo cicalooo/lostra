@@ -1,0 +1,10 @@
+[Unit]
+Description=Lostra daemon socket
+
+[Socket]
+ListenStream=%t/lostra/lostrad.sock
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target

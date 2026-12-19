@@ -1,0 +1,14 @@
+use_default_settings: true
+general:
+  instance_name: Lostra search
+server:
+  bind_address: 127.0.0.1
+  port: 8888
+  limiter: false
+  image_proxy: false
+search:
+  # Lostra reads JSON; SearXNG answers 403 without this.
+  formats: [html, json]
+  safe_search: 0
+outgoing:
+  request_timeout: 6

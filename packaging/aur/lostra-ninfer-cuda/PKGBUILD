@@ -1,0 +1,29 @@
+# Maintainer: cicalooo
+pkgname=lostra-ninfer-cuda
+pkgver=2026.12.18.13
+_tag=2026-12-18.13
+pkgrel=1
+pkgdesc='NInfer-all engine pinned for Lostra, built for the RTX 30 series'
+arch=(x86_64)
+url=https://github.com/iamwavecut/ninfer-all
+license=(Apache-2.0)
+depends=('cuda>=12.8' gcc-libs)
+makedepends=(git cmake ninja nasm meson pkgconf curl)
+options=(!lto !debug)
+source=("ninfer-all::git+$url.git#tag=$_tag")
+sha256sums=(SKIP)
+
+build() {
+  cd ninfer-all
+  export PATH="/opt/cuda/bin:$PATH"
+  scripts/fetch-media-sources.sh
+  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 \
+    -DNINFER_BUILD_APPS=ON -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=OFF
+  cmake --build build --target ninfer-serve ninfer-calibrate
+}
+
+package() {
+  cd ninfer-all
+  install -Dm755 -t "$pkgdir/usr/lib/lostra/engines/ninfer" build/apps/ninfer-{serve,calibrate}
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE
+}

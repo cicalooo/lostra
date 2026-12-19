@@ -1,0 +1,51 @@
+# Maintainer: cicalooo
+pkgname=lostra
+pkgver=2.0.0
+pkgrel=1
+pkgdesc='Encrypted terminal chat for local LLMs'
+arch=(x86_64)
+url=https://github.com/cicalooo/lostra
+license=(Apache-2.0)
+depends=(gcc-libs openssl bubblewrap)
+makedepends=(cargo git)
+optdepends=('lostra-ninfer-cuda: pinned NInfer-all engine (default profile)'
+            'lostra-llama-cuda: pinned llama-server for GGUF models'
+            'lostra-unbiasedstrata: pinned UnbiasedStrata engine'
+            'lostra-search: local web search'
+            'lostra-firecrawl: local page scraping'
+            'ffmpeg: video input'
+            'poppler: PDF input'
+            'imagemagick: HEIC and SVG images'
+            'wl-clipboard: clipboard on Wayland'
+            'xclip: clipboard on X11'
+            'libsecret: unlock through the desktop keyring'
+            'whisper.cpp: transcripts of video audio')
+# LOSTRA_SRC builds a local checkout, for example git+file:///path/to/lostra#branch=main
+source=("lostra::${LOSTRA_SRC:-git+$url.git#tag=v$pkgver}")
+sha256sums=(SKIP)
+
+prepare() {
+  cd lostra
+  cargo fetch --locked
+}
+
+build() {
+  cd lostra
+  # makepkg's LTO flags break linking of the bundled SQLCipher objects.
+  CFLAGS+=' -fno-lto' cargo build --frozen --release
+}
+
+check() {
+  cd lostra
+  CFLAGS+=' -fno-lto' cargo test --frozen --release
+}
+
+package() {
+  cd lostra
+  install -Dm755 -t "$pkgdir/usr/bin" target/release/{lostra,lostrad}
+  install -Dm644 -t "$pkgdir/usr/lib/systemd/user" packaging/systemd/lostrad.{socket,service}
+  install -Dm644 -t "$pkgdir/usr/share/lostra" share/config.toml
+  install -Dm644 -t "$pkgdir/usr/share/lostra/profiles" share/profiles/*
+  install -Dm644 -t "$pkgdir/usr/share/lostra/themes" share/themes/*
+  install -Dm644 -t "$pkgdir/usr/share/doc/lostra" README.md
+}

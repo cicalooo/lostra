@@ -1,0 +1,29 @@
+# Maintainer: cicalooo
+pkgname=lostra-search
+_commit=d370bd309721f54f4548c93c13fc2161153c4634
+pkgver=20261219
+pkgrel=1
+pkgdesc='SearXNG for Lostra: local web search on 127.0.0.1'
+arch=(x86_64)
+url=https://github.com/searxng/searxng
+license=(AGPL-3.0-or-later)
+depends=(python)
+makedepends=(git uv)
+options=(!strip !debug)
+source=("searxng::git+$url.git#commit=$_commit" searxng-settings.yml lostra-searxng.service)
+sha256sums=(SKIP
+            c0cb7979ced6f5a703d60d6760c42d8000a2a960fae773536f9f3837d49d233d
+            490b80d1f07b6fed6feea4e274a632ace6e65dfba1358f72742868ce5ee9150c)
+
+package() {
+  local dir="$pkgdir/usr/lib/lostra/helpers/searxng"
+  install -d "$dir"
+  uv venv --quiet --python /usr/bin/python --relocatable "$dir/venv"
+  uv pip install --quiet --python "$dir/venv/bin/python" --link-mode copy -r searxng/requirements.txt
+  # SearXNG imports itself in setup.py, so copy the package instead of building a wheel.
+  cp -r searxng/searx "$dir"/venv/lib/python3*/site-packages/
+  "$dir/venv/bin/python" -m compileall -q -s "$pkgdir" "$dir/venv" || true
+  install -Dm644 searxng-settings.yml "$dir/settings.yml"
+  install -Dm644 -t "$pkgdir/usr/lib/systemd/user" lostra-searxng.service
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" searxng/LICENSE
+}

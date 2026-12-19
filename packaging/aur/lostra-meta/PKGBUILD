@@ -1,0 +1,10 @@
+# Maintainer: cicalooo
+pkgname=lostra-meta
+pkgver=2.0.0
+pkgrel=1
+pkgdesc='Lostra with every engine and web helper'
+arch=(any)
+url=https://github.com/cicalooo/lostra
+license=(Apache-2.0)
+depends=(lostra lostra-ninfer-cuda lostra-llama-cuda lostra-unbiasedstrata lostra-search lostra-firecrawl
+         ffmpeg poppler imagemagick wl-clipboard libsecret)
