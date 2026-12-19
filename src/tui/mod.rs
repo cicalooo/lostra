@@ -176,6 +176,8 @@ struct App {
     effects: Vec<Effect>,
     last_key: (Option<&'static str>, Instant),
     open_editor: Option<bool>,
+    /// The chat to go back to after unlocking.
+    resume: Option<String>,
     quit: bool,
 }
 
@@ -277,6 +279,7 @@ impl App {
             effects: vec![],
             last_key: (None, Instant::now()),
             open_editor: None,
+            resume: None,
             quit: false,
         })
     }
@@ -342,7 +345,7 @@ impl App {
         if status["unlocked"] == json!(true) || self.client.call("unlock", json!({})).await.is_ok() {
             self.gate = None;
             self.sessions = self.client.get("sessions", json!({})).await?;
-            if let Some(id) = self.session_id() {
+            if let Some(id) = self.session_id().or(self.resume.take()).filter(|id| self.sessions.iter().any(|s| s.id == *id)) {
                 self.open(&id, None).await?;
             }
         } else {
@@ -353,6 +356,7 @@ impl App {
 
     /// Drop everything readable from memory and show the passphrase screen.
     fn lock_screen(&mut self, create: bool) {
+        self.resume = self.session_id().or(self.resume.take());
         self.view = None;
         self.sessions.clear();
         self.cache.clear();

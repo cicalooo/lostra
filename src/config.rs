@@ -279,22 +279,24 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Set one dotted key in the user's file, keeping everything else in it.
+    /// Set one dotted key in the user's file, keeping the rest of it, comments included.
     pub fn set(paths: &Paths, file: &str, dotted: &[&str], value: Value) -> Result<()> {
         let path = paths.config.join(file);
-        let mut root = read_table(&path)?;
+        let text = if path.exists() { std::fs::read_to_string(&path)? } else { String::new() };
+        let mut root: toml_edit::DocumentMut = text.parse().with_context(|| format!("parse {}", path.display()))?;
         let (last, parents) = dotted.split_last().context("empty key")?;
-        let mut table = &mut root;
+        let mut table = root.as_table_mut();
         for part in parents {
             table = table
-                .entry(*part)
-                .or_insert_with(|| Value::Table(Table::new()))
+                .entry(part)
+                .or_insert_with(toml_edit::table)
                 .as_table_mut()
                 .with_context(|| format!("{part} is not a table"))?;
         }
-        table.insert((*last).into(), value);
+        let value: toml_edit::Value = value.to_string().parse()?;
+        table.insert(last, toml_edit::value(value));
         std::fs::create_dir_all(path.parent().context("no parent")?)?;
-        write_private(&path, toml::to_string_pretty(&root)?.as_bytes())
+        write_private(&path, root.to_string().as_bytes())
     }
 
     pub fn profile_names(paths: &Paths) -> Vec<String> {
@@ -360,6 +362,12 @@ mod tests {
         assert_eq!(Config::load(&p).unwrap().tools.max_rounds, 25);
         Config::set(&p, "config.toml", &["tools", "max_rounds"], Value::Integer(3)).unwrap();
         Config::set(&p, "config.toml", &["tools", "permissions", "shell"], Value::String("deny".into())).unwrap();
+        std::fs::write(p.config.join("config.toml"), format!("# mine\n{}", std::fs::read_to_string(p.config.join("config.toml")).unwrap())).unwrap();
+        Config::set(&p, "config.toml", &["ui", "theme"], Value::String("ember".into())).unwrap();
+        assert!(std::fs::read_to_string(p.config.join("config.toml")).unwrap().starts_with("# mine\n"), "comments survive");
+        let measured = Value::try_from(Measured { prompt_tokens: 9, prefill_tps: 1.0, decode_tps: 2.5, vram_peak_mib: 3 }).unwrap();
+        Config::set(&p, "profiles/qwen4-dealign.toml", &["measured"], measured).unwrap();
+        assert_eq!(Config::profile(&p, "qwen4-dealign").unwrap().measured.unwrap().decode_tps, 2.5);
         let c = Config::load(&p).unwrap();
         assert_eq!((c.tools.max_rounds, c.permission("shell")), (3, Permission::Deny));
         assert_eq!(c.permission("web_search"), Permission::Allow);

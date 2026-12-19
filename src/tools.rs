@@ -367,14 +367,11 @@ fn file_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
         "write_file" | "edit_file" => {
             let (path, old, new) = new_content(cfg, name, args)?;
             std::fs::create_dir_all(path.parent().context("no parent folder")?)?;
-            if path.exists() {
-                // Keeps the file's own mode and links.
-                std::fs::write(&path, &new)?;
-            } else {
-                write_private(&path, new.as_bytes())?;
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
-            }
+            // Written beside the old file and swapped in, so a full disk cannot leave it half written.
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).map_or(std::fs::Permissions::from_mode(0o644), |m| m.permissions());
+            write_private(&path, new.as_bytes())?;
+            std::fs::set_permissions(&path, mode)?;
             Ok(format!("Wrote {} ({} lines).\n{}", path.display(), new.lines().count(), clip(&diff(&old, &new), 1500)))
         }
         "session_search" => {
@@ -515,10 +512,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = ctx(dir.path());
         assert!(run(&c, "write_file", &json!({"path": "a/b.txt", "content": "one\ntwo\n"})).await.ok);
+        use std::os::unix::fs::PermissionsExt;
+        let file = dir.path().join("root/a/b.txt");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
         let edit = json!({"path": "a/b.txt", "old_string": "two", "new_string": "2"});
         assert!(preview(&c.cfg, "edit_file", &edit).unwrap().contains("-two\n+2\n"));
         assert!(run(&c, "edit_file", &edit).await.ok);
         assert!(!run(&c, "edit_file", &edit).await.ok, "old text is gone");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755, "edits keep the mode");
         assert!(run(&c, "read_file", &json!({"path": "a/b.txt"})).await.text.contains("2 2"));
         let stub = run(&c, "write_file", &json!({"path": "a/b.txt", "content": format!("{CUT} old result]")})).await;
         assert!(!stub.ok && stub.text.contains("placeholder"));

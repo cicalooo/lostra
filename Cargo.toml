@@ -49,6 +49,7 @@ tachyonfx = "0.25.3"
 tokio = { version = "1.54.2", features = ["full"] }
 tokio-util = "0.7.20"
 toml = "1.2.3"
+toml_edit = "0.25.22"
 unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
 uuid = { version = "1.29.3", features = ["v7"] }

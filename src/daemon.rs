@@ -70,6 +70,8 @@ pub async fn serve(paths: Paths) -> Result<()> {
     let _ = std::fs::remove_dir_all(paths.runtime.join("frames"));
     let listener = match std::env::var("LISTEN_PID") {
         Ok(pid) if pid == std::process::id().to_string() => {
+            // systemd hands the socket over without close-on-exec; engines and tools must not inherit it.
+            unsafe { libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) };
             let l = unsafe { std::os::unix::net::UnixListener::from_raw_fd(3) };
             l.set_nonblocking(true)?;
             UnixListener::from_std(l)?
@@ -103,7 +105,10 @@ pub async fn serve(paths: Paths) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(20)).await;
             let minutes = Config::load(&idle.paths).map_or(30, |c| c.security.idle_lock_minutes);
             let quiet = lock(&idle.active).elapsed() > Duration::from_secs(minutes * 60);
-            if minutes > 0 && quiet && lock(&idle.turns).is_empty() && lock(&idle.open).is_some() {
+            // A turn that only waits for an answer must not keep the keys in memory for ever.
+            let waiting: HashSet<String> = lock(&idle.approvals).values().map(|a| a.0.session.clone()).collect();
+            let working = lock(&idle.turns).keys().any(|id| !waiting.contains(id));
+            if minutes > 0 && quiet && !working && lock(&idle.open).is_some() {
                 idle.lock_now();
             }
         }
