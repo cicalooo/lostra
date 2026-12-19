@@ -53,10 +53,11 @@ async fn rig(ctx: usize) -> Rig {
     std::fs::create_dir_all(d.join("r")).unwrap();
     std::fs::write(d.join("fake.ninfer"), "").unwrap();
     let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_engine.py");
+    let mcp = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_mcp.py");
     std::fs::write(
         paths.config.join("config.toml"),
         format!(
-            "[session]\ndefault_profile = \"fake\"\n[security]\nunlock = [\"passphrase\"]\n[tools]\nroots = [{:?}]\n[models]\ndirs = [{d:?}]\n[engines]\nninfer = {engine:?}\n",
+            "[session]\ndefault_profile = \"fake\"\n[security]\nunlock = [\"passphrase\"]\n[tools]\nroots = [{:?}]\n[models]\ndirs = [{d:?}]\n[engines]\nninfer = {engine:?}\n[mcp.demo]\ncommand = {mcp:?}\npermission = \"allow\"\n",
             d.join("root")
         ),
     )
@@ -190,4 +191,26 @@ async fn stop_crash_and_restart() {
     assert_eq!(r.say(&id, "CRASH").await, None, "an engine crash before any output is retried");
     assert_eq!(r.last(&id).await, "echo: CRASH");
     assert_eq!(r.call("bench", json!({"tokens": 4000})).await["prompt_tokens"].as_u64().map(|t| t > 2000), Some(true));
+}
+
+#[tokio::test]
+async fn mcp_tools_and_exports() {
+    let mut r = rig(32_768).await;
+    let id = r.session().await;
+    let calls = json!([{"name": "demo__echo", "args": {"text": "ping"}}, {"name": "demo__fail", "args": {}}]);
+    assert_eq!(r.say(&id, &format!("TOOL {calls}")).await, None);
+    let v = r.call("session.get", json!({"session": id})).await;
+    let results: Vec<&Value> = v["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| &m["parts"][0]).collect();
+    assert_eq!((&results[0]["text"], &results[0]["ok"]), (&json!("echo ping"), &json!(true)));
+    assert_eq!(results[1]["ok"], false);
+
+    let file = r.dir.path().join("out.age");
+    let export = json!({"session": id, "path": file, "format": "age", "passphrase": "pw"});
+    r.call("export", export.clone()).await;
+    assert!(r.client.call("export", export).await.is_err(), "never overwrites a file");
+    assert!(std::fs::read(&file).unwrap().starts_with(b"age-encryption.org"));
+    let copy = r.call("import", json!({"path": file, "passphrase": "pw"})).await;
+    assert_ne!(copy["id"], json!(id));
+    let v2 = r.call("session.get", json!({"session": copy["id"]})).await;
+    assert_eq!(v2["messages"].as_array().unwrap().len(), v["messages"].as_array().unwrap().len());
 }
