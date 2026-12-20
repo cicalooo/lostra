@@ -14,45 +14,62 @@ pub enum Scope {
 pub struct Action {
     pub name: &'static str,
     pub about: &'static str,
+    /// Default keys, separated by spaces. Empty: reached as /name or through the palette.
     pub key: &'static str,
     pub scope: Scope,
+    /// What may follow /name: <needed> or [optional].
+    pub args: &'static str,
+    /// The longer explanation shown while typing the command.
+    pub more: &'static str,
 }
 
 const fn a(name: &'static str, key: &'static str, scope: Scope, about: &'static str) -> Action {
-    Action { name, about, key, scope }
+    Action { name, about, key, scope, args: "", more: "" }
+}
+const fn c(name: &'static str, key: &'static str, args: &'static str, about: &'static str, more: &'static str) -> Action {
+    Action { name, about, key, scope: Global, args, more }
 }
 
 use Scope::{Global, Sidebar, Transcript};
-/// An empty key means the action is reached as /name or through the palette.
 pub const ACTIONS: &[Action] = &[
-    a("palette", "ctrl+k", Global, "Find any command"),
-    a("new", "ctrl+n", Global, "Start a new chat"),
-    a("sidebar", "ctrl+b", Global, "Show or hide the chat list"),
-    a("attach", "ctrl+o", Global, "Attach a file: /attach path [pages|full]"),
-    a("paste", "ctrl+v", Global, "Paste text or an image"),
-    a("screenshot", "", Global, "Attach a screen region"),
-    a("search", "ctrl+f", Global, "Search every chat"),
-    a("editor", "ctrl+e", Global, "Edit the message in $EDITOR"),
-    a("stop", "ctrl+c", Global, "Stop the reply, then clear the input, then quit"),
-    a("quit", "ctrl+q", Global, "Quit; running replies continue"),
-    a("panic-lock", "ctrl+l", Global, "Press twice to lock and clear the screen"),
-    a("lock", "", Global, "Lock now"),
-    a("help", "f1", Global, "Show the keys"),
-    a("model", "", Global, "Switch the model profile"),
-    a("think", "", Global, "Thinking: /think high, low or off"),
-    a("compact", "", Global, "Summarise older turns now; /compact off or on for automatic"),
-    a("summary", "", Global, "Show the current summary"),
-    a("tools", "", Global, "List the tools and their permissions"),
-    a("export", "", Global, "Export: /export file.age, file.md or file.json"),
-    a("import", "", Global, "Import a chat: /import file"),
-    a("theme", "", Global, "Switch the theme"),
-    a("rename", "", Global, "Rename this chat"),
-    a("tag", "", Global, "Set tags: /tag work rust"),
-    a("star", "", Global, "Pin or unpin this chat in the list"),
-    a("archive", "", Global, "Archive or restore this chat"),
-    a("delete", "", Global, "Delete this chat for good"),
-    a("tree", "", Global, "Show all branches"),
-    a("unload", "", Global, "Stop the engine and free its memory"),
+    c("new", "ctrl+n", "", "Start a new chat", "The current chat stays in the list on the left."),
+    c("mode", "shift+tab", "[default|plan|yeet]", "Change how much the model may do", "default asks before it changes anything. plan only looks. yeet has full access and never asks. The mode belongs to this window."),
+    c("plan", "", "[message]", "Plan first: look at everything, change nothing", "Tools that write are off and the shell is read-only. The reply is a plan; /go carries it out."),
+    c("yeet", "", "[message]", "Full access: no sandbox, no folder limits, no questions", "The model can change or delete anything you can, and reach the internet. A chat about a page or file you do not trust can turn that against you."),
+    c("go", "", "[yeet]", "Carry out the plan", "Leaves plan mode and tells the model to start. /go yeet does it without asking for each change."),
+    c("allow", "", "<folder> [always]", "Open a folder to the tools", "For this chat only, or for every chat with always. The model can read it without asking and still asks before it writes."),
+    c("cd", "", "<folder>", "Work in another folder", "Relative paths and shell commands start there, and the folder is open while this window is."),
+    c("model", "", "[profile]", "Switch the model profile", "The next message loads it. This unloads the model that is running now."),
+    c("profiles", "ctrl+p", "", "Edit models, context, sampling and prompts", "Every setting is explained where you change it, and saved as you go."),
+    c("prompt", "", "", "Edit the system prompt of this profile", "Write it here, or use a markdown file."),
+    c("think", "", "[high|low|off]", "Set how long the model thinks", "high uses the profile's effort. Without a word after it, /think steps to the next level."),
+    c("attach", "ctrl+o", "[file] [pages|full]", "Attach a file", "Images, PDF, video and text. 1-5,9 picks PDF pages; full keeps an image at its own size."),
+    c("paste", "ctrl+v ctrl+shift+v", "", "Paste text or an image", "A long text becomes an attachment, and a file path attaches the file."),
+    c("copy-selection", "ctrl+shift+c", "", "Copy the selected text", "Drag over text with the mouse to select it, or press v while reading."),
+    c("screenshot", "", "", "Attach a screen region", "You draw the region. The picture is not saved to disk."),
+    c("search", "ctrl+f", "", "Search every chat", "Finds words in messages and opens the chat there."),
+    c("editor", "ctrl+e", "", "Edit the message in $EDITOR", ""),
+    c("stop", "", "", "Stop the reply", "Esc does the same. What was written so far is kept."),
+    c("compact", "", "[on|off]", "Summarise older turns to free context", "off leaves this chat alone until you run /compact yourself."),
+    c("summary", "", "", "Show what the model remembers of older turns", ""),
+    c("tools", "", "", "List the tools and their permissions", "Shows what this mode allows."),
+    c("theme", "", "[name]", "Switch the theme", "Without a name you see each theme as you move through the list."),
+    c("rename", "", "[title]", "Rename this chat", ""),
+    c("tag", "", "<words>", "Set this chat's tags", "Filter the chat list by a tag with / there."),
+    c("star", "", "", "Pin or unpin this chat in the list", ""),
+    c("archive", "", "", "Archive or restore this chat", ""),
+    c("delete", "", "", "Delete this chat for good", "Asks first. The messages and their files cannot be recovered."),
+    c("tree", "", "", "Show all branches of this chat", ""),
+    c("export", "", "<file>", "Export this chat", "chat.age is encrypted; chat.md and chat.json can be read by anyone."),
+    c("import", "", "<file>", "Import an exported chat", ""),
+    c("sidebar", "ctrl+b", "", "Show or hide the chat list", ""),
+    c("unload", "", "", "Stop the engine and free its memory", "The next message loads the model again."),
+    c("lock", "", "", "Lock now", "Forgets the keys and clears the screen."),
+    c("panic-lock", "ctrl+l", "", "Press twice to lock and clear the screen", ""),
+    c("palette", "ctrl+k", "", "Find any command", ""),
+    c("help", "f1", "", "Show the keys", ""),
+    c("detach", "ctrl+q", "", "Close this window but keep the model running", "A reply that is being written finishes. `lostra stop` frees the memory later."),
+    c("quit", "ctrl+c", "", "Close Lostra and unload the model", "Closing the terminal window does the same."),
     a("down", "j", Transcript, "Line down"),
     a("up", "k", Transcript, "Line up"),
     a("page-down", "ctrl+d", Transcript, "Half a page down"),
@@ -61,11 +78,11 @@ pub const ACTIONS: &[Action] = &[
     a("bottom", "G", Transcript, "Bottom"),
     a("next-message", "J", Transcript, "Next message"),
     a("previous-message", "K", Transcript, "Previous message"),
+    a("expand", "enter space", Transcript, "Open or close thinking, a tool call or a document"),
+    a("thinking", "t", Transcript, "Open or close all thinking"),
     a("select", "v", Transcript, "Select text; move, then y"),
-    a("copy", "y", Transcript, "Copy message as markdown, or block N after typing N"),
+    a("copy", "y", Transcript, "Copy the message as markdown, or block N after typing N"),
     a("copy-plain", "Y", Transcript, "Copy as plain text; after a number, all code"),
-    a("thinking", "t", Transcript, "Show or hide thinking"),
-    a("expand", "enter", Transcript, "Expand or fold a tool result"),
     a("edit", "e", Transcript, "Edit your message as a new branch"),
     a("regenerate", "r", Transcript, "Write the reply again"),
     a("previous-branch", "[", Transcript, "Previous version"),
@@ -84,6 +101,9 @@ pub const ACTIONS: &[Action] = &[
 pub type Combo = (KeyCode, KeyModifiers);
 
 pub fn parse(text: &str) -> Result<Combo> {
+    if text == "shift+tab" {
+        return Ok((KeyCode::BackTab, KeyModifiers::SHIFT));
+    }
     let mut mods = KeyModifiers::NONE;
     let mut rest = text;
     while let Some((head, tail)) = rest.split_once('+').filter(|(h, t)| !h.is_empty() && !t.is_empty()) {
@@ -119,12 +139,20 @@ pub fn parse(text: &str) -> Result<Combo> {
 }
 
 pub fn combo(k: &KeyEvent) -> Combo {
-    // Terminals disagree on whether a capital letter also reports shift.
-    let mods = if matches!(k.code, KeyCode::Char(_)) { k.modifiers - KeyModifiers::SHIFT } else { k.modifiers };
-    (k.code, mods)
+    match k.code {
+        // Terminals disagree on whether a capital letter also reports shift, but Ctrl+Shift+C is not Ctrl+C.
+        KeyCode::Char(c) if k.modifiers.contains(KeyModifiers::CONTROL) => (KeyCode::Char(c.to_ascii_lowercase()), k.modifiers),
+        KeyCode::Char(_) => (k.code, k.modifiers - KeyModifiers::SHIFT),
+        KeyCode::BackTab => (k.code, KeyModifiers::SHIFT),
+        _ => (k.code, k.modifiers),
+    }
 }
 
-pub struct Keymap(HashMap<(Scope, Combo), &'static str>);
+pub struct Keymap {
+    actions: HashMap<(Scope, Combo), &'static str>,
+    /// The first key of each action, for the help text.
+    shown: HashMap<(Scope, &'static str), Combo>,
+}
 
 impl Keymap {
     pub fn load(paths: &Paths) -> Result<Self> {
@@ -150,28 +178,28 @@ impl Keymap {
                 custom.insert((scope, name), key.as_str().context("a key must be text")?);
             }
         }
-        let mut map = HashMap::new();
+        let (mut actions, mut shown) = (HashMap::new(), HashMap::new());
         for action in ACTIONS {
-            let key = custom.get(&(action.scope, action.name)).copied().unwrap_or(action.key);
-            if !key.is_empty()
-                && let Some(other) = map.insert((action.scope, parse(key)?), action.name)
-            {
-                bail!("{key} is bound to both {other} and {}", action.name);
+            for key in custom.get(&(action.scope, action.name)).copied().unwrap_or(action.key).split_whitespace() {
+                let combo = parse(key)?;
+                if let Some(other) = actions.insert((action.scope, combo), action.name) {
+                    bail!("{key} is bound to both {other} and {}", action.name);
+                }
+                shown.entry((action.scope, action.name)).or_insert(combo);
             }
         }
-        Ok(Self(map))
+        Ok(Self { actions, shown })
     }
 
     pub fn find(&self, scope: Scope, key: Combo) -> Option<&'static str> {
-        self.0.get(&(scope, key)).copied()
+        self.actions.get(&(scope, key)).copied()
     }
 
-    pub fn key_for(&self, scope: Scope, name: &str) -> String {
-        let Some((_, (code, mods))) = self.0.iter().find(|(k, v)| k.0 == scope && **v == name).map(|(k, _)| *k) else {
-            return String::new();
-        };
+    pub fn key_for(&self, scope: Scope, name: &'static str) -> String {
+        let Some((code, mods)) = self.shown.get(&(scope, name)).copied() else { return String::new() };
         let base = match code {
             KeyCode::Char(' ') => "Space".into(),
+            KeyCode::BackTab => return "Shift+Tab".into(),
             KeyCode::Char(c) => c.to_string(),
             KeyCode::F(n) => format!("F{n}"),
             other => format!("{other:?}"),
@@ -182,7 +210,7 @@ impl Keymap {
                 out.push_str(label);
             }
         }
-        out + &if mods.is_empty() { base } else { base.to_uppercase() }
+        out + &if base.len() == 1 && !mods.is_empty() { base.to_uppercase() } else { base }
     }
 }
 
@@ -195,6 +223,10 @@ mod tests {
         let map = Keymap::parse("").unwrap();
         assert_eq!(map.find(Global, parse("ctrl+k").unwrap()), Some("palette"));
         assert_eq!(map.key_for(Global, "palette"), "Ctrl+K");
+        let press = |c: char, m| map.find(Global, combo(&KeyEvent::new(KeyCode::Char(c), m)));
+        let both = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert_eq!((press('c', KeyModifiers::CONTROL), press('C', both), press('c', both)), (Some("quit"), Some("copy-selection"), Some("copy-selection")));
+        assert_eq!((press('v', KeyModifiers::CONTROL), press('V', both)), (Some("paste"), Some("paste")));
         let map = Keymap::parse("[global]\npalette = \"f2\"\n").unwrap();
         assert_eq!((map.find(Global, parse("f2").unwrap()), map.find(Global, parse("ctrl+k").unwrap())), (Some("palette"), None));
         assert!(Keymap::parse("[global]\npalette = \"ctrl+n\"\n").is_err());

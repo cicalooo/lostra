@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use lostra::client::Client;
-use lostra::config::{Config, DEFAULT_CONFIG, Paths};
+use lostra::config::{Config, DEFAULT_CONFIG, Mode, Paths, Scope};
 use lostra::proto::Event;
 use lostra::store::{Message, Part, Session};
 use lostra::{setup, tui};
@@ -22,6 +22,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Open the chat with full access: no sandbox, no folder limits, no questions
+    Yeet,
+    /// Open the chat in plan mode: it looks at everything and changes nothing
+    Plan,
     /// First run: pick placement, get the model, create the vault
     Setup {
         /// Folder that already holds the model files
@@ -106,14 +110,22 @@ async fn open(paths: &Paths) -> Result<(Client, tokio::sync::mpsc::UnboundedRece
 async fn run() -> Result<()> {
     let cli = Cli::parse();
     let paths = Paths::from_env()?;
-    let Some(command) = cli.command else {
+    let mode = match cli.command {
+        None => Some(Mode::Default),
+        Some(Cmd::Plan) => Some(Mode::Plan),
+        Some(Cmd::Yeet) => Some(Mode::Yeet),
+        _ => None,
+    };
+    if let Some(mode) = mode {
         if !std::io::stdout().is_terminal() {
             bail!("the chat needs a terminal; use `lostra ask` in scripts");
         }
         let (client, events) = Client::connect(&paths).await?;
-        return tui::run(paths, client, events, cli.profile).await;
-    };
+        return tui::run(paths, client, events, cli.profile, mode).await;
+    }
+    let Some(command) = cli.command else { return Ok(()) };
     match command {
+        Cmd::Yeet | Cmd::Plan => {}
         Cmd::Setup { models, config_only } => setup::setup(&paths, models, config_only).await?,
         Cmd::Ask { prompt, r#continue, think, file } => ask(&paths, cli.profile, prompt.join(" "), r#continue, think, file).await?,
         Cmd::Models { action, name } => models(&paths, &action, name.or(cli.profile)).await?,
@@ -256,6 +268,7 @@ async fn ask(paths: &Paths, profile: Option<String>, mut prompt: String, resume:
     if let Some(think) = think {
         client.call("session.update", json!({"session": session, "think": think})).await?;
     }
+    let scope = Scope { cwd: std::env::current_dir().ok(), ..Default::default() };
     let mut parts: Vec<Part> = Vec::new();
     for file in files {
         let path = std::path::absolute(&file)?;
@@ -265,7 +278,7 @@ async fn ask(paths: &Paths, profile: Option<String>, mut prompt: String, resume:
         }
         parts.extend(serde_json::from_value::<Vec<Part>>(v["parts"].clone())?);
     }
-    client.call("send", json!({"session": session, "text": prompt, "parts": parts})).await?;
+    client.call("send", json!({"session": session, "text": prompt, "parts": parts, "scope": scope})).await?;
     let mut out = std::io::stdout();
     while let Some(e) = events.recv().await {
         match e {

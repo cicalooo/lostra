@@ -17,7 +17,15 @@ pub struct Row {
     pub code: Option<usize>,
     /// Blob id and row offset of an image drawn over this row.
     pub image: Option<(String, u16)>,
+    /// The collapsible section this row belongs to, and whether it is the section's header.
+    pub fold: Option<(std::rc::Rc<str>, bool)>,
+    /// Continues the row above: one line of text that was wrapped here.
+    pub soft: bool,
+    /// Columns at the start that are drawing, not text. `DRAWN` means all of them.
+    pub skip: u16,
 }
+
+pub const DRAWN: u16 = u16::MAX;
 
 impl From<Line<'static>> for Row {
     fn from(line: Line<'static>) -> Self {
@@ -25,7 +33,7 @@ impl From<Line<'static>> for Row {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Doc {
     pub rows: Vec<Row>,
     pub codes: Vec<String>,
@@ -36,31 +44,35 @@ fn clean(s: &str) -> String {
 }
 
 /// Wrap styled text at spaces; words wider than a line are split.
-pub fn wrap(spans: &[Span<'static>], width: usize, first: &str, rest: &str, prefix: Style) -> Vec<Line<'static>> {
+/// `skip` is how many columns of `first` are drawing; all of `rest` is.
+pub fn wrap(spans: &[Span<'static>], width: usize, first: &str, rest: &str, prefix: Style, skip: usize) -> Vec<Row> {
     let width = width.max(3);
-    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut out: Vec<Row> = Vec::new();
+    let mut next = (false, skip as u16);
     let mut line = vec![Span::styled(first.to_string(), prefix)];
     let mut used = first.width();
     let mut fresh = true;
-    let mut flush = |line: &mut Vec<Span<'static>>, used: &mut usize| {
-        out.push(Line::from(std::mem::replace(line, vec![Span::styled(rest.to_string(), prefix)])));
+    let mut flush = |line: &mut Vec<Span<'static>>, used: &mut usize, soft: bool| {
+        let line = Line::from(std::mem::replace(line, vec![Span::styled(rest.to_string(), prefix)]));
+        let (this, skip) = std::mem::replace(&mut next, (soft, rest.width() as u16));
+        out.push(Row { line, soft: this, skip, ..Default::default() });
         *used = rest.width();
     };
     for span in spans {
         for word in clean(&span.content).split_inclusive(' ') {
             if word == "\n" {
-                flush(&mut line, &mut used);
+                flush(&mut line, &mut used, false);
                 fresh = true;
                 continue;
             }
             let trimmed = word.trim_end_matches(' ').width();
             if used + trimmed > width && !fresh {
-                flush(&mut line, &mut used);
+                flush(&mut line, &mut used, true);
             }
             if used + trimmed > width {
                 for g in word.graphemes(true) {
                     if used + g.width() > width {
-                        flush(&mut line, &mut used);
+                        flush(&mut line, &mut used, true);
                     }
                     used += g.width();
                     line.push(Span::styled(g.to_string(), span.style));
@@ -72,12 +84,13 @@ pub fn wrap(spans: &[Span<'static>], width: usize, first: &str, rest: &str, pref
             fresh = false;
         }
     }
-    out.push(Line::from(line));
+    flush(&mut line, &mut used, false);
     out
 }
 
-pub fn plain(text: &str, width: usize, style: Style, indent: &str) -> Vec<Row> {
-    text.lines().flat_map(|l| wrap(&[Span::styled(l.to_string(), style)], width, indent, indent, style)).map(Row::from).collect()
+/// Plain text with a rail or indent in front of every row.
+pub fn plain(text: &str, width: usize, style: Style, rail: &str, rail_style: Style) -> Vec<Row> {
+    text.lines().flat_map(|l| wrap(&[Span::styled(l.to_string(), style)], width, rail, rail, rail_style, rail.width())).collect()
 }
 
 fn syntaxes() -> &'static SyntaxSet {
@@ -116,7 +129,7 @@ fn syntax_theme() -> &'static SynTheme {
 fn code_rows(doc: &mut Doc, lang: &str, code: &str, width: usize, t: &Theme, indent: &str, highlight: bool) {
     let n = doc.codes.len();
     let label = format!("{indent}╭ {} {}  ⧉ copy", n + 1, if lang.is_empty() { "text" } else { lang });
-    doc.rows.push(Row { line: Line::styled(label, Style::new().fg(t.muted)), code: Some(n), image: None });
+    doc.rows.push(Row { line: Line::styled(label, Style::new().fg(t.muted)), code: Some(n), skip: DRAWN, ..Default::default() });
     let syntax = syntaxes().find_syntax_by_token(lang).filter(|_| highlight && code.len() < 200_000);
     let mut highlighter = syntax.map(|s| HighlightLines::new(s, syntax_theme()));
     let bar = format!("{indent}│ ");
@@ -133,12 +146,15 @@ fn code_rows(doc: &mut Doc, lang: &str, code: &str, width: usize, t: &Theme, ind
         };
         // Code wraps anywhere, without a hanging indent, so nothing is hidden.
         let (mut row, mut used) = (vec![Span::styled(bar.clone(), Style::new().fg(t.muted))], bar.width());
+        let (mut soft, skip) = (false, bar.width() as u16);
         for span in spans {
             let mut piece = String::new();
             for g in span.content.graphemes(true) {
                 if used + g.width() > width.max(bar.width() + 4) {
                     row.push(Span::styled(std::mem::take(&mut piece), span.style));
-                    doc.rows.push(Line::from(std::mem::replace(&mut row, vec![Span::styled(bar.clone(), Style::new().fg(t.muted))])).into());
+                    let line = Line::from(std::mem::replace(&mut row, vec![Span::styled(bar.clone(), Style::new().fg(t.muted))]));
+                    doc.rows.push(Row { line, soft, skip, ..Default::default() });
+                    soft = true;
                     used = bar.width();
                 }
                 piece.push_str(g);
@@ -146,9 +162,9 @@ fn code_rows(doc: &mut Doc, lang: &str, code: &str, width: usize, t: &Theme, ind
             }
             row.push(Span::styled(piece, span.style));
         }
-        doc.rows.push(Line::from(row).into());
+        doc.rows.push(Row { line: Line::from(row), soft, skip, ..Default::default() });
     }
-    doc.rows.push(Line::styled(format!("{indent}╰"), Style::new().fg(t.muted)).into());
+    doc.rows.push(Row { line: Line::styled(format!("{indent}╰"), Style::new().fg(t.muted)), skip: DRAWN, ..Default::default() });
     doc.codes.push(code.trim_end_matches('\n').to_string());
 }
 
@@ -168,7 +184,7 @@ fn table_rows(doc: &mut Doc, rows: &[Vec<String>], width: usize, t: &Theme) {
         let cells: Vec<Vec<String>> = (0..columns)
             .map(|c| {
                 let text = row.get(c).cloned().unwrap_or_default();
-                wrap(&[Span::raw(text)], widths[c], "", "", style).iter().map(|l| l.to_string().trim_end().to_string()).collect()
+                wrap(&[Span::raw(text)], widths[c], "", "", style, 0).iter().map(|r| r.line.to_string().trim_end().to_string()).collect()
             })
             .collect();
         for line in 0..cells.iter().map(Vec::len).max().unwrap_or(1) {
@@ -211,7 +227,7 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
         let bullet = marker.take();
         let first = format!("{bar}{pad}{}", bullet.clone().unwrap_or_else(|| if depth > 0 { "  ".into() } else { String::new() }));
         let rest = format!("{bar}{pad}{}", if depth > 0 { " ".repeat(bullet.map_or(2, |b| b.width())) } else { String::new() });
-        doc.rows.extend(wrap(spans, width, &first, &rest, Style::new().fg(muted)).into_iter().map(Row::from));
+        doc.rows.extend(wrap(spans, width, &first, &rest, Style::new().fg(muted), bar.width()));
         spans.clear();
     }
     let gap = |doc: &mut Doc| {

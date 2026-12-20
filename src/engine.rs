@@ -317,6 +317,8 @@ pub fn launch_args(cfg: &Config, p: &Profile, port: u16, key: &str, secret: &std
         EngineKind::Basalt => {
             add(&["serve", "--model", &model, "--alias", "lostra", "--host", "127.0.0.1", "--port", &port, "--gpu", "0"]);
             add(&["--api-key-file", &secret.display().to_string(), "--max-context", &ctx]);
+            // Lostra counts tokens itself, but a small difference should shorten the reply, not refuse it.
+            add(&["--fit-max-tokens"]);
             if let Some(kv) = &p.kv_dtype {
                 add(&["--kv", kv]);
             }
@@ -500,8 +502,9 @@ impl Drop for StartGuard<'_> {
 async fn shutdown(running: Option<Running>) {
     let Some(mut r) = running else { return };
     if let Some(pid) = r.child.id() {
-        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-        if tokio::time::timeout(Duration::from_secs(20), r.child.wait()).await.is_err() {
+        // Nothing is lost by a hard stop; the engine only gets a moment to let go of the GPU in order.
+        unsafe { libc::killpg(pid as i32, libc::SIGTERM) };
+        if tokio::time::timeout(Duration::from_secs(5), r.child.wait()).await.is_err() {
             let _ = r.child.kill().await;
         }
     }

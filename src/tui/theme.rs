@@ -68,6 +68,18 @@ pub fn load(paths: &Paths, name: &str) -> Result<Theme> {
     parse(text, truecolor).with_context(|| format!("theme {name}"))
 }
 
+/// A color between two others. Without RGB values there is nothing in between, so it is the nearer one.
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    match (a, b) {
+        (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) => {
+            let m = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+            Color::Rgb(m(ar, br), m(ag, bg), m(ab, bb))
+        }
+        _ => if t > 0.5 { b } else { a },
+    }
+}
+
 fn uniform(c: Color) -> Theme {
     Theme { background: c, surface: c, text: c, muted: c, accent: c, user: c, assistant: c, tool: c, thinking: c, warning: c, error: c, code: [c; 6] }
 }

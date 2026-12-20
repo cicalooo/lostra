@@ -68,6 +68,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.delta(content="tick ")
                 time.sleep(0.05)
             out = ""
+        elif "PONDER" in ask:
+            for i in range(60):
+                self.delta(reasoning_content=f"step {i} of thinking about it\n")
+                time.sleep(0.05)
+            out = "A considered answer with **bold** words."
         else:
             self.delta(reasoning_content="thinking")
             out = f"echo: {ask[:200]}"

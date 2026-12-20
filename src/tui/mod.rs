@@ -1,13 +1,15 @@
 //! The terminal interface. It only draws and sends requests; lostrad does the work.
 mod editor;
 mod keys;
+mod hints;
 mod markdown;
+mod profiles;
 mod theme;
 mod view;
 
 use crate::client::Client;
 use crate::clipboard::{self, Clip};
-use crate::config::{Config, Paths, expand, write_private};
+use crate::config::{Config, Mode, Paths, Scope as Reach, expand, write_private};
 use crate::engine::State;
 use crate::proto::{Approval, Event};
 use crate::store::{Compaction, Hit, Message, Part, Role, Session, now};
@@ -91,8 +93,19 @@ struct Prompt {
     input: Editor,
 }
 
+/// A text of several lines, such as a system prompt.
+struct Write {
+    title: String,
+    hint: String,
+    input: Editor,
+    width: usize,
+    before: String,
+    warned: bool,
+}
+
 enum Overlay {
     None,
+    Write(Write),
     Text { title: String, text: String, scroll: u16 },
     Pick(Pick),
     Prompt(Prompt),
@@ -118,7 +131,25 @@ enum Done {
     Reload,
 }
 
-type CacheKey = (usize, String, Option<(u64, u64)>, bool, bool);
+/// Message, siblings, open sections, and whether it is kept, tight or still running.
+type CacheKey = (usize, String, Option<(u64, u64)>, u128, (bool, bool, bool));
+
+/// A mouse button that is held down over the transcript.
+struct Drag {
+    anchor: (usize, usize),
+    moved: bool,
+    /// Rows to scroll per frame, while the pointer is past the top or bottom.
+    edge: isize,
+    mouse: (u16, u16),
+}
+
+/// What to open in $EDITOR.
+#[derive(Clone, Copy, PartialEq)]
+enum Outside {
+    Message,
+    Approval,
+    Write,
+}
 
 struct App {
     paths: Paths,
@@ -140,6 +171,17 @@ struct App {
     view: Option<SessionView>,
     profile: String,
     ctx: usize,
+    mode: Mode,
+    /// Shift+Tab reaches yeet only in a window that has used it.
+    yeeted: bool,
+    cwd: PathBuf,
+    /// Whether that folder is open to the tools by itself.
+    cwd_open: bool,
+    profiles: Option<profiles::State>,
+    hint: Rc<hints::Hints>,
+    hint_for: String,
+    hint_closed: bool,
+    hint_index: Option<usize>,
     input: Editor,
     input_width: usize,
     chips: Vec<Chip>,
@@ -149,23 +191,37 @@ struct App {
     progress: (u64, u64),
     tool: String,
     compacting: bool,
-    since: Instant,
+    born: Instant,
+    phase: view::Phase,
+    phase_since: Instant,
+    think_since: Option<Instant>,
+    answer_since: Option<Instant>,
+    live_doc: Option<(usize, usize, markdown::Doc)>,
     busy_sessions: HashSet<String>,
     approval_at: Instant,
     approval_scroll: u16,
     engine: State,
     vram: Option<(u64, u64)>,
     overlay: Overlay,
+    overlay_open: bool,
+    overlay_since: Instant,
     notice: Option<(String, bool, Instant)>,
     rows: view::Rows,
     cache: HashMap<CacheKey, Rc<view::Block_>>,
     cache_key: (usize, String, bool),
-    expanded: HashSet<String>,
+    /// Sections the user opened or closed, by message and part.
+    folds: HashMap<String, bool>,
+    /// The section that is opening or closing right now.
+    fold_anim: Option<(String, Instant, bool)>,
     show_thinking: bool,
     scroll: usize,
     cursor: usize,
     column: usize,
     select: Option<(usize, usize)>,
+    drag: Option<Drag>,
+    click: (usize, (u16, u16), Instant),
+    /// The terminal tells Ctrl+Shift+C from Ctrl+C.
+    enhanced: bool,
     number: Option<usize>,
     follow: bool,
     picker: Option<ImagePicker>,
@@ -175,10 +231,11 @@ struct App {
     frame: usize,
     effects: Vec<Effect>,
     last_key: (Option<&'static str>, Instant),
-    open_editor: Option<bool>,
+    open_editor: Option<Outside>,
     /// The chat to go back to after unlocking.
     resume: Option<String>,
     quit: bool,
+    detach: bool,
 }
 
 fn group(s: &Session) -> &'static str {
@@ -224,15 +281,26 @@ fn pasted_path(text: &str) -> Option<PathBuf> {
 }
 
 impl App {
-    fn new(paths: Paths, client: Client, done: mpsc::UnboundedSender<Done>, profile: Option<String>) -> Result<Self> {
+    fn new(paths: Paths, client: Client, done: mpsc::UnboundedSender<Done>, profile: Option<String>, mode: Mode) -> Result<Self> {
         let cfg = Config::load(&paths)?;
         let profile = profile.unwrap_or_else(|| cfg.session.default_profile.clone());
-        let ctx = Config::profile(&paths, &profile)?.ctx;
+        // A broken profile can be repaired in the editor, so it must not keep the window from opening.
+        let (ctx, wrong) = Config::profile(&paths, &profile).map_or_else(|e| (0, Some((format!("{e:#}"), true, Instant::now()))), |p| (p.ctx, None));
+        let cwd = std::env::current_dir()?;
         Ok(Self {
             keymap: Keymap::load(&paths)?,
             theme: theme::load(&paths, &cfg.ui.theme)?,
             theme_name: cfg.ui.theme.clone(),
-            reduced: cfg.ui.reduced_motion,
+            reduced: cfg.ui.reduced_motion || std::env::var_os("NO_COLOR").is_some(),
+            cwd_open: opens(&cfg, &cwd),
+            mode,
+            yeeted: mode == Mode::Yeet,
+            cwd,
+            profiles: None,
+            hint: Default::default(),
+            hint_for: String::new(),
+            hint_closed: false,
+            hint_index: None,
             paths, cfg, client, done, profile, ctx,
             gate: None,
             focus: Focus::Input,
@@ -252,23 +320,34 @@ impl App {
             progress: (0, 0),
             tool: String::new(),
             compacting: false,
-            since: Instant::now(),
+            born: Instant::now(),
+            phase: view::Phase::Idle,
+            phase_since: Instant::now(),
+            think_since: None,
+            answer_since: None,
+            live_doc: None,
             busy_sessions: HashSet::new(),
             approval_at: Instant::now(),
             approval_scroll: 0,
             engine: State::Stopped,
             vram: None,
             overlay: Overlay::None,
-            notice: None,
+            overlay_open: false,
+            overlay_since: Instant::now(),
+            notice: wrong,
             rows: Default::default(),
             cache: HashMap::new(),
             cache_key: Default::default(),
-            expanded: HashSet::new(),
+            folds: HashMap::new(),
+            fold_anim: None,
             show_thinking: false,
             scroll: 0,
             cursor: 0,
             column: 0,
             select: None,
+            drag: None,
+            click: (0, (0, 0), Instant::now()),
+            enhanced: false,
             number: None,
             follow: true,
             picker: None,
@@ -281,6 +360,7 @@ impl App {
             open_editor: None,
             resume: None,
             quit: false,
+            detach: false,
         })
     }
 
@@ -324,6 +404,42 @@ impl App {
         let (a, b) = (self.select?, (self.cursor, self.column));
         Some((a.min(b), a.max(b)))
     }
+    fn clear_selection(&mut self) {
+        self.select = None;
+        self.drag = None;
+        self.scroll_by(0);
+    }
+    fn think_secs(&self) -> f32 {
+        self.think_since.map_or(0.0, |s| self.answer_since.unwrap_or_else(Instant::now).duration_since(s).as_secs_f32())
+    }
+    fn forget_live(&mut self) {
+        self.partial = Default::default();
+        (self.think_since, self.answer_since, self.live_doc) = (None, None, None);
+    }
+    fn reach(&self) -> Reach {
+        Reach { mode: self.mode, cwd: Some(self.cwd.clone()), path: std::env::var("PATH").ok() }
+    }
+    fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.yeeted |= mode == Mode::Yeet;
+        if self.busy() {
+            self.send("mode", json!({"session": self.session_id(), "scope": self.reach()}), "");
+        }
+        self.say(match mode {
+            Mode::Default => "Default mode: it asks before it changes anything",
+            Mode::Plan => "Plan mode: it looks at everything and changes nothing. /go carries the plan out",
+            Mode::Yeet => "Yeet mode: full access as you, without asking. Shift+Tab leaves it",
+        });
+    }
+    /// Read the settings again after they were changed here.
+    fn reload_config(&mut self) -> Result<()> {
+        self.cfg = Config::load(&self.paths)?;
+        self.cwd_open = opens(&self.cfg, &self.cwd);
+        if let Ok(p) = Config::profile(&self.paths, &self.profile_name()) {
+            self.ctx = p.ctx;
+        }
+        Ok(())
+    }
     fn selected(&self) -> Option<&Message> {
         self.view.as_ref()?.messages.get(self.rows.message_at(self.cursor)?)
     }
@@ -363,7 +479,10 @@ impl App {
         self.images.clear();
         self.rows = Default::default();
         self.chips.clear();
-        self.partial = Default::default();
+        self.forget_live();
+        self.folds.clear();
+        self.clear_selection();
+        self.profiles = None;
         self.input.take();
         self.draft_dirty = None;
         self.editing = None;
@@ -381,14 +500,19 @@ impl App {
             self.input.set(v.session.draft.clone());
             self.chips.clear();
             self.editing = None;
-            self.expanded.clear();
+            self.folds.clear();
+            self.forget_live();
             self.images.clear();
             self.follow = true;
             self.animate(fx::sweep_in(Motion::LeftToRight, 12, 0, self.theme.background, (180, Interpolation::QuadOut)));
         }
         self.cache.clear();
         self.select = None;
-        self.partial = v.partial.clone().unwrap_or_default();
+        let partial = v.partial.clone().unwrap_or_default();
+        if partial.1.is_empty() {
+            self.answer_since = None;
+        }
+        self.partial = partial;
         if !v.approvals.is_empty() {
             self.approval_at = Instant::now();
         }
@@ -435,7 +559,6 @@ impl App {
         let mine = |s: &str| current.as_deref() == Some(s);
         match e {
             Event::Engine { state } => {
-                self.since = Instant::now();
                 self.engine = state;
             }
             Event::Locked => self.lock_screen(false),
@@ -477,16 +600,29 @@ impl App {
                 self.busy_sessions.insert(session.clone());
                 if mine(&session) {
                     self.open(&session, None).await?;
-                    (self.progress, self.tool, self.compacting, self.follow) = ((0, 0), String::new(), false, true);
-                    self.since = Instant::now();
+                    self.forget_live();
+                    (self.progress, self.tool, self.compacting, self.follow) = ((0, 0), String::new(), false, self.drag.is_none());
                 }
             }
-            Event::Text { session, text } if mine(&session) => self.partial.1.push_str(&text),
-            Event::Reasoning { session, text } if mine(&session) => self.partial.0.push_str(&text),
+            Event::Text { session, text } if mine(&session) => {
+                self.answer_since.get_or_insert_with(Instant::now);
+                self.partial.1.push_str(&text);
+            }
+            Event::Reasoning { session, text } if mine(&session) => {
+                self.think_since.get_or_insert_with(Instant::now);
+                self.partial.0.push_str(&text);
+            }
             Event::Progress { session, done, total } if mine(&session) => (self.progress, self.compacting) = ((done, total), false),
             Event::ToolName { session, name } if mine(&session) => self.tool = format!("Preparing {name}"),
             Event::Message { session, data } if mine(&session) => {
-                self.partial = Default::default();
+                self.forget_live();
+                // Thinking that was opened or closed by hand stays that way when the message is done.
+                if data.role == Role::Assistant
+                    && let Some(open) = self.folds.remove("live")
+                    && let Some(i) = data.parts.iter().position(|p| matches!(p, Part::Reasoning { .. }))
+                {
+                    self.folds.insert(format!("{}/{i}", data.id), open);
+                }
                 self.progress = (0, 0);
                 let calls: Vec<&str> = data.parts.iter().filter_map(|p| if let Part::ToolCall { name, .. } = p { Some(name.as_str()) } else { None }).collect();
                 if data.role == Role::Assistant {
@@ -624,11 +760,37 @@ impl App {
             return self.gate_key(k);
         }
         let global = self.keymap.find(Scope::Global, key);
-        if matches!(global, Some("panic-lock" | "quit")) {
+        if global == Some("quit") && !self.enhanced && self.select.is_some() {
+            // This terminal may send Ctrl+Shift+C as Ctrl+C, so copying wins while something is selected.
+            return self.act("copy-selection", "").await;
+        }
+        if matches!(global, Some("panic-lock" | "quit" | "detach")) {
             return self.act(global.unwrap_or(""), "").await;
         }
         if !matches!(self.overlay, Overlay::None) {
+            if global == Some("paste") {
+                return match tokio::task::spawn_blocking(clipboard::read).await? {
+                    Clip::Text(text) => self.insert(text).await,
+                    _ => Ok(()),
+                };
+            }
             return self.overlay_key(k).await;
+        }
+        if self.profiles.is_some() {
+            return profiles::on_key(self, k).await;
+        }
+        if k.code == KeyCode::Esc && !self.filtering {
+            if self.focus == Focus::Input && self.hints().is_some() {
+                self.hint_closed = true;
+                return Ok(());
+            }
+            if self.select.is_some() {
+                self.clear_selection();
+                return Ok(());
+            }
+            if self.busy() {
+                return self.act("stop", "").await;
+            }
         }
         if self.approval().is_some() && global.is_none() {
             return self.approval_key(k).await;
@@ -637,6 +799,9 @@ impl App {
             return self.act(name, "").await;
         }
         if key.0 == KeyCode::Tab {
+            if self.focus == Focus::Input && self.complete() {
+                return Ok(());
+            }
             self.focus = match self.focus {
                 Focus::Input => Focus::Transcript,
                 Focus::Transcript if self.sidebar => Focus::Sidebar,
@@ -652,9 +817,18 @@ impl App {
     }
 
     fn gate_key(&mut self, k: KeyEvent) -> Result<()> {
-        if matches!(combo(&k), (KeyCode::Char('q' | 'c'), KeyModifiers::CONTROL)) {
-            self.quit = true;
-            return Ok(());
+        match self.keymap.find(Scope::Global, combo(&k)) {
+            Some(end @ ("quit" | "detach")) => {
+                (self.quit, self.detach) = (true, end == "detach");
+                return Ok(());
+            }
+            Some("paste") => {
+                if let (Clip::Text(text), Some(g)) = (clipboard::read(), &mut self.gate) {
+                    g.input.insert(text.trim());
+                }
+                return Ok(());
+            }
+            _ => {}
         }
         let Some(gate) = &mut self.gate else { return Ok(()) };
         if gate.working {
@@ -709,20 +883,29 @@ impl App {
         let (id, plain) = (a.id.clone(), a.tool == "continue");
         match k.code {
             KeyCode::Char('y') => self.send("approve", json!({"id": id, "allow": true}), ""),
-            KeyCode::Char('n') | KeyCode::Esc => self.send("approve", json!({"id": id, "allow": false}), ""),
+            KeyCode::Char('n') => self.send("approve", json!({"id": id, "allow": false}), ""),
             KeyCode::Char('a') if !plain => self.send("approve", json!({"id": id, "allow": true, "always": true}), ""),
-            KeyCode::Char('e') if !plain => self.open_editor = Some(true),
+            KeyCode::Char('e') if !plain => self.open_editor = Some(Outside::Approval),
             _ => {}
         }
         Ok(())
     }
 
     async fn input_key(&mut self, k: KeyEvent) -> Result<()> {
+        if self.select.is_some() && !matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) {
+            self.clear_selection();
+        }
+        if matches!(k.code, KeyCode::Up | KeyCode::Down) && self.move_hint(k.code == KeyCode::Down) {
+            return Ok(());
+        }
         let enter_sends = self.cfg.ui.send_key == "enter";
         if k.code == KeyCode::Enter {
             let changed = k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
             if changed == enter_sends {
                 self.input.insert("\n");
+                return Ok(());
+            }
+            if self.take_hint() {
                 return Ok(());
             }
             return self.submit().await;
@@ -754,9 +937,12 @@ impl App {
     async fn submit(&mut self) -> Result<()> {
         let text = self.input.text.trim().to_string();
         if let Some(command) = text.strip_prefix('/')
-            && let Some(name) = command.split_whitespace().next()
-            && ACTIONS.iter().any(|a| a.scope == Scope::Global && a.name == name)
+            && let Some(name) = command.split_whitespace().next().filter(|n| hints::is_word(n))
         {
+            if hints::command(name).is_none() {
+                self.say(format!("There is no command /{name}. Type / to see them all"));
+                return Ok(());
+            }
             let rest = command[name.len()..].trim().to_string();
             self.input.take();
             self.draft_dirty = Some(Instant::now());
@@ -766,18 +952,28 @@ impl App {
             return Ok(());
         }
         if self.busy() {
-            self.say("Wait for the reply, or press Ctrl+C to stop it");
+            self.say("Wait for the reply, or press Esc to stop it");
             return Ok(());
         }
         let id = self.ensure_session().await?;
         let parts: Vec<&Part> = self.chips.iter().flat_map(|c| &c.parts).collect();
-        self.client.call("send", json!({"session": id, "text": text, "parts": parts, "edit": self.editing})).await?;
+        self.client.call("send", json!({"session": id, "text": text, "parts": parts, "edit": self.editing, "scope": self.reach()})).await?;
         self.input.take();
         self.chips.clear();
         self.editing = None;
         self.draft_dirty = None;
         self.follow = true;
         Ok(())
+    }
+
+    /// Send a text as if it had been typed.
+    async fn submit_text(&mut self, text: &str) -> Result<()> {
+        if self.busy() {
+            self.say("Wait for the reply, or press Esc to stop it");
+            return Ok(());
+        }
+        self.input.set(text.into());
+        self.submit().await
     }
 
     fn scroll_by(&mut self, by: isize) {
@@ -807,7 +1003,6 @@ impl App {
         }
         let width = self.rows.row(self.cursor).map_or(0, |r| r.line.width());
         match key.0 {
-            KeyCode::Esc if self.select.is_some() => self.select = None,
             KeyCode::Esc | KeyCode::Char('i') => self.focus = Focus::Input,
             KeyCode::Char('/') => {
                 self.focus = Focus::Input;
@@ -876,7 +1071,32 @@ impl App {
 
     async fn overlay_key(&mut self, k: KeyEvent) -> Result<()> {
         let was_theme = matches!(&self.overlay, Overlay::Pick(p) if p.kind == "theme");
-        if k.code == KeyCode::Esc || combo(&k) == (KeyCode::Char('c'), KeyModifiers::CONTROL) {
+        if let Overlay::Write(w) = &mut self.overlay {
+            match combo(&k) {
+                (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+                    let text = w.input.take();
+                    self.overlay = Overlay::None;
+                    return profiles::answered(self, text);
+                }
+                (KeyCode::Char('e'), KeyModifiers::CONTROL) => self.open_editor = Some(Outside::Write),
+                (KeyCode::Esc, _) if w.input.text != w.before && !w.warned => {
+                    w.warned = true;
+                    w.hint = "Not saved yet. Esc again throws your changes away, Ctrl+S saves them".into();
+                }
+                (KeyCode::Esc, _) => self.overlay = Overlay::None,
+                (KeyCode::Enter, _) => w.input.insert("\n"),
+                (code @ (KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown), _) => {
+                    let down = matches!(code, KeyCode::Down | KeyCode::PageDown);
+                    let rows = if matches!(code, KeyCode::PageUp | KeyCode::PageDown) { 15 } else { 1 };
+                    (0..rows).for_each(|_| {
+                        w.input.vertical(w.width, down);
+                    });
+                }
+                _ => drop(edit(&mut w.input, k)),
+            }
+            return Ok(());
+        }
+        if k.code == KeyCode::Esc {
             self.overlay = Overlay::None;
             if was_theme {
                 self.set_theme(&self.cfg.ui.theme.clone())?;
@@ -884,7 +1104,7 @@ impl App {
             return Ok(());
         }
         match &mut self.overlay {
-            Overlay::None => {}
+            Overlay::None | Overlay::Write(_) => {}
             Overlay::Text { scroll, .. } => match k.code {
                 KeyCode::Down | KeyCode::Char('j') => *scroll += 1,
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
@@ -965,6 +1185,7 @@ impl App {
                 Config::set(&self.paths, "config.toml", &["ui", "theme"], toml::Value::String(value))?;
             }
             "model" => Box::pin(self.act("model", &value)).await?,
+            "profile" => profiles::answered(self, value)?,
             "file" => self.attach(Path::new(&value), "").await?,
             "search" => {
                 if let Some((session, message)) = value.split_once(' ') {
@@ -989,6 +1210,7 @@ impl App {
     async fn answered(&mut self, kind: &str, about: &str, text: String) -> Result<()> {
         let id = self.session_id();
         match kind {
+            "profile" => profiles::answered(self, text)?,
             "pages" if !text.trim().is_empty() => self.attach(Path::new(about), &text).await?,
             "rename" if !text.trim().is_empty() => self.send("session.update", json!({"session": id, "title": text.trim()}), ""),
             "delete" if text.trim() == "delete" => self.send("session.delete", json!({"session": id}), "Deleted"),
@@ -1022,6 +1244,22 @@ impl App {
         });
     }
 
+    /// Text from the clipboard or a terminal paste goes to whatever is being typed in.
+    async fn insert(&mut self, text: String) -> Result<()> {
+        match (&mut self.gate, &mut self.overlay) {
+            (Some(g), _) => g.input.insert(text.trim()),
+            (_, Overlay::Write(w)) => w.input.insert(&text.replace('\r', "\n")),
+            (_, Overlay::Prompt(p)) => p.input.insert(text.trim()),
+            (_, Overlay::Pick(p)) => {
+                p.query.insert(text.trim());
+                p.shown = fuzzy(&p.query.text, &p.items);
+            }
+            _ if self.profiles.is_some() => {}
+            _ => return self.paste(text).await,
+        }
+        Ok(())
+    }
+
     async fn paste(&mut self, text: String) -> Result<()> {
         if let Some(path) = pasted_path(&text) {
             return self.attach(&path, "").await;
@@ -1052,19 +1290,34 @@ impl App {
         }
     }
 
-    /// The text between the start of the selection and the cursor, without the drawing characters of code blocks.
+    /// The selected text as it was written: wrapped lines joined again, rails and frames left out.
     fn selected_text(&self) -> Option<String> {
-        use unicode_width::UnicodeWidthChar;
         let ((r0, c0), (r1, c1)) = self.selection_range()?;
-        let mut out = Vec::new();
-        for r in r0..=r1 {
-            let line = self.rows.row(r)?.line.to_string();
-            let (from, to) = (if r == r0 { c0 } else { 0 }, if r == r1 { c1 } else { usize::MAX });
-            let mut at = 0;
-            let picked: String = line.chars().filter(|c| { let here = at; at += c.width().unwrap_or(0); here >= from && here <= to }).collect();
-            out.push(picked.strip_prefix("│ ").unwrap_or(&picked).trim_end().to_string());
+        Some(text_between(&self.rows, (r0, c0), (r1, c1)))
+    }
+
+    /// Open or close the section at a row. The cursor ends up on its header.
+    fn toggle(&mut self, row: usize) -> bool {
+        let Some((key, head)) = self.rows.locate(row).and_then(|(block, i)| {
+            let here = block.doc.rows[i].fold.clone();
+            // Anywhere else in a message, the first section is meant.
+            let (key, _) = here.or_else(|| block.doc.rows.iter().find_map(|r| r.fold.clone()))?;
+            let head = block.doc.rows.iter().position(|r| r.fold.as_ref().is_some_and(|f| f.1 && f.0 == key))?;
+            Some((key, row - i + head))
+        }) else {
+            return false;
+        };
+        let open = self.rows.row(head).is_some_and(|r| r.line.spans.first().is_some_and(|s| s.content.starts_with('▾')));
+        self.folds.insert(key.to_string(), !open);
+        if &*key != "live" {
+            self.follow = false;
+            self.cursor = head;
+            self.scroll = self.scroll.min(head);
+            if !self.reduced {
+                self.fold_anim = Some((key.to_string(), Instant::now(), !open));
+            }
         }
-        Some(out.join("\n"))
+        true
     }
 
     // Actions
@@ -1077,20 +1330,74 @@ impl App {
         let half = (self.areas.transcript.height / 2) as usize;
         match name {
             "quit" => self.quit = true,
+            "detach" => (self.quit, self.detach) = (true, true),
             "stop" => {
                 if self.busy() {
                     self.send("cancel", json!({"session": id}), "");
-                } else if !self.input.text.is_empty() || !self.chips.is_empty() || self.editing.is_some() {
-                    self.input.take();
-                    self.chips.clear();
-                    self.editing = None;
-                    self.draft_dirty = Some(Instant::now());
-                } else if twice {
-                    self.quit = true;
+                    self.say("Stopping");
                 } else {
-                    self.say("Press Ctrl+C again to quit");
+                    self.say("Nothing is running");
                 }
             }
+            "mode" => {
+                let next = match (arg, self.mode) {
+                    ("", Mode::Default) => Mode::Plan,
+                    ("", Mode::Plan) if self.yeeted => Mode::Yeet,
+                    ("", _) => Mode::Default,
+                    (name, _) => serde_json::from_value(json!(name)).map_err(|_| anyhow::anyhow!("use /mode default, /mode plan or /mode yeet"))?,
+                };
+                self.set_mode(next);
+            }
+            "plan" | "yeet" => {
+                self.set_mode(if name == "plan" { Mode::Plan } else { Mode::Yeet });
+                if !arg.is_empty() {
+                    Box::pin(self.submit_text(arg)).await?;
+                }
+            }
+            "go" => {
+                self.set_mode(if arg == "yeet" { Mode::Yeet } else { Mode::Default });
+                Box::pin(self.submit_text("Go ahead and carry out the plan.")).await?;
+            }
+            "cd" => {
+                let dir = expand(if arg.is_empty() { "~" } else { arg.trim_matches(['"', '\'']) }).canonicalize().with_context(|| format!("there is no folder {arg}"))?;
+                std::env::set_current_dir(&dir).with_context(|| format!("cannot work in {}", dir.display()))?;
+                (self.cwd_open, self.cwd) = (opens(&self.cfg, &dir), dir);
+                let shown = view::tilde(&self.cwd.display().to_string());
+                self.say(if self.cwd_open || self.mode == Mode::Yeet {
+                    format!("Working in {shown}")
+                } else {
+                    format!("Working in {shown}, which is too wide to open by itself. The model asks for folders inside it")
+                });
+            }
+            "allow" if arg.is_empty() => self.say("Add a folder: /allow ~/Projects/thing, or with always at the end"),
+            "allow" => {
+                let (path, always) = arg.strip_suffix(" always").map_or((arg, false), |p| (p.trim(), true));
+                let dir = expand(path.trim_matches(['"', '\''])).canonicalize().with_context(|| format!("there is no folder {path}"))?;
+                let shown = view::tilde(&dir.display().to_string());
+                if always {
+                    let mut roots = self.cfg.tools.roots.clone();
+                    if !roots.contains(&shown) {
+                        roots.push(shown.clone());
+                    }
+                    Config::set(&self.paths, "config.toml", &["tools", "roots"], toml::Value::Array(roots.into_iter().map(Into::into).collect()))?;
+                    self.reload_config()?;
+                    self.say(format!("{shown} is open to every chat from the next message"));
+                } else {
+                    let id = self.ensure_session().await?;
+                    self.send("folder.open", json!({"session": id, "path": dir}), &format!("{shown} is open to this chat"));
+                }
+            }
+            "profiles" | "prompt" => {
+                let current = self.profile_name();
+                profiles::open(self, (name == "prompt").then_some(current.as_str()));
+            }
+            "copy-selection" => match self.selected_text() {
+                Some(text) => {
+                    self.clear_selection();
+                    self.copy(text, "selection");
+                }
+                None => self.say("Drag over text to select it first"),
+            },
             "panic-lock" if !twice => self.say("Press Ctrl+L again to lock"),
             "panic-lock" | "lock" => {
                 self.lock_screen(false);
@@ -1116,6 +1423,7 @@ impl App {
                 self.editing = None;
                 (self.focus, self.follow) = (Focus::Input, true);
                 self.profile = self.cfg.session.default_profile.clone();
+                self.forget_live();
                 self.ctx = Config::profile(&self.paths, &self.profile)?.ctx;
             }
             "sidebar" => {
@@ -1125,7 +1433,7 @@ impl App {
                 }
             }
             "search" => self.pick("Search every chat", "search", vec![]),
-            "editor" => self.open_editor = Some(false),
+            "editor" => self.open_editor = Some(Outside::Message),
             "attach" if arg.is_empty() => {
                 self.pick("Attach a file", "file", vec![]);
                 let done = self.done.clone();
@@ -1194,10 +1502,10 @@ impl App {
                 self.overlay = Overlay::Text { title: "Summary of older turns".into(), text, scroll: 0 };
             }
             "tools" => {
-                let list = self.client.call("tools", json!({})).await?;
+                let list = self.client.call("tools", json!({"scope": self.reach()})).await?;
                 let row = |t: &Value| format!("{:<16} {:<6} {}\n", t["name"].as_str().unwrap_or(""), t["permission"].as_str().unwrap_or(""), t["about"].as_str().unwrap_or(""));
                 let text = list.as_array().into_iter().flatten().map(row).collect();
-                self.overlay = Overlay::Text { title: "Tools".into(), text, scroll: 0 };
+                self.overlay = Overlay::Text { title: format!("Tools in {} mode", format!("{:?}", self.mode).to_lowercase()), text, scroll: 0 };
             }
             "export" | "import" if arg.is_empty() => self.say(format!("Add a file name: /{name} ~/chat.age")),
             "export" => {
@@ -1262,7 +1570,7 @@ impl App {
             "select" => self.select = if self.select.is_some() { None } else { self.column = 0; Some((self.cursor, 0)) },
             "copy" | "copy-plain" => {
                 if let Some(text) = self.selected_text() {
-                    self.select = None;
+                    self.clear_selection();
                     self.copy(text, "selection");
                     return Ok(());
                 }
@@ -1276,17 +1584,28 @@ impl App {
                         self.copy(code, &format!("block {n}"));
                     }
                 } else if let Some(text) = self.selected().map(Message::text) {
-                    let plain = || markdown::render(&text, 10_000, &self.theme, false).rows.iter().map(|r| r.line.to_string()).filter(|l| !l.starts_with(['╭', '╰'])).map(|l| l.strip_prefix("│ ").map(str::to_string).unwrap_or(l)).collect::<Vec<_>>().join("\n");
+                    let plain = || {
+                        let mut rows = view::Rows::default();
+                        rows.add(Rc::new(view::Block_ { doc: markdown::render(&text, 10_000, &self.theme, false), message: None }));
+                        text_between(&rows, (0, 0), (rows.total.saturating_sub(1), usize::MAX - 1))
+                    };
                     let text = if name == "copy-plain" { plain() } else { text };
                     self.copy(text, "message");
                 }
             }
-            "thinking" => self.show_thinking = !self.show_thinking,
+            "thinking" => {
+                self.show_thinking = !self.show_thinking;
+                self.folds.remove("live");
+                for m in self.view.iter().flat_map(|v| &v.messages) {
+                    for (i, _) in m.parts.iter().enumerate().filter(|(_, p)| matches!(p, Part::Reasoning { .. })) {
+                        self.folds.remove(&format!("{}/{i}", m.id));
+                    }
+                }
+                self.say(if self.show_thinking { "Thinking stays open" } else { "Thinking is folded; the newest lines show while it thinks" });
+            }
             "expand" => {
-                if let Some(m) = self.selected().map(|m| m.id.clone())
-                    && !self.expanded.remove(&m)
-                {
-                    self.expanded.insert(m);
+                if !self.toggle(self.cursor) {
+                    self.say("There is nothing to open in this message");
                 }
             }
             "edit" => {
@@ -1303,7 +1622,7 @@ impl App {
             }
             "regenerate" => {
                 let m = self.selected().context("select a reply first")?.id.clone();
-                self.send("regenerate", json!({"session": id, "message": m}), "");
+                self.send("regenerate", json!({"session": id, "message": m, "scope": self.reach()}), "");
             }
             "previous-branch" | "next-branch" => {
                 let at = self.rows.message_at(self.cursor).context("select a message first")?;
@@ -1327,14 +1646,42 @@ impl App {
         Ok(())
     }
 
+    /// The place in the transcript under the mouse.
+    fn spot(&self, column: u16, row: u16) -> (usize, usize) {
+        let area = self.areas.transcript;
+        let y = row.clamp(area.y, area.bottom().saturating_sub(1)) - area.y;
+        let x = if row < area.y { 0 } else { column.saturating_sub(area.x).min(area.width.saturating_sub(1)) };
+        ((self.scroll + y as usize).min(self.rows.total.saturating_sub(1)), x as usize)
+    }
+
+    /// Move the end of a mouse selection, and scroll when the pointer is past the edge.
+    fn drag_on(&mut self) {
+        let Some(d) = &self.drag else { return };
+        let (anchor, edge, (x, y)) = (d.anchor, d.edge, d.mouse);
+        if edge != 0 {
+            self.scroll_by(edge);
+        }
+        self.follow = false;
+        self.select = Some(anchor);
+        (self.cursor, self.column) = self.spot(x, y);
+    }
+
     async fn on_mouse(&mut self, m: event::MouseEvent) -> Result<()> {
         if self.gate.is_some() || !matches!(self.overlay, Overlay::None) {
             return Ok(());
         }
+        if self.profiles.is_some() {
+            return profiles::on_mouse(self, m);
+        }
         let at = Position::new(m.column, m.row);
+        let area = self.areas.transcript;
         match m.kind {
-            MouseEventKind::ScrollUp => self.scroll_by(-3),
-            MouseEventKind::ScrollDown => self.scroll_by(3),
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.scroll_by(if m.kind == MouseEventKind::ScrollUp { -3 } else { 3 });
+                if self.drag.is_some() {
+                    self.drag_on();
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.areas.sidebar.contains(at) {
                     self.focus = Focus::Sidebar;
@@ -1346,15 +1693,53 @@ impl App {
                     }
                 } else if self.areas.input.contains(at) {
                     self.focus = Focus::Input;
-                } else if self.areas.transcript.contains(at) {
-                    self.focus = Focus::Transcript;
-                    let row = self.scroll + (m.row - self.areas.transcript.y) as usize;
+                } else if area.contains(at) && self.rows.total > 0 {
+                    let again = self.click.1 == (m.column, m.row) && self.click.2.elapsed() < Duration::from_millis(400);
+                    self.click = (if again { self.click.0 % 3 + 1 } else { 1 }, (m.column, m.row), Instant::now());
                     self.select = None;
-                    self.move_cursor(row);
-                    let code = self.rows.locate(row).and_then(|(b, i)| Some(b.doc.codes.get(b.doc.rows[i].code?)?.clone()));
-                    if let Some(code) = code {
-                        self.copy(code, "code block");
+                    let spot = self.spot(m.column, m.row);
+                    let range = match self.click.0 {
+                        2 => word_at(&self.rows, spot),
+                        3 => Some(line_at(&self.rows, spot.0)),
+                        _ => None,
+                    };
+                    self.drag = Some(Drag { anchor: range.map_or(spot, |r| r.0), moved: range.is_some(), edge: 0, mouse: (m.column, m.row) });
+                    if let Some((from, to)) = range {
+                        self.follow = false;
+                        self.select = Some(from);
+                        (self.cursor, self.column) = to;
                     }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(d) = &mut self.drag {
+                    d.mouse = (m.column, m.row);
+                    d.edge = if m.row < area.y { -1 } else { isize::from(m.row >= area.bottom()) };
+                    d.moved = true;
+                    self.drag_on();
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let Some(d) = self.drag.take() else { return Ok(()) };
+                if d.moved {
+                    if self.cfg.ui.copy_on_select
+                        && let Some(text) = self.selected_text()
+                    {
+                        self.copy(text, "selection");
+                    }
+                    return Ok(());
+                }
+                // A plain click: open a section, copy a code block, or put the cursor there.
+                let row = d.anchor.0;
+                let found = self.rows.locate(row).map(|(b, i)| {
+                    let r = &b.doc.rows[i];
+                    (r.fold.as_ref().is_some_and(|f| f.1), r.code.and_then(|c| b.doc.codes.get(c)).cloned())
+                });
+                match found {
+                    Some((true, _)) => drop(self.toggle(row)),
+                    Some((_, Some(code))) => self.copy(code, "code block"),
+                    // The focus stays, so typing after a click still goes to the message box. Tab goes to this row.
+                    _ => self.move_cursor(row),
                 }
             }
             _ => {}
@@ -1383,6 +1768,69 @@ impl App {
     fn moving(&self) -> bool {
         !self.effects.is_empty() || !self.busy_sessions.is_empty() || self.gate.as_ref().is_some_and(|g| g.working)
     }
+
+    /// True while something on screen needs smooth frames.
+    fn gliding(&self) -> bool {
+        self.busy() || self.fold_anim.is_some() || self.drag.as_ref().is_some_and(|d| d.edge != 0) || (self.overlay_open && self.overlay_since.elapsed() < view::UNFOLD_TIME)
+    }
+}
+
+/// Whether a folder is opened to the tools just by working in it.
+fn opens(cfg: &Config, dir: &Path) -> bool {
+    let reach = Reach { cwd: Some(dir.into()), ..Default::default() };
+    crate::tools::scoped(cfg, &reach, &[]).tools.roots.first().is_some_and(|r| Path::new(r) == dir.canonicalize().unwrap_or_default())
+}
+
+fn text_between(rows: &view::Rows, (r0, c0): (usize, usize), (r1, c1): (usize, usize)) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let mut out = String::new();
+    let mut first = true;
+    for r in r0..=r1 {
+        let Some(row) = rows.row(r) else { break };
+        if row.skip == markdown::DRAWN {
+            continue;
+        }
+        let from = if r == r0 { c0 } else { 0 }.max(row.skip as usize);
+        let to = if r == r1 { c1 } else { usize::MAX };
+        if !first && !row.soft {
+            out.truncate(out.trim_end_matches(' ').len());
+            out.push('\n');
+        }
+        first = false;
+        let mut at = 0;
+        out.extend(row.line.spans.iter().flat_map(|s| s.content.chars()).filter(|c| {
+            let here = at;
+            at += c.width().unwrap_or(0);
+            here >= from && here <= to
+        }));
+    }
+    out.trim_end().to_string()
+}
+
+type Range = ((usize, usize), (usize, usize));
+
+/// The word, path or address under the mouse.
+fn word_at(rows: &view::Rows, (row, column): (usize, usize)) -> Option<Range> {
+    use unicode_width::UnicodeWidthChar;
+    let r = rows.row(row).filter(|r| r.skip != markdown::DRAWN)?;
+    let mut at = 0;
+    let cells: Vec<(usize, char)> = r.line.spans.iter().flat_map(|s| s.content.chars()).map(|c| { let here = at; at += c.width().unwrap_or(0); (here, c) }).collect();
+    let hit = cells.iter().rposition(|c| c.0 <= column)?;
+    let inside = |i: usize| cells[i].0 >= r.skip as usize && (cells[i].1.is_alphanumeric() || "_-./~:@".contains(cells[i].1));
+    if column >= at || !inside(hit) {
+        return None;
+    }
+    let from = (0..=hit).rev().take_while(|i| inside(*i)).last()?;
+    let to = (hit..cells.len()).take_while(|i| inside(*i)).last()?;
+    Some(((row, cells[from].0), (row, cells[to].0)))
+}
+
+/// The whole line at a row, including the rows it was wrapped onto.
+fn line_at(rows: &view::Rows, row: usize) -> Range {
+    let soft = |r: usize| rows.row(r).is_some_and(|r| r.soft);
+    let from = (0..=row).rev().find(|r| !soft(*r)).unwrap_or(row);
+    let to = (row + 1..rows.total).take_while(|r| soft(*r)).last().unwrap_or(row);
+    ((from, 0), (to, rows.row(to).map_or(0, |r| r.line.width())))
 }
 
 /// Apply a key to a text field. False if the key means nothing here.
@@ -1458,7 +1906,10 @@ fn tree_items(all: &[Message], current: &HashSet<String>) -> Vec<Item> {
 fn external_editor(paths: &Paths, text: &str, suffix: &str) -> Result<String> {
     let path = paths.runtime.join(format!("edit-{}.{suffix}", crate::store::new_id()));
     write_private(&path, text.as_bytes())?;
-    let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
+    let set = ["VISUAL", "EDITOR"].iter().filter_map(|v| std::env::var(v).ok()).find(|v| !v.trim().is_empty());
+    let installed = |name: &&str| std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join(name).is_file());
+    let editor = set.or_else(|| ["nvim", "vim", "vi", "nano"].iter().find(|e| installed(e)).map(|e| e.to_string()));
+    let editor = editor.context("no editor was found; set $EDITOR")?;
     let status = std::process::Command::new("sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(&path).status();
     let result = std::fs::read_to_string(&path);
     let _ = std::fs::remove_file(&path);
@@ -1489,16 +1940,21 @@ impl Drop for Screen {
     }
 }
 
-pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiver<Event>, profile: Option<String>) -> Result<()> {
+pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiver<Event>, profile: Option<String>, mode: Mode) -> Result<()> {
+    // The daemon unloads the model when the last window is gone, so it has to know that this is one.
+    if client.call("window.open", json!({})).await.is_err() {
+        anyhow::bail!("lostrad is still running an older version. Restart it with: systemctl --user restart lostrad");
+    }
     let (tx, mut done) = mpsc::unbounded_channel();
-    let mut app = App::new(paths, client, tx, profile)?;
+    let mut app = App::new(paths, client, tx, profile, mode)?;
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         leave_screen();
         hook(info);
     }));
     enter_screen()?;
-    let _screen = Screen;
+    let guard = Screen;
+    app.enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
     if app.cfg.ui.images {
         app.picker = Some(ImagePicker::from_query_stdio().unwrap_or_else(|_| ImagePicker::halfblocks()));
     }
@@ -1511,7 +1967,20 @@ pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiv
     while !app.quit {
         let step = last.elapsed();
         last = Instant::now();
-        app.frame = (app.since.elapsed().as_millis() / 110) as usize;
+        let phase = view::phase(&app).0;
+        if std::mem::discriminant(&phase) != std::mem::discriminant(&app.phase) {
+            app.phase_since = Instant::now();
+        }
+        app.phase = phase;
+        let open = !matches!(app.overlay, Overlay::None);
+        if open && !app.overlay_open {
+            app.overlay_since = Instant::now();
+        }
+        app.overlay_open = open;
+        if app.drag.as_ref().is_some_and(|d| d.edge != 0) {
+            app.drag_on();
+        }
+        app.frame = (app.born.elapsed().as_millis() / 110) as usize;
         let _ = execute!(std::io::stdout(), terminal::BeginSynchronizedUpdate);
         screen.draw(|f| {
             view::draw(f, &mut app);
@@ -1539,18 +2008,14 @@ pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiv
         }
         let wait = Duration::from_millis(match () {
             _ if !app.effects.is_empty() => 16,
+            _ if app.gliding() && !app.reduced => 33,
             _ if app.moving() && !app.reduced => 110,
             _ => 1000,
         });
         let result = tokio::select! {
             input = keys.next() => match input {
                 Some(Ok(Input::Key(k))) => app.on_key(k).await,
-                Some(Ok(Input::Paste(text))) => match (&mut app.gate, &mut app.overlay) {
-                    (Some(g), _) => { g.input.insert(text.trim()); Ok(()) }
-                    (_, Overlay::Prompt(p)) => { p.input.insert(text.trim()); Ok(()) }
-                    (_, Overlay::Pick(p)) => { p.query.insert(text.trim()); p.shown = fuzzy(&p.query.text, &p.items); Ok(()) }
-                    _ => app.paste(text).await,
-                },
+                Some(Ok(Input::Paste(text))) => app.insert(text).await,
                 Some(Ok(Input::Mouse(m))) => app.on_mouse(m).await,
                 Some(Ok(_)) => Ok(()),
                 _ => break,
@@ -1579,24 +2044,30 @@ pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiv
         if app.draft_dirty.is_some_and(|d| d.elapsed() > Duration::from_secs(1)) {
             app.save_draft().await;
         }
-        if let Some(for_approval) = app.open_editor.take() {
-            let text = match app.approval().filter(|_| for_approval) {
-                Some(a) => serde_json::to_string_pretty(&a.args)?,
-                None => app.input.text.clone(),
+        if let Some(what) = app.open_editor.take() {
+            let text = match (what, &app.overlay, app.approval()) {
+                (Outside::Approval, _, Some(a)) => serde_json::to_string_pretty(&a.args)?,
+                (Outside::Write, Overlay::Write(w), _) => w.input.text.clone(),
+                _ => app.input.text.clone(),
             };
             drop(keys);
             leave_screen();
-            let edited = external_editor(&app.paths, &text, if for_approval { "json" } else { "md" });
+            let edited = external_editor(&app.paths, &text, if what == Outside::Approval { "json" } else { "md" });
             enter_screen()?;
             screen.clear()?;
             keys = EventStream::new();
-            match edited {
-                Err(e) => app.fail(e),
-                Ok(text) if !for_approval => {
+            match (edited, what) {
+                (Err(e), _) => app.fail(e),
+                (Ok(text), Outside::Message) => {
                     app.input.set(text.trim_end().into());
                     app.draft_dirty = Some(Instant::now());
                 }
-                Ok(text) => match (serde_json::from_str::<Value>(&text), app.approval()) {
+                (Ok(text), Outside::Write) => {
+                    if let Overlay::Write(w) = &mut app.overlay {
+                        w.input.set(text.trim_end().into());
+                    }
+                }
+                (Ok(text), Outside::Approval) => match (serde_json::from_str::<Value>(&text), app.approval()) {
                     (Ok(args @ Value::Object(_)), Some(a)) => app.send("approve", json!({"id": a.id, "allow": true, "args": args}), ""),
                     (_, Some(_)) => app.fail("those arguments are not a JSON object; nothing was run"),
                     _ => {}
@@ -1604,7 +2075,18 @@ pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiv
             }
         }
     }
+    // Ctrl+C closes at once, so a text that was never sent has to survive it.
+    if app.gate.is_none() && app.view.is_none() && !app.input.text.trim().is_empty() && !app.input.text.starts_with('/') && app.ensure_session().await.is_ok() {
+        app.draft_dirty = Some(Instant::now());
+    }
     app.save_draft().await;
+    if app.detach {
+        let _ = app.client.call("window.detach", json!({})).await;
+    }
+    drop(guard);
+    if matches!(app.engine, State::Ready { .. } | State::Starting { .. }) {
+        println!("{}", if app.detach { "The model keeps running. `lostra stop` frees its memory." } else { "Unloading the model." });
+    }
     Ok(())
 }
 
@@ -1626,6 +2108,47 @@ mod tests {
         let items: Vec<Item> = ["src/main.rs", "README.md"].map(|l| Item { label: l.into(), detail: String::new(), value: l.into() }).into();
         assert_eq!(fuzzy("mnrs", &items), [0]);
         assert_eq!(fuzzy("", &items), [0, 1]);
+    }
+
+    fn dusk() -> Theme {
+        theme::load(&crate::config::test_paths(tempfile::tempdir().unwrap().path()), "lostra-dusk").unwrap()
+    }
+
+    #[test]
+    fn selected_text_is_what_was_written() {
+        let text = "One paragraph that is long enough to wrap over more than one row.\n\n- an item that also has to wrap somewhere\n\n```sh\necho 'a long command that wraps too' --flag\n  indented\n```\n\nlast";
+        let mut rows = view::Rows::default();
+        rows.add(Rc::new(view::Block_ { doc: markdown::render(text, 24, &dusk(), false), message: None }));
+        let all = text_between(&rows, (0, 0), (rows.total - 1, 500));
+        for want in ["One paragraph that is long enough to wrap over more than one row.", "an item that also has to wrap somewhere", "echo 'a long command that wraps too' --flag\n  indented"] {
+            assert!(all.contains(want), "{want:?} missing in {all:?}");
+        }
+        assert!(!all.contains(['│', '╭', '╰']) && all.ends_with("\n\nlast"), "{all:?}");
+
+        assert_eq!(word_at(&rows, (0, 5)).map(|(a, b)| text_between(&rows, a, b)).as_deref(), Some("paragraph"));
+        assert_eq!(word_at(&rows, (0, 3)), None, "between words");
+        let (from, to) = line_at(&rows, 1);
+        assert_eq!(text_between(&rows, from, to), "One paragraph that is long enough to wrap over more than one row.");
+    }
+
+    #[test]
+    fn sections_open_and_close() {
+        let t = dusk();
+        let m = |role, parts| Message::new("s", None, role, parts);
+        let call = m(Role::Assistant, vec![Part::Reasoning { text: "hm\nyes".into(), secs: 3.0 }, Part::ToolCall { id: "1".into(), name: "shell".into(), args: r#"{"command":"ls -l"}"#.into() }]);
+        let result = |ok, text: &str| m(Role::Tool, vec![Part::ToolResult { id: "1".into(), name: "shell".into(), text: text.into(), ok, handle: None }]);
+        let args = HashMap::from([("1", r#"{"command":"ls -l"}"#)]);
+        let draw = |m: &Message, open: bool, answered: &HashSet<&str>| {
+            let look = view::Look { t: &t, width: 60, sibling: None, open: &|_, _| open, args: &args, answered, show_thinking: false, tight: false, busy: false };
+            view::message_block(m, &look).rows.iter().map(|r| r.line.to_string()).collect::<Vec<_>>().join("\n")
+        };
+        let (none, one) = (HashSet::new(), HashSet::from(["1"]));
+        assert_eq!(draw(&call, false, &one), "▸ Thought for 3s\n");
+        assert_eq!(draw(&call, true, &one), "▾ Thought for 3s\n│ hm\n│ yes\n");
+        assert!(draw(&call, false, &none).contains("shell  ls -l  did not run"));
+        assert_eq!(draw(&result(true, "a\nb"), false, &one), "▸ ✓ shell  ls -l  2 lines\n");
+        assert_eq!(draw(&result(true, "a\nb"), true, &one), "▾ ✓ shell  ls -l  2 lines\n│ $ ls -l\n│ a\n│ b\n");
+        assert!(draw(&result(false, "boom\nmore"), false, &one).contains("failed\n  boom"), "a failure shows its reason while closed");
     }
 
     #[test]

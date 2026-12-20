@@ -1,8 +1,9 @@
 //! Drawing. Reads the app state and records where things ended up, for the mouse and the cursor.
 use super::keys::{ACTIONS, Scope};
-use super::markdown::{self, Doc, Row};
-use super::theme::Theme;
+use super::markdown::{self, DRAWN, Doc, Row};
+use super::theme::{Theme, mix};
 use super::{App, Focus, Overlay};
+use crate::config::Mode;
 use crate::context::clip;
 use crate::engine::State;
 use crate::store::{Message, Part, Role};
@@ -11,11 +12,18 @@ use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use std::collections::{HashMap, HashSet};
+use std::f32::consts::TAU;
 use std::rc::Rc;
+use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
 pub const SPINNER: [&str; 8] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇", "⠏", "⠹"];
 const THUMB_ROWS: u16 = 10;
+/// How much of the model's thinking shows while it thinks.
+const LIVE_THINKING: usize = 8;
+pub const FOLD_TIME: Duration = Duration::from_millis(160);
+pub const UNFOLD_TIME: Duration = Duration::from_millis(110);
 
 pub struct Block_ {
     pub doc: Doc,
@@ -32,6 +40,11 @@ pub struct Rows {
 }
 
 impl Rows {
+    pub fn add(&mut self, block: Rc<Block_>) {
+        self.starts.push(self.total);
+        self.total += block.doc.rows.len();
+        self.blocks.push(block);
+    }
     pub fn locate(&self, row: usize) -> Option<(&Block_, usize)> {
         let i = self.starts.partition_point(|s| *s <= row).checked_sub(1)?;
         let block = &self.blocks[i];
@@ -48,6 +61,12 @@ impl Rows {
     }
 }
 
+/// Starts fast and settles.
+fn ease(elapsed: Duration, length: Duration) -> f32 {
+    let t = (elapsed.as_secs_f32() / length.as_secs_f32()).min(1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
 pub fn tokens(n: usize) -> String {
     if n >= 1000 { format!("{}K", (n + 500) / 1000) } else { n.to_string() }
 }
@@ -56,46 +75,100 @@ fn seconds(s: f32) -> String {
     if s >= 60.0 { format!("{}m {}s", s as u32 / 60, s as u32 % 60) } else { format!("{}s", s.round()) }
 }
 
-fn thinking(doc: &mut Doc, text: &str, label: String, open: bool, width: usize, t: &Theme) {
-    let style = Style::new().fg(t.thinking).add_modifier(Modifier::ITALIC);
-    doc.rows.push(Line::styled(format!("{} {label}", if open { "▾" } else { "▸" }), style).into());
-    if open {
-        doc.rows.extend(markdown::plain(text.trim(), width, style, "  "));
+/// A path the way people write it.
+pub fn tilde(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    match path.strip_prefix(&home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
+        _ => path.into(),
     }
 }
 
-pub fn message_block(m: &Message, sibling: Option<(u64, u64)>, expanded: bool, show_thinking: bool, width: usize, t: &Theme) -> Doc {
+/// What a tool call is about, in one line.
+fn gist(name: &str, args: &serde_json::Value) -> String {
+    let text = |k: &str| args[k].as_str().map(|s| s.lines().next().unwrap_or("").to_string());
+    match name {
+        "grep" => format!("{:?} in {}", text("pattern").unwrap_or_default(), tilde(&text("path").unwrap_or_default())),
+        _ => ["command", "query", "url", "path", "handle"].iter().find_map(|k| text(k)).map(|s| tilde(&s)).unwrap_or_else(|| {
+            let pairs = args.as_object().into_iter().flatten();
+            pairs.map(|(k, v)| format!("{k} {}", v.as_str().map_or_else(|| v.to_string(), str::to_string))).collect::<Vec<_>>().join("  ").replace('\n', " ")
+        }),
+    }
+}
+
+/// What a message needs to know about its surroundings.
+pub struct Look<'a> {
+    pub t: &'a Theme,
+    pub width: usize,
+    pub sibling: Option<(u64, u64)>,
+    /// Whether a section is open, by its number in the message and its usual state.
+    pub open: &'a dyn Fn(usize, bool) -> bool,
+    /// Arguments of the calls this message answers, by call id.
+    pub args: &'a HashMap<&'a str, &'a str>,
+    pub answered: &'a HashSet<&'a str>,
+    pub show_thinking: bool,
+    /// The next message is another tool result, so no gap is needed.
+    pub tight: bool,
+    pub busy: bool,
+}
+
+struct Section<'a> {
+    doc: &'a mut Doc,
+    key: Rc<str>,
+    open: bool,
+}
+
+impl Section<'_> {
+    fn head(&mut self, mut spans: Vec<Span<'static>>, t: &Theme) {
+        spans.insert(0, Span::styled(if self.open { "▾ " } else { "▸ " }, Style::new().fg(t.muted)));
+        self.doc.rows.push(Row { line: Line::from(spans), fold: Some((self.key.clone(), true)), skip: 2, ..Default::default() });
+    }
+    fn body(&mut self, rows: impl IntoIterator<Item = Row>) {
+        if self.open {
+            let key = self.key.clone();
+            self.doc.rows.extend(rows.into_iter().map(|r| Row { fold: Some((key.clone(), false)), ..r }));
+        }
+    }
+}
+
+fn diff_rows(text: &str, width: usize, t: &Theme) -> Vec<Row> {
+    let color = |l: &str| match l.chars().next() {
+        Some('+') => t.code[1],
+        Some('-') => t.error,
+        Some('@') => t.muted,
+        _ => t.text,
+    };
+    let rail = Style::new().fg(t.muted);
+    text.lines().flat_map(|l| markdown::plain(&l.replace('\t', "    "), width, Style::new().fg(color(l)), "│ ", rail)).collect()
+}
+
+pub fn message_block(m: &Message, look: &Look) -> Doc {
+    let (t, width) = (look.t, look.width);
     let mut doc = Doc::default();
     let muted = Style::new().fg(t.muted);
-    let (name, color) = match m.role {
-        Role::User => ("You", t.user),
-        Role::Assistant => ("Lostra", t.assistant),
-        Role::Tool => ("", t.tool),
-    };
-    if m.role != Role::Tool {
-        let mut head = vec![Span::styled(name, Style::new().fg(color).add_modifier(Modifier::BOLD))];
-        if let Some((at, of)) = sibling {
-            head.push(Span::styled(format!("  [ {at}/{of} ]"), Style::new().fg(t.accent)));
-        }
-        if m.pinned {
-            head.push(Span::styled("  pinned", Style::new().fg(t.warning)));
-        }
-        if let Some(s) = m.stats.as_ref().filter(|s| s.output_tokens > 0) {
-            head.push(Span::styled(format!("  {:.0} tok/s", s.tps), muted));
-        }
-        doc.rows.push(Line::from(head).into());
+    let rail = Style::new().fg(t.user);
+    let mut about = Vec::new();
+    if let Some((at, of)) = look.sibling {
+        about.push(Span::styled(format!("version {at} of {of}  "), Style::new().fg(t.accent)));
     }
-    for part in &m.parts {
+    if m.pinned {
+        about.push(Span::styled("kept through compaction  ", Style::new().fg(t.warning)));
+    }
+    if m.role == Role::User && !about.is_empty() {
+        about.insert(0, Span::styled("▌ ", rail));
+        doc.rows.push(Row { line: Line::from(std::mem::take(&mut about)), skip: DRAWN, ..Default::default() });
+    }
+    let calls = m.parts.iter().any(|p| matches!(p, Part::ToolCall { .. }));
+    for (i, part) in m.parts.iter().enumerate() {
+        let key: Rc<str> = format!("{}/{i}", m.id).into();
         match part {
-            Part::Reasoning { text, secs } => thinking(&mut doc, text, format!("Thought for {}", seconds(*secs)), show_thinking, width, t),
-            Part::Text { text } if m.role == Role::User => {
-                for mut row in markdown::plain(text, width, Style::new().fg(t.text), "") {
-                    if row.line.width() == 0 {
-                        row = Row::default();
-                    }
-                    doc.rows.push(row);
-                }
+            Part::Reasoning { text, secs } => {
+                let mut s = Section { open: (look.open)(i, look.show_thinking), key, doc: &mut doc };
+                let label = if *secs >= 1.0 { format!("Thought for {}", seconds(*secs)) } else { "Thought briefly".into() };
+                s.head(vec![Span::styled(label, Style::new().fg(t.thinking))], t);
+                s.body(markdown::plain(text.trim(), width, Style::new().fg(t.thinking), "│ ", muted));
             }
+            Part::Text { text } if m.role == Role::User => doc.rows.extend(markdown::plain(text, width, Style::new().fg(t.text), "▌ ", rail)),
             Part::Text { text } => {
                 let mut body = markdown::render(text, width, t, true);
                 let known = doc.codes.len();
@@ -104,43 +177,78 @@ pub fn message_block(m: &Message, sibling: Option<(u64, u64)>, expanded: bool, s
                 doc.codes.append(&mut body.codes);
             }
             Part::Document { name, text } => {
-                let size = format!("▤ {name}  ({} lines)", text.lines().count());
-                doc.rows.push(Line::styled(clip_width(&size, width), Style::new().fg(t.tool)).into());
-                if expanded {
-                    doc.rows.extend(markdown::plain(text, width, muted, "  "));
-                }
+                let mut s = Section { open: (look.open)(i, false), key, doc: &mut doc };
+                s.head(vec![Span::styled(clip_width(name, width.saturating_sub(16)), Style::new().fg(t.tool)), Span::styled(format!("  {} lines", text.lines().count()), muted)], t);
+                s.body(markdown::plain(text, width, muted, "│ ", muted));
             }
             Part::Image { blob, name, .. } => {
                 doc.rows.push(Line::styled(clip_width(&format!("▧ {name}"), width), Style::new().fg(t.tool)).into());
-                if m.role == Role::User || expanded {
-                    doc.rows.extend((0..THUMB_ROWS).map(|i| Row { image: Some((blob.clone(), i)), ..Default::default() }));
+                doc.rows.extend((0..THUMB_ROWS).map(|i| Row { image: Some((blob.clone(), i)), skip: DRAWN, ..Default::default() }));
+            }
+            // An answered call is drawn with its result, a running one at the end of the chat.
+            Part::ToolCall { id, name, args } => {
+                if !look.busy && !look.answered.contains(id.as_str()) {
+                    let args = serde_json::from_str(args).unwrap_or_default();
+                    let line = vec![
+                        Span::styled(format!("✗ {name}  "), Style::new().fg(t.warning)),
+                        Span::styled(clip_width(&gist(name, &args), width.saturating_sub(name.width() + 16)), muted),
+                        Span::styled("  did not run", Style::new().fg(t.warning)),
+                    ];
+                    doc.rows.push(Line::from(line).into());
                 }
             }
-            Part::ToolCall { name, args, .. } => {
-                let args: String = match serde_json::from_str::<serde_json::Value>(args) {
-                    Ok(serde_json::Value::Object(o)) => {
-                        o.iter().map(|(k, v)| format!("{k}={}", v.as_str().map_or_else(|| v.to_string(), str::to_string))).collect::<Vec<_>>().join("  ")
-                    }
-                    _ => args.clone(),
+            Part::ToolResult { id, name, text, ok, .. } => {
+                let args: serde_json::Value = look.args.get(id.as_str()).and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
+                let edit = ["write_file", "edit_file"].contains(&name.as_str());
+                let mut s = Section { open: (look.open)(i, false), key, doc: &mut doc };
+                let count = |c: char| text.lines().skip(1).filter(|l| l.starts_with(c)).count();
+                let sum = match (ok, edit) {
+                    (false, _) => "failed".into(),
+                    (_, true) => format!("+{} −{}", count('+'), count('-')),
+                    _ => match text.lines().count() {
+                        0 | 1 => String::new(),
+                        n => format!("{n} lines"),
+                    },
                 };
-                let args = args.replace('\n', " ");
-                let mut line = vec![Span::styled(format!("→ {name}  "), Style::new().fg(t.tool).add_modifier(Modifier::BOLD))];
-                line.push(Span::styled(clip_width(&args, width.saturating_sub(name.width() + 4)), muted));
-                doc.rows.push(Line::from(line).into());
-            }
-            Part::ToolResult { name, text, ok, .. } => {
+                let room = width.saturating_sub(name.width() + sum.width() + 8);
                 let (mark, color) = if *ok { ("✓", t.tool) } else { ("✗", t.error) };
-                let lines = text.lines().count();
-                let folded = !expanded && lines > 4;
-                let hint = if folded { format!("  {lines} lines, Enter expands") } else { String::new() };
-                let head = vec![Span::styled(format!("{mark} {name}"), Style::new().fg(color)), Span::styled(hint, muted)];
-                doc.rows.push(Line::from(head).into());
-                let shown: String = text.lines().take(if folded { 3 } else { 1000 }).map(|l| format!("{}\n", clip(l, 2000))).collect();
-                doc.rows.extend(markdown::plain(&shown, width, muted, "│ "));
+                s.head(
+                    vec![
+                        Span::styled(format!("{mark} {name}  "), Style::new().fg(color)),
+                        Span::styled(clip_width(&gist(name, &args), room), Style::new().fg(t.text)),
+                        Span::styled(format!("  {sum}"), if *ok { muted } else { Style::new().fg(t.error) }),
+                    ],
+                    t,
+                );
+                if !ok && !s.open {
+                    // The reason is worth a line even when the rest stays closed.
+                    let why = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                    s.doc.rows.push(Line::styled(format!("  {}", clip_width(why, width.saturating_sub(2))), Style::new().fg(t.error)).into());
+                }
+                if s.open && !edit {
+                    let shown: String = match args["command"].as_str() {
+                        Some(command) => command.lines().enumerate().map(|(i, l)| format!("{} {l}\n", if i == 0 { "$" } else { " " })).collect(),
+                        None if args.as_object().is_some_and(|o| o.len() > 1) => {
+                            args.as_object().into_iter().flatten().map(|(k, v)| format!("{k}: {}\n", clip(&v.as_str().map_or_else(|| v.to_string(), str::to_string), 500))).collect()
+                        }
+                        None => String::new(),
+                    };
+                    s.body(markdown::plain(&shown, width, Style::new().fg(t.tool), "│ ", muted));
+                }
+                let shown: String = text.lines().take(1000).map(|l| format!("{}\n", clip(l, 2000))).collect();
+                s.body(if edit && *ok { diff_rows(&shown, width, t) } else { markdown::plain(&shown, width, muted, "│ ", muted) });
             }
         }
     }
-    doc.rows.push(Row::default());
+    if let Some(s) = m.stats.as_ref().filter(|s| m.role == Role::Assistant && !calls && s.output_tokens > 0) {
+        about.push(Span::styled(format!("{:.0} tok/s  {}", s.tps, seconds(s.secs)), muted));
+    }
+    if !about.is_empty() {
+        doc.rows.push(Row { line: Line::from(about), skip: DRAWN, ..Default::default() });
+    }
+    if !look.tight && !doc.rows.is_empty() {
+        doc.rows.push(Row::default());
+    }
     doc
 }
 
@@ -161,58 +269,165 @@ pub fn clip_width(s: &str, width: usize) -> String {
     out + "…"
 }
 
+
+/// Show only the first part of one section, for the moment it opens or closes.
+fn trim_section(doc: &mut Doc, key: &str, share: f32, window: usize) {
+    let inside = |r: &Row| r.fold.as_ref().is_some_and(|f| !f.1 && &*f.0 == key);
+    let total = doc.rows.iter().filter(|r| inside(r)).count();
+    let keep = (total.min(window) as f32 * share).ceil() as usize;
+    let mut seen = 0;
+    doc.rows.retain(|r| !inside(r) || { seen += 1; seen <= keep });
+}
+
+/// The newest words are still settling: they come up from the background color.
+fn fade_tail(row: &mut Row, t: &Theme, columns: usize) {
+    let mut cells: Vec<(char, Style)> = row.line.spans.iter().flat_map(|s| s.content.chars().map(|c| (c, s.style))).collect();
+    let from = cells.len().saturating_sub(columns).max(row.skip as usize);
+    for (i, cell) in cells.iter_mut().enumerate().skip(from) {
+        let share = (i - from + 1) as f32 / columns as f32;
+        cell.1 = cell.1.fg(mix(cell.1.fg.unwrap_or(t.text), t.background, share * 0.65));
+    }
+    row.line = Line::from(cells.into_iter().map(|(c, s)| Span::styled(c.to_string(), s)).collect::<Vec<_>>());
+}
+
+/// The reply as it is being written.
+fn live_block(app: &mut App, width: usize) -> Doc {
+    let t = app.theme;
+    let muted = Style::new().fg(t.muted);
+    let mut doc = Doc::default();
+    let (reasoning, text) = &app.partial;
+    let thinking = text.is_empty();
+    // Once the answer starts, the thinking window closes by itself.
+    let share = match app.answer_since {
+        Some(since) if !app.show_thinking && !app.reduced => 1.0 - ease(since.elapsed(), FOLD_TIME * 2),
+        Some(_) if !app.show_thinking => 0.0,
+        _ => 1.0,
+    };
+    if !reasoning.trim().is_empty() {
+        let open = app.folds.get("live").copied().unwrap_or(thinking || app.show_thinking || share > 0.0);
+        let mut s = Section { key: "live".into(), open, doc: &mut doc };
+        let secs = app.think_secs();
+        s.head(vec![Span::styled(if thinking { format!("Thinking  {}", seconds(secs)) } else { format!("Thought for {}", seconds(secs)) }, Style::new().fg(t.thinking))], &t);
+        let cap = if app.show_thinking { usize::MAX } else { (LIVE_THINKING as f32 * share).ceil() as usize };
+        // Wrap whole lines from the end, so only what is visible is laid out and nothing jumps around.
+        let mut rows: Vec<Row> = Vec::new();
+        for line in reasoning.trim().lines().rev() {
+            if rows.len() > cap {
+                break;
+            }
+            let mut wrapped = markdown::plain(if line.is_empty() { " " } else { line }, width, Style::new().fg(t.thinking), "│ ", muted);
+            wrapped.append(&mut rows);
+            rows = wrapped;
+        }
+        let hidden = rows.len().saturating_sub(cap);
+        rows.drain(..hidden);
+        if hidden > 0 && rows.len() >= 4 {
+            for (row, share) in rows.iter_mut().zip([0.65, 0.35]) {
+                row.line.spans.iter_mut().for_each(|s| s.style.fg = s.style.fg.map(|c| mix(c, t.background, share)));
+            }
+        }
+        if thinking && !app.reduced && let Some(last) = rows.last_mut() {
+            fade_tail(last, &t, 12);
+        }
+        s.body(rows);
+    }
+    if !text.is_empty() {
+        if app.live_doc.as_ref().is_none_or(|l| (l.0, l.1) != (text.len(), width)) {
+            // Plain code while it streams; colors come when the message is done.
+            app.live_doc = Some((text.len(), width, markdown::render(text, width, &t, false)));
+        }
+        let mut body = app.live_doc.as_ref().map(|l| l.2.clone()).unwrap_or_default();
+        if !app.reduced && let Some(last) = body.rows.iter_mut().rev().find(|r| r.skip != DRAWN) {
+            fade_tail(last, &t, 14);
+        }
+        doc.rows.append(&mut body.rows);
+        doc.codes = body.codes;
+    }
+    if let Some(v) = &app.view {
+        let last = v.messages.iter().rposition(|m| m.role != Role::Tool).filter(|i| v.messages[*i].role == Role::Assistant);
+        let answered = last.map(|i| around(&v.messages, i).1).unwrap_or_default();
+        let last = last.map(|i| &v.messages[i]);
+        let spin = if app.reduced { "•" } else { SPINNER[app.frame % 8] };
+        for part in last.into_iter().flat_map(|m| &m.parts) {
+            if let Part::ToolCall { id, name, args } = part
+                && !answered.contains(id.as_str())
+            {
+                let args = serde_json::from_str(args).unwrap_or_default();
+                let line = vec![
+                    Span::styled(format!("  {spin} {name}  "), Style::new().fg(t.tool)),
+                    Span::styled(clip_width(&gist(name, &args), width.saturating_sub(name.width() + 8)), Style::new().fg(t.text)),
+                ];
+                doc.rows.push(Line::from(line).into());
+            }
+        }
+    }
+    if !doc.rows.is_empty() {
+        doc.rows.push(Row::default());
+    }
+    doc
+}
+
+/// The arguments behind the results in a message, and which of its calls were answered. Engines may use the same
+/// call ids again in later replies, so only the neighbours count.
+fn around(messages: &[Message], at: usize) -> (HashMap<&str, &str>, HashSet<&str>) {
+    let calls = messages[..=at].iter().rev().find(|m| m.role != Role::Tool).into_iter().flat_map(|m| &m.parts);
+    let results = messages[at + 1..].iter().take_while(|m| m.role == Role::Tool).flat_map(|m| &m.parts);
+    (
+        calls.filter_map(|p| if let Part::ToolCall { id, args, .. } = p { Some((id.as_str(), args.as_str())) } else { None }).collect(),
+        results.filter_map(|p| if let Part::ToolResult { id, .. } = p { Some(id.as_str()) } else { None }).collect(),
+    )
+}
+
 /// Lay out the transcript, reusing finished messages that have not changed.
 pub fn layout(app: &mut App, width: usize) {
-    if app.cache_key != (width, app.theme_name.clone(), app.show_thinking) {
+    let look = (width, app.theme_name.clone(), app.show_thinking);
+    if app.cache_key != look {
         app.cache.clear();
-        app.cache_key = (width, app.theme_name.clone(), app.show_thinking);
+        app.cache_key = look;
+    }
+    if app.fold_anim.as_ref().is_some_and(|a| a.1.elapsed() >= FOLD_TIME) {
+        app.fold_anim = None;
     }
     let mut rows = Rows::default();
-    let add = |rows: &mut Rows, block: Rc<Block_>| {
-        rows.starts.push(rows.total);
-        rows.total += block.doc.rows.len();
-        rows.blocks.push(block);
-    };
+    let window = app.areas.transcript.height.max(1) as usize;
+    let busy = app.busy();
     if let Some(v) = &app.view {
         for (i, m) in v.messages.iter().enumerate() {
             let sibling = v.siblings.get(&m.id).copied();
-            let expanded = app.expanded.contains(&m.id);
-            let key = (i, m.id.clone(), sibling, expanded, m.pinned);
-            let block = app.cache.entry(key).or_insert_with(|| {
-                Rc::new(Block_ { doc: message_block(m, sibling, expanded, app.show_thinking, width, &app.theme), message: Some(i) })
-            });
-            add(&mut rows, block.clone());
+            let anim = app.fold_anim.as_ref().filter(|a| a.0.split_once('/').is_some_and(|k| k.0 == m.id));
+            let open = |part: usize, usual: bool| {
+                let key = format!("{}/{part}", m.id);
+                // While it closes, the section is still drawn.
+                anim.is_some_and(|a| a.0 == key) || app.folds.get(&key).copied().unwrap_or(usual)
+            };
+            let tight = v.messages.get(i + 1).is_some_and(|n| n.role == Role::Tool) && m.role != Role::User;
+            let (args, answered) = around(&v.messages, i);
+            let look = Look { t: &app.theme, width, sibling, open: &open, args: &args, answered: &answered, show_thinking: app.show_thinking, tight, busy };
+            let block = if let Some((key, since, opening)) = anim {
+                let mut doc = message_block(m, &look);
+                let share = ease(since.elapsed(), FOLD_TIME);
+                trim_section(&mut doc, key, if *opening { share } else { 1.0 - share }, window);
+                Rc::new(Block_ { doc, message: Some(i) })
+            } else {
+                // Two bits per section: what it does when it is usually closed, and when it is usually open.
+                let mask = (0..m.parts.len().min(64)).fold(0u128, |bits, p| bits | (u128::from(open(p, false)) << p) | (u128::from(open(p, true)) << (64 + p)));
+                let key = (i, m.id.clone(), sibling, mask, (m.pinned, tight, busy));
+                app.cache.entry(key).or_insert_with(|| Rc::new(Block_ { doc: message_block(m, &look), message: Some(i) })).clone()
+            };
+            rows.add(block);
             for c in v.compactions.iter().filter(|c| c.upto == m.id && c.kind != "draft") {
-                let what = if c.kind == "summary" { "summarised" } else { "trimmed" };
-                let text = format!("── {} turns {what} for the model, {} tokens saved; the originals stay here ──", c.turns, tokens(c.saved));
+                let what = if c.kind == "summary" { "turns above are summarised for the model" } else { "turns above reach the model without their old tool output" };
+                let text = format!("{} {what}, which saves {} tokens. You still have all of it.", c.turns, tokens(c.saved));
                 let mut doc = Doc::default();
-                doc.rows.push(Line::styled(clip_width(&text, width), Style::new().fg(app.theme.warning)).into());
+                doc.rows.extend(markdown::plain(&text, width, Style::new().fg(app.theme.warning), "┄ ", Style::new().fg(app.theme.muted)));
                 doc.rows.push(Row::default());
-                add(&mut rows, Rc::new(Block_ { doc, message: Some(i) }));
+                rows.add(Rc::new(Block_ { doc, message: Some(i) }));
             }
         }
     }
-    if app.busy() {
-        let mut doc = Doc::default();
-        let t = &app.theme;
-        let (reasoning, text) = &app.partial;
-        if !reasoning.is_empty() || !text.is_empty() {
-            doc.rows.push(Line::styled("Lostra", Style::new().fg(t.assistant).add_modifier(Modifier::BOLD)).into());
-        }
-        if !reasoning.is_empty() {
-            let open = text.is_empty() || app.show_thinking;
-            thinking(&mut doc, reasoning, if text.is_empty() { "Thinking".into() } else { "Thought".into() }, open, width, t);
-        }
-        if !text.is_empty() {
-            // Plain code while it streams; colors come when the message is done.
-            let body = markdown::render(text, width, t, false);
-            doc.rows.extend(body.rows);
-            if let Some(last) = doc.rows.last_mut() {
-                last.line.spans.push(Span::styled("▍", Style::new().fg(t.accent)));
-            }
-        }
-        doc.rows.push(Row::default());
-        add(&mut rows, Rc::new(Block_ { doc, message: None }));
+    if busy {
+        let doc = live_block(app, width);
+        rows.add(Rc::new(Block_ { doc, message: None }));
     }
     app.rows = rows;
 }
@@ -229,6 +444,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_gate(f, area, gate, &t);
         return;
     }
+    if app.profiles.is_some() {
+        super::profiles::draw(f, area, app);
+        draw_overlay(f, area, app);
+        return;
+    }
     let side = if app.sidebar && area.width >= 70 { 30 } else { 0 };
     let [list, main] = Layout::horizontal([Constraint::Length(side), Constraint::Min(20)]).areas(area);
     app.areas.sidebar = list;
@@ -238,16 +458,18 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let inner = main.width.saturating_sub(4) as usize;
     let input_rows = if app.approval().is_some() { 0 } else { app.input.lines(inner).len().clamp(1, 10) as u16 };
     let chips = u16::from(!app.chips.is_empty() || app.editing.is_some());
-    let approval = app.approval().map(|a| (a.preview.lines().count() as u16 + 5).clamp(7, area.height / 2));
+    let approval = app.approval().map(|a| (a.preview.lines().count() as u16 + 5 + a.folders.len() as u16).clamp(7, (area.height / 2).max(7)));
     let bottom = approval.unwrap_or(input_rows + 2 + chips);
-    let [transcript, activity, box_area, status] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(1), Constraint::Length(bottom), Constraint::Length(1)]).areas(main);
+    let said = notice_lines(app, main.width.saturating_sub(4)).clamp(1, 6.min(area.height / 4).max(1));
+    let [transcript, notice, box_area, status] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(said), Constraint::Length(bottom), Constraint::Length(1)]).areas(main);
     draw_transcript(f, transcript, app);
-    draw_activity(f, activity, app);
+    draw_notice(f, notice, app);
     if approval.is_some() {
         draw_approval(f, box_area, app);
     } else {
         draw_input(f, box_area, chips, app);
+        draw_hints(f, main, box_area, app);
     }
     draw_status(f, status, app);
     draw_overlay(f, area, app);
@@ -348,11 +570,39 @@ fn draw_sidebar(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_widget(Paragraph::new(text), inner);
 }
 
+fn draw_empty(f: &mut Frame, area: Rect, app: &App) {
+    let t = &app.theme;
+    let muted = Style::new().fg(t.muted);
+    let cwd = tilde(&app.cwd.display().to_string());
+    let folder = match app.mode {
+        Mode::Yeet => "full access from here",
+        _ if app.cwd_open => "open to this chat",
+        _ => "not opened: too wide; use /cd or /allow",
+    };
+    let effort = app.view.as_ref().map_or("high", |v| v.session.think.as_str());
+    let row = |a: String, b: String| Line::from(vec![Span::styled(format!("{a:<24}"), Style::new().fg(t.text)), Span::styled(b, muted)]);
+    let mut lines = vec![
+        Line::styled("What do you need?", Style::new().fg(t.accent).add_modifier(Modifier::BOLD)),
+        Line::default(),
+        row(app.profile_name(), format!("{} context, thinking {effort}", tokens(app.ctx))),
+        row(clip_width(&cwd, 23), folder.into()),
+        Line::default(),
+        row("/".into(), "every command, explained as you type".into()),
+        row("Shift+Tab".into(), "plan first, then change things".into()),
+        row("Ctrl+P".into(), "models, sampling and prompts".into()),
+    ];
+    if let State::Failed { error } = &app.engine {
+        lines.extend([Line::default(), Line::styled(clip(error, 500), Style::new().fg(t.error))]);
+    }
+    let y = area.height.saturating_sub(lines.len() as u16) / 3;
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), Rect { y: area.y + y, height: area.height - y, ..area });
+}
+
 fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
     let t = app.theme;
     let inner = area.inner(Margin::new(2, 0));
-    layout(app, inner.width as usize);
     app.areas.transcript = inner;
+    layout(app, inner.width as usize);
     let height = inner.height as usize;
     let max = app.rows.total.saturating_sub(height);
     if app.follow {
@@ -361,17 +611,13 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
     }
     app.scroll = app.scroll.min(max);
     if app.rows.total == 0 {
-        let engine = match &app.engine {
-            State::Failed { error } => Line::styled(clip(error, 400), Style::new().fg(t.error)),
-            _ => Line::styled(format!("{}  ·  Ctrl+K commands  ·  F1 keys", app.profile_name()), Style::new().fg(t.muted)),
-        };
-        let hello = vec![Line::styled("What do you need?", Style::new().fg(t.accent).add_modifier(Modifier::BOLD)), engine];
-        let y = inner.height / 3;
-        f.render_widget(Paragraph::new(hello).wrap(Wrap { trim: true }), Rect { y: inner.y + y, height: inner.height - y, ..inner });
+        draw_empty(f, inner, app);
         return;
     }
     let focused = app.focus == Focus::Transcript;
     let selection = app.selection_range();
+    let chosen = mix(t.background, t.accent, 0.38);
+    let chosen = if chosen == t.background { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new().bg(chosen) };
     let mut images: Vec<(Rect, String)> = Vec::new();
     for y in 0..height.min(app.rows.total) {
         let at = app.scroll + y;
@@ -384,12 +630,12 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
             images.push((Rect { height: THUMB_ROWS, ..rect }, blob.clone()));
         }
         if let Some(((r0, c0), (r1, c1))) = selection {
-            if (r0..=r1).contains(&at) {
-                let from = if at == r0 { c0 } else { 0 } as u16;
-                let to = if at == r1 { c1 + 1 } else { row.line.width().max(1) } as u16;
+            if (r0..=r1).contains(&at) && row.skip != DRAWN {
+                let from = if at == r0 { c0 } else { 0 }.max(row.skip as usize) as u16;
+                let to = (if at == r1 { c1 + 1 } else { usize::MAX }).min(row.line.width()) as u16;
                 let x = (inner.x + from).min(inner.right());
                 let span = Rect { x, width: (inner.x + to).min(inner.right()).saturating_sub(x), ..rect };
-                f.buffer_mut().set_style(span, Style::new().bg(t.accent).fg(t.background));
+                f.buffer_mut().set_style(span, chosen);
             }
         } else if focused && at == app.cursor {
             f.buffer_mut().set_style(Rect { x: area.x, width: area.width, ..rect }, Style::new().bg(t.surface));
@@ -413,56 +659,132 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-fn draw_activity(f: &mut Frame, area: Rect, app: &App) {
-    let t = &app.theme;
-    let area = area.inner(Margin::new(2, 0));
-    if let Some((text, error, _)) = &app.notice {
-        let style = Style::new().fg(if *error { t.error } else { t.warning });
-        f.render_widget(Line::styled(clip_width(&text.replace('\n', " "), area.width as usize), style), area);
-        return;
+fn notice_text(app: &App) -> Option<Paragraph<'_>> {
+    let (text, error, _) = app.notice.as_ref()?;
+    let style = Style::new().fg(if *error { app.theme.error } else { app.theme.warning });
+    Some(Paragraph::new(text.trim()).style(style).wrap(Wrap { trim: true }))
+}
+
+/// Errors can need several rows: an engine that does not start says why in its last lines.
+pub fn notice_lines(app: &App, width: u16) -> u16 {
+    notice_text(app).map_or(0, |p| p.line_count(width) as u16)
+}
+
+pub fn draw_notice(f: &mut Frame, area: Rect, app: &App) {
+    if let Some(text) = notice_text(app) {
+        let area = area.inner(Margin::new(2, 0));
+        // The end of a long message is the part that explains it.
+        let skip = (text.line_count(area.width) as u16).saturating_sub(area.height);
+        f.render_widget(text.scroll((skip, 0)), area);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Phase {
+    Idle,
+    Loading,
+    Reading(f32),
+    Thinking,
+    Writing,
+    Tool,
+    Compacting,
+}
+
+/// What the model is doing, and the words for it.
+pub fn phase(app: &App) -> (Phase, String) {
     if !app.busy() {
-        return;
+        return (Phase::Idle, String::new());
     }
-    let spin = if app.reduced { "•" } else { SPINNER[app.frame % 8] };
     let (done, total) = app.progress;
-    let text = if app.approval().is_some() {
-        "Waiting for your answer".to_string()
-    } else if app.compacting {
-        format!("{spin} Summarising older turns")
+    let since = seconds(app.phase_since.elapsed().as_secs_f32());
+    if app.compacting {
+        (Phase::Compacting, format!("Summarising older turns  {since}"))
     } else if let State::Starting { profile } = &app.engine {
-        format!("{spin} Loading {profile}  {}", seconds(app.since.elapsed().as_secs_f32()))
+        (Phase::Loading, format!("Loading {profile}  {since}"))
     } else if total > 0 && done < total && app.partial.0.is_empty() && app.partial.1.is_empty() {
-        let width = 20;
-        let filled = (done as usize * width) / total as usize;
-        format!(
-            "{spin} Reading the prompt {}{} {}%  ({} of {})",
-            "━".repeat(filled), "┄".repeat(width - filled), done * 100 / total, tokens(done as usize), tokens(total as usize)
-        )
+        (Phase::Reading(done as f32 / total as f32), format!("Reading {} of {} tokens", tokens(done as usize), tokens(total as usize)))
     } else if !app.tool.is_empty() {
-        format!("{spin} {}", app.tool)
+        (Phase::Tool, app.tool.clone())
     } else if !app.partial.1.is_empty() {
-        format!("{spin} Writing")
+        (Phase::Writing, "Writing".into())
     } else {
-        format!("{spin} Thinking")
+        (Phase::Thinking, "Thinking".into())
+    }
+}
+
+/// The top edge of the message box is the instrument: it fills while the prompt is read, and a light moves along it
+/// while the model works.
+fn paint_edge(f: &mut Frame, area: Rect, from: u16, to: u16, phase: Phase, app: &App) {
+    let t = &app.theme;
+    let width = f32::from(area.width.max(1));
+    let time = app.born.elapsed().as_secs_f32();
+    let color = match phase {
+        Phase::Idle => return,
+        Phase::Loading | Phase::Compacting => t.warning,
+        Phase::Thinking => t.thinking,
+        Phase::Tool => t.tool,
+        Phase::Reading(_) | Phase::Writing => t.accent,
     };
-    f.render_widget(Line::styled(clip_width(&text, area.width as usize), Style::new().fg(t.accent)), area);
+    let sweep = |period: f32, tail: f32, x: f32| {
+        let head = (time / period).fract() * (width + tail);
+        let behind = head - x;
+        if (0.0..tail).contains(&behind) { 1.0 - behind / tail } else { 0.0 }
+    };
+    for x in from..to {
+        let at = f32::from(x - area.x);
+        let glow = match phase {
+            Phase::Reading(share) => f32::from(u8::from(at / width <= share)),
+            _ if app.reduced => 0.6,
+            Phase::Loading | Phase::Compacting => 0.5 - 0.5 * (time * TAU / 2.6).cos(),
+            Phase::Thinking => (1.0 - ((0.5 - 0.5 * (time * TAU / 4.0).cos()) * width - at).abs() / 11.0).max(0.0),
+            Phase::Tool => sweep(1.9, 20.0, at),
+            _ => sweep(1.2, 26.0, at),
+        };
+        let cell = &mut f.buffer_mut()[(x, area.y)];
+        cell.set_fg(mix(mix(t.muted, t.background, 0.35), color, glow));
+        if matches!(phase, Phase::Reading(_)) && glow > 0.0 {
+            cell.set_symbol("━");
+        }
+    }
 }
 
 fn draw_input(f: &mut Frame, area: Rect, chips: u16, app: &mut App) {
     let t = app.theme;
     let focused = app.focus == Focus::Input;
-    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(if focused { t.accent } else { t.muted }));
+    let (phase, label) = phase(app);
+    let (kind, edge) = match app.mode {
+        Mode::Default => (BorderType::Rounded, if focused { mix(t.muted, t.accent, 0.75) } else { t.muted }),
+        Mode::Plan => (BorderType::LightTripleDashed, t.tool),
+        Mode::Yeet => (BorderType::Thick, t.error),
+    };
+    let block = Block::bordered().border_type(kind).border_style(Style::new().fg(edge));
     let inner = block.inner(area).inner(Margin::new(1, 0));
     f.render_widget(block, area);
     app.areas.input = area;
+    let put = |f: &mut Frame, text: String, right: bool, y: u16, style: Style| {
+        let text = format!(" {} ", clip_width(&text, area.width.saturating_sub(8) as usize));
+        let w = text.width() as u16;
+        let x = if right { area.right().saturating_sub(w + 2) } else { area.x + 2 };
+        f.render_widget(Line::styled(text, style), Rect { x, y, width: w, height: 1 });
+        (x, x + w)
+    };
+    if phase != Phase::Idle {
+        let from = put(f, label, false, area.y, Style::new().fg(t.text)).1;
+        let to = if area.width > 50 { put(f, "Esc stops".into(), true, area.y, Style::new().fg(t.muted)).0 } else { area.right() - 1 };
+        paint_edge(f, area, from, to, phase, app);
+    }
+    match app.mode {
+        Mode::Default => {}
+        Mode::Plan => drop(put(f, "plan: looks at everything, changes nothing".into(), true, area.bottom() - 1, Style::new().fg(t.tool))),
+        Mode::Yeet => drop(put(f, "yeet: full access, never asks".into(), true, area.bottom() - 1, Style::new().fg(t.error).add_modifier(Modifier::BOLD))),
+    }
     if chips > 0 {
         let mut spans = Vec::new();
         if app.editing.is_some() {
-            spans.push(Span::styled("editing (Esc cancels)  ", Style::new().fg(t.warning)));
+            spans.push(Span::styled("Editing an earlier message, Esc cancels  ", Style::new().fg(t.warning)));
         }
         for c in &app.chips {
-            spans.push(Span::styled(format!(" {} · {} ", c.label, tokens(c.tokens)), Style::new().bg(t.surface).fg(t.tool)));
+            spans.push(Span::styled(format!(" {}  {} ", c.label, tokens(c.tokens)), Style::new().bg(t.surface).fg(t.tool)));
             spans.push(Span::raw(" "));
         }
         f.render_widget(Line::from(spans), Rect { height: 1, ..inner });
@@ -471,47 +793,105 @@ fn draw_input(f: &mut Frame, area: Rect, chips: u16, app: &mut App) {
     let width = field.width as usize;
     app.input_width = width;
     if app.input.text.is_empty() {
-        let hint = if app.focus == Focus::Input { "Message, or / for commands" } else { "Tab to write" };
+        let hint = match (focused, app.mode) {
+            (false, _) => "Tab to write",
+            (_, Mode::Plan) => "Describe what you want planned",
+            _ => "Message, or / for commands",
+        };
         f.render_widget(Line::styled(hint, Style::new().fg(t.muted)), field);
     }
     let (x, y) = app.input.position(width);
     let skip = (y + 1).saturating_sub(field.height as usize);
-    let lines: Vec<Line> = app.input.lines(width).into_iter().skip(skip).map(|(a, b)| Line::raw(app.input.text[a..b].replace('\t', " "))).collect();
+    let command = app.input.text.starts_with('/') && app.input.text.split_whitespace().next().is_some_and(|w| ACTIONS.iter().any(|a| a.scope == Scope::Global && a.name == &w[1..]));
+    let style = if command { Style::new().fg(t.accent) } else { Style::new() };
+    let lines: Vec<Line> = app.input.lines(width).into_iter().skip(skip).map(|(a, b)| Line::styled(app.input.text[a..b].replace('\t', " "), style)).collect();
     f.render_widget(Paragraph::new(lines), field);
     if focused && matches!(app.overlay, Overlay::None) {
         f.set_cursor_position(Position::new((field.x + x as u16).min(field.right()), field.y + (y - skip) as u16));
     }
 }
 
+/// The commands that match what is being typed, with an explanation of the marked one.
+fn draw_hints(f: &mut Frame, main: Rect, below: Rect, app: &mut App) {
+    let t = app.theme;
+    let Some(found) = app.hints() else { return };
+    let hints = &found.list;
+    let shown = hints.len().min(8);
+    let marked = app.hint_index;
+    let skip = (marked.unwrap_or(0) + 1).saturating_sub(shown);
+    let action = marked.and_then(|i| hints.get(i)).and_then(|h| h.action).or(found.action);
+    let (usage, more) = match action {
+        Some(a) => {
+            let key = app.keymap.key_for(Scope::Global, a.name);
+            let space = |s: &str| if s.is_empty() { String::new() } else { format!("  {s}") };
+            (format!("/{}{}{}", a.name, if a.args.is_empty() { String::new() } else { format!(" {}", a.args) }, space(&key)), if a.more.is_empty() { format!("{}.", a.about) } else { a.more.to_string() })
+        }
+        None => ("No command starts like this".into(), "Type / alone to see them all.".into()),
+    };
+    let width = below.width.saturating_sub(2);
+    let text = Paragraph::new(vec![
+        Line::styled(usage, Style::new().fg(t.accent)),
+        Line::styled(more, Style::new().fg(t.text)),
+    ])
+    .wrap(Wrap { trim: true });
+    let explain = text.line_count(width.saturating_sub(2)) as u16;
+    let rule = u16::from(shown > 0);
+    let height = (shown as u16 + rule + explain).min(below.y.saturating_sub(main.y));
+    let rect = Rect { x: below.x + 1, y: below.y - height, width, height };
+    f.render_widget(Clear, rect);
+    f.render_widget(Block::new().style(Style::new().bg(t.surface).fg(t.text)), rect);
+    let inner = rect.inner(Margin::new(1, 0));
+    let column = hints.iter().map(|h| h.label.width()).max().unwrap_or(0).min(inner.width as usize / 2);
+    for (y, (i, h)) in hints.iter().enumerate().skip(skip).take(shown).enumerate() {
+        let on = Some(i) == marked;
+        let style = if on { Style::new().bg(t.accent).fg(t.background) } else { Style::new().fg(t.text) };
+        let side = if on { style } else { Style::new().fg(t.muted) };
+        let label = format!("{:<column$}  ", clip_width(&h.label, column));
+        let about = clip_width(&h.about, (inner.width as usize).saturating_sub(label.width()));
+        let pad = (inner.width as usize).saturating_sub(label.width() + about.width());
+        let line = Line::from(vec![Span::styled(label, style), Span::styled(about, side), Span::styled(" ".repeat(pad), style)]);
+        f.render_widget(line, Rect { y: rect.y + y as u16, height: 1, ..inner });
+    }
+    if rule > 0 {
+        let more = if hints.len() > shown { format!(" {} of {}", marked.map_or(1, |m| m + 1), hints.len()) } else { String::new() };
+        let line = format!("{}{more}", "┄".repeat((inner.width as usize).saturating_sub(more.width())));
+        f.render_widget(Line::styled(line, Style::new().fg(t.muted)), Rect { y: rect.y + shown as u16, height: 1, ..inner });
+    }
+    f.render_widget(text, Rect { y: rect.y + shown as u16 + rule, height: height.saturating_sub(shown as u16 + rule), ..inner });
+}
+
 fn draw_approval(f: &mut Frame, area: Rect, app: &App) {
     let t = &app.theme;
     let Some(a) = app.approval() else { return };
-    let title = if a.tool == "continue" { "Keep going?".to_string() } else { format!("Allow {}?", a.tool) };
+    let title = match (a.tool.as_str(), a.folders.is_empty()) {
+        ("continue", _) => "Keep going?".to_string(),
+        (tool, true) => format!("Allow {tool}?"),
+        (tool, false) => format!("Allow {tool} outside your open folders?"),
+    };
     f.render_widget(framed(&title, t.warning, t), area);
     let inner = area.inner(Margin::new(2, 1));
     let [body, keys] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
     let edit = ["write_file", "edit_file"].contains(&a.tool.as_str());
-    let lines: Vec<Line> = a
-        .preview
-        .lines()
-        .map(|l| {
-            let color = match l.chars().next() {
-                Some('+') if edit => t.code[1],
-                Some('-') if edit => t.error,
-                Some('@') if edit => t.muted,
-                _ => t.text,
-            };
-            Line::styled(l.replace('\t', "    "), Style::new().fg(color))
-        })
-        .collect();
-    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let opens = a.folders.iter().map(|p| Line::from(vec![Span::styled("opens ", Style::new().fg(t.muted)), Span::styled(tilde(p), Style::new().fg(t.warning))]));
+    let preview = a.preview.lines().map(|l| {
+        let color = match l.chars().next() {
+            Some('+') if edit => t.code[1],
+            Some('-') if edit => t.error,
+            Some('@') if edit => t.muted,
+            _ => t.text,
+        };
+        Line::styled(l.replace('\t', "    "), Style::new().fg(color))
+    });
+    let text = Paragraph::new(opens.chain(preview).collect::<Vec<_>>()).wrap(Wrap { trim: false });
     let more = text.line_count(body.width).saturating_sub(body.height as usize + app.approval_scroll as usize);
     f.render_widget(text.scroll((app.approval_scroll, 0)), body);
-    let mut hint = if a.tool == "continue" { "y yes   n no".to_string() } else { "y allow   n refuse   a always in this chat   e edit".to_string() };
+    let always = if a.folders.is_empty() { "always in this chat" } else { "open it for this chat" };
+    let options: &[(&str, &str)] = if a.tool == "continue" { &[("y", "yes"), ("n", "no")] } else { &[("y", "once"), ("a", always), ("n", "no"), ("e", "edit first"), ("Esc", "stop")] };
+    let mut line: Vec<Span> = options.iter().flat_map(|(k, what)| [Span::styled(format!("{k} "), Style::new().fg(t.accent).add_modifier(Modifier::BOLD)), Span::styled(format!("{what}   "), Style::new().fg(t.text))]).collect();
     if more > 0 {
-        hint = format!("{hint}   ↓ {more} more lines");
+        line.push(Span::styled(format!("↓ {more} more lines"), Style::new().fg(t.warning)));
     }
-    f.render_widget(Line::styled(hint, Style::new().fg(t.accent)), keys);
+    f.render_widget(Line::from(line), keys);
 }
 
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
@@ -519,18 +899,20 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Block::new().style(Style::new().bg(t.surface)), area);
     let muted = Style::new().fg(t.muted);
     let mut left = vec![Span::raw(" "), Span::styled(app.profile_name(), Style::new().fg(t.accent))];
+    let folder = format!("  {}", clip_width(&tilde(&app.cwd.display().to_string()), 28));
     if let Some(v) = &app.view {
-        left.push(Span::styled(format!(" · think {}", v.session.think), muted));
+        if v.session.think != "high" {
+            left.push(Span::styled(format!("  thinking {}", v.session.think), muted));
+        }
         let used = v.session.ctx_tokens;
         let share = used as f64 / app.ctx.max(1) as f64;
         let color = if share > 0.85 { t.error } else if share > 0.6 { t.warning } else { t.text };
         let filled = ((share * 8.0).round() as usize).min(8);
-        left.push(Span::styled(format!("  {}{} ", "▰".repeat(filled), "▱".repeat(8 - filled)), Style::new().fg(color)));
-        left.push(Span::styled(format!("{} / {}", tokens(used), tokens(app.ctx)), Style::new().fg(color)));
-        if let Some(s) = v.messages.iter().rev().find_map(|m| m.stats.as_ref()).filter(|s| s.output_tokens > 0) {
-            left.push(Span::styled(format!("  {:.0} tok/s", s.tps), muted));
-        }
+        left.push(Span::styled(format!("  {}", "▰".repeat(filled)), Style::new().fg(color)));
+        left.push(Span::styled("▱".repeat(8 - filled), muted));
+        left.push(Span::styled(format!(" {} of {}", tokens(used), tokens(app.ctx)), Style::new().fg(color)));
     }
+    left.push(Span::styled(folder, muted));
     let (state, color) = match &app.engine {
         State::Stopped => ("○ off", t.muted),
         State::Starting { .. } => ("◌ loading", t.warning),
@@ -539,13 +921,16 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     };
     let mut right = Vec::new();
     if let Some((used, total)) = app.vram {
-        right.push(Span::styled(format!("VRAM {:.1}/{:.0} GB  ", used as f64 / 1024.0, total as f64 / 1024.0), muted));
+        right.push(Span::styled(format!("VRAM {:.1} of {:.0} GB  ", used as f64 / 1024.0, total as f64 / 1024.0), muted));
     }
     right.push(Span::styled(state, Style::new().fg(color)));
     right.push(Span::raw(" "));
     let right = Line::from(right);
     let w = (right.width() as u16).min(area.width);
-    let left = Line::from(left);
+    let mut left = Line::from(left);
+    if left.width() as u16 + w >= area.width {
+        left.spans.pop();
+    }
     if left.width() as u16 + w < area.width {
         f.render_widget(right, Rect { x: area.right() - w, width: w, ..area });
     }
@@ -554,10 +939,13 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
 
 fn draw_overlay(f: &mut Frame, area: Rect, app: &mut App) {
     let t = app.theme;
+    // Overlays unroll from their top edge.
+    let share = if app.reduced { 1.0 } else { ease(app.overlay_since.elapsed(), UNFOLD_TIME) };
+    let unroll = |rect: Rect| Rect { height: ((f32::from(rect.height) * share) as u16).clamp(3.min(rect.height), rect.height), ..rect };
     match &mut app.overlay {
         Overlay::None => {}
         Overlay::Text { title, text, scroll } => {
-            let rect = centered(area, 92, area.height.saturating_sub(4));
+            let rect = unroll(centered(area, 92, area.height.saturating_sub(4)));
             f.render_widget(Clear, rect);
             f.render_widget(framed(title, t.accent, &t), rect);
             let inner = rect.inner(Margin::new(2, 1));
@@ -570,6 +958,9 @@ fn draw_overlay(f: &mut Frame, area: Rect, app: &mut App) {
             f.render_widget(Clear, rect);
             f.render_widget(framed(&p.title, t.accent, &t), rect);
             let inner = rect.inner(Margin::new(2, 1));
+            if inner.height < 4 {
+                return;
+            }
             let shown = if p.secret { "•".repeat(p.input.text.chars().count()) } else { p.input.text.clone() };
             let width = inner.width as usize - 1;
             // Show the end of a long value, where the cursor is.
@@ -580,8 +971,22 @@ fn draw_overlay(f: &mut Frame, area: Rect, app: &mut App) {
             let before = if skip > 0 || p.secret { shown.width() } else { p.input.text[..p.input.cursor].width() };
             f.set_cursor_position(Position::new(inner.x + before as u16, inner.y + 1));
         }
+        Overlay::Write(w) => {
+            let rect = unroll(centered(area, 92, area.height.saturating_sub(4)));
+            f.render_widget(Clear, rect);
+            f.render_widget(framed(&w.title, t.accent, &t), rect);
+            let inner = rect.inner(Margin::new(2, 1));
+            let [body, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+            w.width = body.width as usize;
+            let (x, y) = w.input.position(w.width);
+            let skip = (y + 1).saturating_sub(body.height as usize);
+            let lines: Vec<Line> = w.input.lines(w.width).into_iter().skip(skip).map(|(a, b)| Line::raw(w.input.text[a..b].replace('\t', " "))).collect();
+            f.render_widget(Paragraph::new(lines), body);
+            f.render_widget(Line::styled(w.hint.clone(), Style::new().fg(t.muted)), foot);
+            f.set_cursor_position(Position::new((body.x + x as u16).min(body.right()), body.y + (y - skip) as u16));
+        }
         Overlay::Pick(p) => {
-            let rect = centered(area, 84, (p.shown.len() as u16 + 4).clamp(8, area.height.saturating_sub(4)));
+            let rect = unroll(centered(area, 84, (p.shown.len() as u16 + 4).clamp(8, area.height.saturating_sub(4).max(8))));
             f.render_widget(Clear, rect);
             f.render_widget(framed(&p.title, t.accent, &t), rect);
             let inner = rect.inner(Margin::new(2, 1));
@@ -608,14 +1013,16 @@ fn draw_overlay(f: &mut Frame, area: Rect, app: &mut App) {
 
 pub fn help(app: &App) -> String {
     let mut out = String::new();
-    for (scope, title) in [(Scope::Global, "Everywhere"), (Scope::Transcript, "Reading (Tab or Esc from the input)"), (Scope::Sidebar, "Chat list")] {
+    for (scope, title) in [(Scope::Transcript, "Reading (press Tab in the message box)"), (Scope::Sidebar, "Chat list"), (Scope::Global, "Everywhere")] {
         out.push_str(&format!("{title}\n"));
         for a in ACTIONS.iter().filter(|a| a.scope == scope) {
             let key = app.keymap.key_for(scope, a.name);
             let shown = if key.is_empty() { format!("/{}", a.name) } else { key };
-            out.push_str(&format!("  {shown:<12} {}\n", a.about));
+            out.push_str(&format!("  {shown:<15} {}\n", a.about));
         }
         out.push('\n');
     }
-    out + "Tab moves between the input, the reading view and the chat list."
+    out + "Esc stops a reply. Tab moves between the message box, the chat and the chat list.\n\
+           Drag with the mouse to select text; it is copied when you let go. Double-click takes a word, triple-click a line.\n\
+           Hold Shift while dragging to use the terminal's own selection."
 }

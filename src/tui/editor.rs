@@ -74,19 +74,24 @@ impl Editor {
         self.cursor = from;
     }
 
-    /// Byte ranges of the lines as shown at this width.
+    /// Byte ranges of the lines as shown at this width. Breaks after a space if there is one; spaces hang over the edge.
     pub fn lines(&self, width: usize) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         let mut start = 0;
         for line in self.text.split('\n') {
             let (mut from, mut used) = (start, 0);
+            let mut word = start;
             for (i, g) in line.grapheme_indices(true) {
                 let w = g.width();
-                if used + w > width.max(2) {
-                    out.push((from, start + i));
-                    (from, used) = (start + i, 0);
+                if used + w > width.max(2) && g != " " {
+                    let cut = if word > from { word } else { start + i };
+                    out.push((from, cut));
+                    (from, used) = (cut, self.text[cut..start + i].width());
                 }
                 used += w;
+                if g == " " {
+                    word = start + i + 1;
+                }
             }
             out.push((from, start + line.len()));
             start += line.len() + 1;
@@ -142,5 +147,9 @@ mod tests {
         assert!(!e.vertical(4, false));
         e.insert("a\r\nb");
         assert!(e.text.starts_with("a\nb"));
+        let mut e = Editor::default();
+        e.set("some words here and averyverylongword".into());
+        let shown: Vec<&str> = e.lines(10).into_iter().map(|(a, b)| &e.text[a..b]).collect();
+        assert_eq!(shown, ["some words ", "here and ", "averyveryl", "ongword"]);
     }
 }

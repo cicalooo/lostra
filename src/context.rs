@@ -264,19 +264,26 @@ pub fn request(profile: &crate::config::Profile, think: &str, messages: Vec<Valu
 const PLAN_PROMPT: &str = "You are in plan mode: look at anything you need, but change nothing. Explore first. Then reply with a plan the user can approve: what you will change, file by file and in order, and how you will check it. Ask about anything whose answer would change the plan.";
 const YEET_PROMPT: &str = "You have full access to this computer as the user, without a sandbox and without confirmations. Work on your own until the task is done, and check your work. Look at a target before you delete or overwrite it.";
 
+fn prompt_file(file: &str) -> anyhow::Result<String> {
+    use anyhow::Context;
+    std::fs::read_to_string(crate::config::expand(file)).with_context(|| format!("cannot read the system prompt file {file}"))
+}
+
+/// The prompt of profiles that have none of their own.
+pub fn shared_prompt(cfg: &Config) -> anyhow::Result<String> {
+    match cfg.session.system_prompt_file.as_str() {
+        "" => Ok(cfg.session.system_prompt.clone()),
+        file => prompt_file(file),
+    }
+}
+
 /// The prompt the user chose: the profile's file, its text, the shared file, then the shared text.
 pub fn base_prompt(cfg: &Config, profile: &crate::config::Profile) -> anyhow::Result<String> {
-    use anyhow::Context;
-    let shared = Some(&cfg.session.system_prompt_file).filter(|f| !f.is_empty());
-    let file = match (&profile.system_prompt_file, &profile.system_prompt) {
-        (Some(file), _) => file,
-        (None, Some(text)) => return Ok(text.clone()),
-        (None, None) => match shared {
-            Some(file) => file,
-            None => return Ok(cfg.session.system_prompt.clone()),
-        },
-    };
-    std::fs::read_to_string(crate::config::expand(file)).with_context(|| format!("cannot read the system prompt file {file}"))
+    match (&profile.system_prompt_file, &profile.system_prompt) {
+        (Some(file), _) => prompt_file(file),
+        (None, Some(text)) => Ok(text.clone()),
+        (None, None) => shared_prompt(cfg),
+    }
 }
 
 /// `cfg` is already scoped, so its roots are the open folders. The chosen prompt comes first and the mode last:
