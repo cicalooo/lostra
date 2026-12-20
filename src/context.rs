@@ -1,5 +1,5 @@
 //! Decides what the model sees. The store keeps every message; compaction only changes this view.
-use crate::config::Config;
+use crate::config::{Config, Mode};
 use crate::store::{Compaction, Message, Part, Role};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -261,12 +261,43 @@ pub fn request(profile: &crate::config::Profile, think: &str, messages: Vec<Valu
     body
 }
 
-pub fn system_prompt(cfg: &Config, paths: &crate::config::Paths) -> String {
-    let mut system = cfg.session.system_prompt.clone();
+const PLAN_PROMPT: &str = "You are in plan mode: look at anything you need, but change nothing. Explore first. Then reply with a plan the user can approve: what you will change, file by file and in order, and how you will check it. Ask about anything whose answer would change the plan.";
+const YEET_PROMPT: &str = "You have full access to this computer as the user, without a sandbox and without confirmations. Work on your own until the task is done, and check your work. Look at a target before you delete or overwrite it.";
+
+/// The prompt the user chose: the profile's file, its text, the shared file, then the shared text.
+pub fn base_prompt(cfg: &Config, profile: &crate::config::Profile) -> anyhow::Result<String> {
+    use anyhow::Context;
+    let shared = Some(&cfg.session.system_prompt_file).filter(|f| !f.is_empty());
+    let file = match (&profile.system_prompt_file, &profile.system_prompt) {
+        (Some(file), _) => file,
+        (None, Some(text)) => return Ok(text.clone()),
+        (None, None) => match shared {
+            Some(file) => file,
+            None => return Ok(cfg.session.system_prompt.clone()),
+        },
+    };
+    std::fs::read_to_string(crate::config::expand(file)).with_context(|| format!("cannot read the system prompt file {file}"))
+}
+
+/// `cfg` is already scoped, so its roots are the open folders. The chosen prompt comes first and the mode last:
+/// switching the mode keeps most of the engine's cached prompt.
+pub fn system_prompt(cfg: &Config, paths: &crate::config::Paths, profile: &crate::config::Profile, mode: Mode) -> anyhow::Result<String> {
+    let mut system = base_prompt(cfg, profile)?;
     if let Ok(rules) = std::fs::read_to_string(paths.config.join("RULES.md")) {
         system.push_str(&format!("\n\n# The user's standing rules\n{rules}"));
     }
-    system
+    if let Some(start) = cfg.tools.roots.first() {
+        system.push_str(&format!("\n\n# Files\nRelative paths start in {start}."));
+        if mode != Mode::Yeet {
+            system.push_str(&format!(" Open folders: {}. You can ask for a path outside them; the user then decides.", cfg.tools.roots.join(", ")));
+        }
+    }
+    match mode {
+        Mode::Default => {}
+        Mode::Plan => system.push_str(&format!("\n\n# Plan mode\n{PLAN_PROMPT}")),
+        Mode::Yeet => system.push_str(&format!("\n\n# Full access\n{YEET_PROMPT}")),
+    }
+    Ok(system)
 }
 
 #[cfg(test)]
@@ -291,6 +322,30 @@ mod tests {
     fn render(path: &[Message], a: &Active) -> Vec<Value> {
         let captions = HashMap::new();
         build(path, a, &View { system: "SYS", notes: "NOTE", vision: true, captions: &captions, image: &|_| Some("data:x".into()) })
+    }
+
+    #[test]
+    fn prompt_sources_have_an_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = crate::config::test_paths(dir.path());
+        let mut cfg = Config::load(&p).unwrap();
+        let mut prof = Config::profile(&p, "qwen4-dealign").unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            path.display().to_string()
+        };
+        assert!(base_prompt(&cfg, &prof).unwrap().starts_with("You are Lostra"));
+        cfg.session.system_prompt_file = file("shared file");
+        assert_eq!(base_prompt(&cfg, &prof).unwrap(), "shared file");
+        prof.system_prompt = Some("own text".into());
+        assert_eq!(base_prompt(&cfg, &prof).unwrap(), "own text");
+        prof.system_prompt_file = Some(file("own file"));
+        assert_eq!(base_prompt(&cfg, &prof).unwrap(), "own file");
+        let plan = system_prompt(&cfg, &p, &prof, Mode::Plan).unwrap();
+        assert!(plan.contains("~/Projects") && plan.contains("plan mode") && !system_prompt(&cfg, &p, &prof, Mode::Default).unwrap().contains("plan mode"));
+        prof.system_prompt_file = Some("/nonexistent/x.md".into());
+        assert!(base_prompt(&cfg, &prof).is_err(), "a missing file is reported, not skipped");
     }
 
     #[test]

@@ -12,7 +12,7 @@ struct Rig {
     dir: tempfile::TempDir,
     paths: Paths,
     daemon: Child,
-    client: Client,
+    client: Option<Client>,
     events: UnboundedReceiver<Event>,
 }
 
@@ -66,12 +66,15 @@ async fn rig(ctx: usize) -> Rig {
     std::fs::write(paths.config.join("profiles/fake.toml"), profile).unwrap();
     let daemon = spawn(d);
     let (client, events) = connect(&paths).await;
-    Rig { dir, paths, daemon, client, events }
+    Rig { dir, paths, daemon, client: Some(client), events }
 }
 
 impl Rig {
+    fn client(&self) -> &Client {
+        self.client.as_ref().unwrap()
+    }
     async fn call(&self, method: &str, p: Value) -> Value {
-        self.client.call(method, p).await.unwrap_or_else(|e| panic!("{method}: {e:#}"))
+        self.client().call(method, p).await.unwrap_or_else(|e| panic!("{method}: {e:#}"))
     }
     async fn session(&self) -> String {
         self.call("vault.create", json!({"passphrase": "correct horse"})).await;
@@ -106,7 +109,7 @@ impl Rig {
 #[tokio::test]
 async fn chat_branch_lock_and_unlock() {
     let mut r = rig(32_768).await;
-    assert!(r.client.call("sessions", json!({})).await.is_err(), "locked before a vault exists");
+    assert!(r.client().call("sessions", json!({})).await.is_err(), "locked before a vault exists");
     let id = r.session().await;
     assert_eq!(r.say(&id, "hello").await, None);
     assert_eq!(r.last(&id).await, "echo: hello");
@@ -124,8 +127,8 @@ async fn chat_branch_lock_and_unlock() {
     assert_eq!((&v["siblings"][question.as_str().unwrap()], &v["siblings"][answer.as_str().unwrap()]), (&json!([1, 2]), &json!([1, 2])));
 
     r.call("lock", json!({})).await;
-    assert!(r.client.call("session.get", json!({"session": id})).await.is_err());
-    assert!(r.client.call("unlock", json!({"passphrase": "wrong one"})).await.is_err());
+    assert!(r.client().call("session.get", json!({"session": id})).await.is_err());
+    assert!(r.client().call("unlock", json!({"passphrase": "wrong one"})).await.is_err());
     r.call("unlock", json!({"passphrase": "correct horse"})).await;
     assert_eq!(r.call("search", json!({"query": "edit"})).await.as_array().unwrap().len(), 2);
 
@@ -148,12 +151,13 @@ async fn tools_ask_run_in_order_and_respect_a_no() {
     ]);
     r.call("send", json!({"session": id, "text": format!("TOOL {calls}")})).await;
     let (error, asked) = r.turn_end(true).await;
-    assert_eq!((error, asked.len()), (None, 2));
+    assert_eq!((error, asked.len()), (None, 3));
+    assert_eq!((asked[1].folders.len(), asked[2].folders.as_slice()), (0, ["/etc".to_string()].as_slice()), "a path outside is asked about");
     assert!(asked[1].preview.contains("-v1\n+v2"), "{}", asked[1].preview);
     assert_eq!(std::fs::read_to_string(r.dir.path().join("root/a.txt")).unwrap(), "v2");
     let v = r.call("session.get", json!({"session": id})).await;
     let results: Vec<bool> = v["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["parts"][0]["ok"] == true).collect();
-    assert_eq!(results, [true, true, true, false]);
+    assert_eq!(results, [true, true, true, true]);
 
     let call = json!([{"name": "write_file", "args": {"path": "no.txt", "content": "x"}}]);
     r.call("send", json!({"session": id, "text": format!("TOOL {call}")})).await;
@@ -184,7 +188,7 @@ async fn stop_crash_and_restart() {
     let id = r.session().await;
     r.call("send", json!({"session": id, "text": "SLOW"})).await;
     while !matches!(r.events.recv().await.unwrap(), Event::Text { .. }) {}
-    assert!(r.client.call("send", json!({"session": id, "text": "x"})).await.is_err(), "one turn at a time");
+    assert!(r.client().call("send", json!({"session": id, "text": "x"})).await.is_err(), "one turn at a time");
     r.call("cancel", json!({"session": id})).await;
     assert_eq!(r.turn_end(true).await.0.as_deref(), Some("stopped"));
     assert!(r.last(&id).await.starts_with("tick"), "the partial reply is kept");
@@ -207,10 +211,95 @@ async fn mcp_tools_and_exports() {
     let file = r.dir.path().join("out.age");
     let export = json!({"session": id, "path": file, "format": "age", "passphrase": "pw"});
     r.call("export", export.clone()).await;
-    assert!(r.client.call("export", export).await.is_err(), "never overwrites a file");
+    assert!(r.client().call("export", export).await.is_err(), "never overwrites a file");
     assert!(std::fs::read(&file).unwrap().starts_with(b"age-encryption.org"));
     let copy = r.call("import", json!({"path": file, "passphrase": "pw"})).await;
     assert_ne!(copy["id"], json!(id));
     let v2 = r.call("session.get", json!({"session": copy["id"]})).await;
     assert_eq!(v2["messages"].as_array().unwrap().len(), v["messages"].as_array().unwrap().len());
+}
+
+fn tool(name: &str, args: Value) -> String {
+    format!("TOOL {}", json!([{"name": name, "args": args}]))
+}
+
+#[tokio::test]
+async fn modes_and_opened_folders() {
+    let mut r = rig(32_768).await;
+    let id = r.session().await;
+    let work = r.dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("in.txt"), "inside").unwrap();
+    let send = |text: String, mode: &str| json!({"session": id, "text": text, "scope": {"mode": mode, "cwd": work}});
+    let result = async |r: &Rig| {
+        let v = r.call("session.get", json!({"session": id})).await;
+        let tools: Vec<Value> = v["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["parts"][0].clone()).collect();
+        tools.last().unwrap().clone()
+    };
+
+    // The window's own folder is open and relative paths start there.
+    r.call("send", send(tool("read_file", json!({"path": "in.txt"})), "default")).await;
+    assert!(r.turn_end(false).await.1.is_empty() && result(&r).await["text"].as_str().unwrap().contains("inside"));
+
+    r.call("send", send(tool("write_file", json!({"path": "plan.txt", "content": "x"})), "plan")).await;
+    assert!(r.turn_end(true).await.1.is_empty() && !work.join("plan.txt").exists());
+    assert!(result(&r).await["text"].as_str().unwrap().contains("plan mode"));
+
+    r.call("send", send(tool("write_file", json!({"path": r.dir.path().join("yeet.txt"), "content": "x"})), "yeet")).await;
+    assert!(r.turn_end(false).await.1.is_empty(), "yeet never asks");
+    assert!(r.dir.path().join("yeet.txt").exists());
+
+    // "Always" on a request for a folder opens that folder for the rest of the chat.
+    let other = r.dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("a"), "far").unwrap();
+    for (round, asks) in [(0, 1), (1, 0)] {
+        r.call("send", send(tool("read_file", json!({"path": other.join("a")})), "default")).await;
+        let mut asked = 0;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(30), r.events.recv()).await.unwrap().unwrap() {
+                Event::Approval { data } => {
+                    asked += 1;
+                    r.call("approve", json!({"id": data.id, "allow": true, "always": true})).await;
+                }
+                Event::TurnEnd { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(asked, asks, "round {round}");
+        assert!(result(&r).await["text"].as_str().unwrap().contains("far"));
+    }
+}
+
+#[tokio::test]
+async fn the_model_goes_with_the_last_window() {
+    let mut r = rig(32_768).await;
+    let id = r.session().await;
+    let processes = |r: &Rig| {
+        let model = r.dir.path().join("fake.ninfer").display().to_string();
+        String::from_utf8(Command::new("pgrep").args(["-f", &model]).output().unwrap().stdout).unwrap().lines().count()
+    };
+    r.say(&id, "hi").await;
+    for (window, left) in [(None, "ready"), (Some("window.detach"), "ready"), (Some("window.open"), "stopped")] {
+        if let Some(last) = window {
+            r.call("window.open", json!({})).await;
+            r.call(last, json!({})).await;
+        }
+        r.call("send", json!({"session": id, "text": "SLOW"})).await;
+        while !matches!(r.events.recv().await.unwrap(), Event::Text { .. }) {}
+        // Like a closed terminal: the connection just ends, in the middle of a reply.
+        r.client = None;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let (client, events) = connect(&r.paths).await;
+        (r.client, r.events) = (Some(client), events);
+        let state = r.call("status", json!({})).await;
+        assert_eq!((state["engine"]["state"].as_str(), processes(&r)), (Some(left), usize::from(left == "ready")), "{window:?}");
+        if left == "ready" {
+            r.call("cancel", json!({"session": id})).await;
+            r.turn_end(true).await;
+        } else {
+            assert_eq!(state["busy"], json!([]));
+        }
+        assert!(r.last(&id).await.starts_with("tick"), "what was written is kept");
+    }
 }

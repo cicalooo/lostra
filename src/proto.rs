@@ -15,6 +15,9 @@ pub struct Approval {
     pub tool: String,
     pub args: Value,
     pub preview: String,
+    /// Folders that saying yes opens, because the call reaches outside the open ones.
+    #[serde(default)]
+    pub folders: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

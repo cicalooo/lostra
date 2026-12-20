@@ -88,6 +88,7 @@ pub struct Ui {
     pub reduced_motion: bool,
     pub send_key: String,
     pub images: bool,
+    pub copy_on_select: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,6 +99,7 @@ pub struct Session {
     pub compact_at: [f64; 3],
     pub keep_recent_turns: usize,
     pub system_prompt: String,
+    pub system_prompt_file: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,6 +156,7 @@ pub struct Engines {
     pub ninfer: String,
     pub llama: String,
     pub strata: String,
+    pub basalt: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -177,6 +180,40 @@ pub enum EngineKind {
     Ninfer,
     Llama,
     Strata,
+    Basalt,
+}
+
+impl EngineKind {
+    pub const ALL: [Self; 4] = [Self::Ninfer, Self::Llama, Self::Strata, Self::Basalt];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ninfer => "ninfer",
+            Self::Llama => "llama",
+            Self::Strata => "strata",
+            Self::Basalt => "basalt",
+        }
+    }
+}
+
+/// How much the model may do by itself. It belongs to the window, so a new window always starts in Default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Default,
+    /// Looks at everything, changes nothing.
+    Plan,
+    /// No sandbox, no folder limits, no questions.
+    Yeet,
+}
+
+/// Where a request came from: the window's mode, its folder and its PATH.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scope {
+    pub mode: Mode,
+    pub cwd: Option<PathBuf>,
+    pub path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -207,6 +244,11 @@ pub struct Profile {
     pub image_budget_px: u32,
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// Replaces the shared system prompt for this profile. The file wins over the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_file: Option<String>,
     pub sampling: Sampling,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub download: Vec<Download>,
@@ -281,20 +323,34 @@ impl Config {
 
     /// Set one dotted key in the user's file, keeping the rest of it, comments included.
     pub fn set(paths: &Paths, file: &str, dotted: &[&str], value: Value) -> Result<()> {
+        Self::edit(paths, file, &[(dotted, Some(value))])
+    }
+
+    /// Set or remove (`None`) several dotted keys in one write.
+    pub fn edit(paths: &Paths, file: &str, changes: &[(&[&str], Option<Value>)]) -> Result<()> {
         let path = paths.config.join(file);
         let text = if path.exists() { std::fs::read_to_string(&path)? } else { String::new() };
         let mut root: toml_edit::DocumentMut = text.parse().with_context(|| format!("parse {}", path.display()))?;
-        let (last, parents) = dotted.split_last().context("empty key")?;
-        let mut table = root.as_table_mut();
-        for part in parents {
-            table = table
-                .entry(part)
-                .or_insert_with(toml_edit::table)
-                .as_table_mut()
-                .with_context(|| format!("{part} is not a table"))?;
+        for (dotted, value) in changes {
+            let (last, parents) = dotted.split_last().context("empty key")?;
+            let mut table = root.as_table_mut() as &mut dyn toml_edit::TableLike;
+            for part in parents {
+                table = table
+                    .entry(part)
+                    .or_insert_with(toml_edit::table)
+                    .as_table_like_mut()
+                    .with_context(|| format!("{part} is not a table"))?;
+            }
+            match value {
+                Some(value) => {
+                    let value: toml_edit::Value = value.to_string().parse()?;
+                    table.insert(last, toml_edit::value(value));
+                }
+                None => {
+                    table.remove(last);
+                }
+            }
         }
-        let value: toml_edit::Value = value.to_string().parse()?;
-        table.insert(last, toml_edit::value(value));
         std::fs::create_dir_all(path.parent().context("no parent")?)?;
         write_private(&path, root.to_string().as_bytes())
     }
@@ -313,22 +369,52 @@ impl Config {
         names
     }
 
-    pub fn profile(paths: &Paths, name: &str) -> Result<Profile> {
+    /// The settings a built-in profile ships with.
+    pub fn built_in(name: &str) -> Option<Table> {
+        PROFILES.iter().find(|p| p.0 == name).and_then(|p| p.1.parse().ok())
+    }
+
+    /// Where a new profile for an engine starts. The sampling is what Qwen4 uses.
+    pub fn template(engine: EngineKind) -> Table {
+        let special = match engine {
+            EngineKind::Ninfer => "ctx = 131072\nexpert_residency = \"host\"\nkv_dtype = \"rk8v4\"\nspec = \"mtp\"\ndraft_tokens = 6\n",
+            EngineKind::Llama => "ctx = 32768\nextra_args = [\"--load-mode\", \"mmap\", \"--lazy-mode\", \"on\", \"--cpu-moe\"]\n",
+            EngineKind::Strata => "ctx = 32768\n",
+            // The values of /opt/basalt/configs/rtx3090-parasyte-vision.json.
+            EngineKind::Basalt => {
+                "ctx = 65536\nvision = true\nkv_dtype = \"int8\"\nngram_residency = \"disk\"\n\
+                 extra_args = [\"--max-running\", \"2\", \"--vram-reserve-mib\", \"700\", \"--ram-reserve-mib\", \"6144\"]\n"
+            }
+        };
+        let sampling = "[sampling.thinking]\ntemperature = 1.0\ntop_p = 0.95\ntop_k = 20\n\
+                        [sampling.direct]\ntemperature = 0.7\ntop_p = 0.8\ntop_k = 20\npresence_penalty = 1.5\n";
+        format!("engine = {:?}\nmodel = \"\"\nreasoning_effort = \"high\"\n{special}{sampling}", engine.name()).parse().expect("valid template")
+    }
+
+    /// A profile's settings before they are checked: the built-in ones with the user's file on top.
+    pub fn profile_table(paths: &Paths, name: &str) -> Result<Table> {
         if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
             bail!("bad profile name {name:?}");
         }
-        let mut table = match PROFILES.iter().find(|p| p.0 == name) {
-            Some(p) => p.1.parse()?,
-            None => Table::new(),
-        };
+        let mut table = Self::built_in(name).unwrap_or_default();
         merge(&mut table, read_table(&paths.config.join(format!("profiles/{name}.toml")))?);
         if table.is_empty() {
             bail!("no profile named {name:?}; known: {}", Self::profile_names(paths).join(", "));
         }
+        Ok(table)
+    }
+
+    pub fn profile(paths: &Paths, name: &str) -> Result<Profile> {
+        let mut table = Self::profile_table(paths, name)?;
+        // An empty text switches off a setting that the built-in profile has.
+        table.retain(|key, value| key == "model" || value.as_str() != Some(""));
         table.try_into().with_context(|| format!("invalid profile {name}"))
     }
 
     pub fn find_model(&self, file: &str) -> Result<PathBuf> {
+        if file.is_empty() {
+            bail!("no model file is chosen yet; pick one in /profiles");
+        }
         let direct = expand(file);
         if direct.is_absolute() && direct.exists() {
             return Ok(direct);
@@ -386,6 +472,15 @@ mod tests {
         Config::set(&p, "profiles/qwen4-dealign.toml", &["ctx"], Value::Integer(65536)).unwrap();
         let prof = Config::profile(&p, "qwen4-dealign").unwrap();
         assert_eq!((prof.ctx, prof.draft_tokens), (65536, Some(6)));
+        Config::edit(&p, "profiles/qwen4-dealign.toml", &[(&["ctx"], None), (&["spec"], Some(Value::String("".into())))]).unwrap();
+        let prof = Config::profile(&p, "qwen4-dealign").unwrap();
+        assert_eq!((prof.ctx, prof.spec), (131_072, None), "removed keys fall back, empty ones switch off");
+        for kind in EngineKind::ALL {
+            let name = format!("new-{}", kind.name());
+            std::fs::write(p.config.join(format!("profiles/{name}.toml")), Config::template(kind).to_string()).unwrap();
+            assert_eq!(Config::profile(&p, &name).unwrap().engine, kind);
+        }
+        assert!(Config::load(&p).unwrap().find_model("").is_err());
         assert!(Config::profile(&p, "../x").is_err());
         assert!(Config::profile(&p, "nope").is_err());
     }

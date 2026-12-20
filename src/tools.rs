@@ -1,6 +1,7 @@
 //! Built-in tools. The model has no refusals, so every safeguard is here: permissions, roots and a sandbox.
-use crate::config::{Config, Permission, expand, write_private};
+use crate::config::{Config, Mode, Permission, Scope, expand, write_private};
 use crate::context::{CUT, clip};
+use crate::engine::Group;
 use crate::mcp::Mcp;
 use crate::media;
 use crate::store::{Part, Store};
@@ -26,6 +27,7 @@ pub struct Ctx {
     pub budget_px: u32,
     pub vision: bool,
     pub max_frames: usize,
+    pub scope: Scope,
 }
 
 #[derive(Debug)]
@@ -42,7 +44,7 @@ fn spec(name: &str, description: &str, required: &[&str], properties: Value) -> 
 }
 
 /// Tool definitions for the engine, without the ones the user denied.
-pub fn specs(cfg: &Config, vision: bool, mcp: &Mcp) -> Vec<Value> {
+pub fn specs(cfg: &Config, vision: bool, mcp: &Mcp, mode: Mode) -> Vec<Value> {
     let s = |d: &str| json!({"type": "string", "description": d});
     let n = |d: &str| json!({"type": "integer", "description": d});
     let mut all = vec![
@@ -55,7 +57,12 @@ pub fn specs(cfg: &Config, vision: bool, mcp: &Mcp) -> Vec<Value> {
         spec("grep", "Search file contents with a regular expression.", &["pattern", "path"], json!({"pattern": s("Regular expression"), "path": s("File or directory")})),
         spec("write_file", "Create or replace a file.", &["path", "content"], json!({"path": s("File path"), "content": s("The complete new content"), "append": {"type": "boolean", "description": "Add to the end instead"}})),
         spec("edit_file", "Replace text that occurs exactly once in a file.", &["path", "old_string", "new_string"], json!({"path": s("File path"), "old_string": s("Exact text to replace"), "new_string": s("New text")})),
-        spec("shell", "Run a bash command in a sandbox that sees only the allowed folders. No network unless you ask for it.", &["command"], json!({"command": s("Bash command"), "cwd": s("Working directory"), "network": {"type": "boolean", "description": "Needs internet access"}, "timeout": n("Seconds")})),
+        match mode {
+            Mode::Yeet => spec("shell", "Run a bash command directly on the user's computer, as the user.", &["command"], json!({"command": s("Bash command"), "cwd": s("Working directory"), "timeout": n("Seconds")})),
+            _ => spec("shell", if mode == Mode::Plan { "Run a bash command that only looks: every folder is read-only." } else { "Run a bash command in a sandbox that sees only the open folders. No network unless you ask for it." }, &["command"], json!({"command": s("Bash command"), "cwd": s("Working directory"),
+                "folders": {"type": "array", "items": {"type": "string"}, "description": "Other folders the command needs; the user is asked to open them"},
+                "network": {"type": "boolean", "description": "Needs internet access"}, "timeout": n("Seconds")})),
+        },
         spec("pdf_pages", "Read pages of a PDF.", &["path"], json!({"path": s("PDF path"), "pages": s("For example 1-5,9")})),
         spec("session_search", "Search the user's past chats.", &["query"], json!({"query": s("Words to find")})),
         spec("notes", "Your scratchpad for this chat. It survives when older messages are summarised. Leave content out to read it.", &[], json!({"content": s("Replaces the whole scratchpad")})),
@@ -65,15 +72,70 @@ pub fn specs(cfg: &Config, vision: bool, mcp: &Mcp) -> Vec<Value> {
         all.push(spec("video_frames", "Look at frames of a video file.", &["path"], json!({"path": s("Video path"), "start": n("From second"), "end": n("To second")})));
     }
     all.extend(mcp.tools.iter().cloned());
-    all.retain(|t| permission(cfg, t["function"]["name"].as_str().unwrap_or("")) != Permission::Deny);
+    all.retain(|t| permission(cfg, mode, t["function"]["name"].as_str().unwrap_or(""), &Value::Null) != Permission::Deny);
     all
 }
 
-pub fn permission(cfg: &Config, tool: &str) -> Permission {
-    match tool.split_once("__").and_then(|(server, _)| cfg.mcp.get(server)) {
+pub fn permission(cfg: &Config, mode: Mode, tool: &str, args: &Value) -> Permission {
+    let set = match tool.split_once("__").and_then(|(server, _)| cfg.mcp.get(server)) {
         Some(server) => cfg.tools.permissions.get(tool).copied().unwrap_or(server.permission),
         None => cfg.permission(tool),
+    };
+    match (mode, tool) {
+        _ if set == Permission::Deny => Permission::Deny,
+        (Mode::Yeet, _) => Permission::Allow,
+        (Mode::Plan, "write_file" | "edit_file") => Permission::Deny,
+        // Read-only and offline, a command can do no more than read_file and grep.
+        (Mode::Plan, "shell") if args["network"] != json!(true) => Permission::Allow,
+        // What an MCP tool changes is unknown.
+        (Mode::Plan, _) if tool.contains("__") => Permission::Ask,
+        _ => set,
     }
+}
+
+/// The settings with the folders that are open for one request: the window's own folder, the configured ones and
+/// those the user opened for this chat. Relative paths start at the first.
+pub fn scoped(cfg: &Config, scope: &Scope, opened: &[PathBuf]) -> Config {
+    let mut cfg = cfg.clone();
+    let home = expand("~").canonicalize().unwrap_or_default();
+    let cwd = scope.cwd.as_ref().and_then(|d| d.canonicalize().ok()).filter(|d| d.is_dir());
+    let text = |p: &Path| p.display().to_string();
+    if scope.mode == Mode::Yeet {
+        cfg.tools.roots = vec![text(&cwd.unwrap_or(home)), "/".into()];
+        cfg.tools.deny.clear();
+        return cfg;
+    }
+    // Starting Lostra in the home folder, or above it, must not open all of it.
+    if let Some(dir) = cwd.filter(|d| !home.starts_with(d) && !denied(&cfg, d)) {
+        cfg.tools.roots.insert(0, text(&dir));
+    }
+    cfg.tools.roots.extend(opened.iter().map(|p| text(p)));
+    cfg
+}
+
+/// What a call needs that is not open yet, as folders the user can be asked for. Empty if the call can run as it is,
+/// or if asking would not help.
+pub fn outside(cfg: &Config, tool: &str, args: &Value) -> Vec<PathBuf> {
+    let path = |name: &str| args[name].as_str().into_iter();
+    let asked: Vec<&str> = match tool {
+        "read_file" | "write_file" | "edit_file" | "pdf_pages" | "video_frames" | "list_dir" | "grep" => path("path").collect(),
+        "shell" => path("cwd").chain(args["folders"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect(),
+        _ => vec![],
+    };
+    let home = expand("~").canonicalize().unwrap_or_default();
+    let open = roots(cfg);
+    let mut found = Vec::new();
+    for real in asked.into_iter().filter_map(|p| locate(cfg, p).ok()) {
+        if denied(cfg, &real) || open.iter().any(|r| real.starts_with(r)) {
+            continue;
+        }
+        // Open the folder around a file, so its neighbours do not need another question, but never all of home.
+        let folder = if real.is_dir() { real } else { real.parent().filter(|p| p.is_dir() && !home.starts_with(p)).unwrap_or(&real).to_path_buf() };
+        if !found.contains(&folder) {
+            found.push(folder);
+        }
+    }
+    found
 }
 
 fn glob(pattern: &str, name: &str) -> bool {
@@ -86,18 +148,22 @@ fn glob(pattern: &str, name: &str) -> bool {
 }
 
 fn roots(cfg: &Config) -> Vec<PathBuf> {
-    cfg.tools.roots.iter().filter_map(|r| expand(r).canonicalize().ok()).collect()
+    cfg.tools.roots.iter().map(|r| expand(r)).map(|r| r.canonicalize().unwrap_or(r)).collect()
 }
 
 fn denied(cfg: &Config, path: &Path) -> bool {
     path.components().any(|c| matches!(c, Component::Normal(n) if cfg.tools.deny.iter().any(|d| glob(d, &n.to_string_lossy()))))
 }
 
-/// The real path behind what the model asked for, if it lies inside an allowed root. Symlinks are resolved first.
-pub fn resolve(cfg: &Config, path: &str) -> Result<PathBuf> {
-    let roots = roots(cfg);
+/// The folder relative paths start from.
+fn start(cfg: &Config) -> Result<PathBuf> {
+    roots(cfg).into_iter().find(|r| r.is_dir()).context("no folder is open; set tools.roots or use /allow")
+}
+
+/// The real path behind what the model asked for, with symlinks resolved. It may not exist yet.
+fn locate(cfg: &Config, path: &str) -> Result<PathBuf> {
     let asked = expand(path);
-    let asked = if asked.is_absolute() { asked } else { roots.first().context("no allowed folders are set in tools.roots")?.join(asked) };
+    let asked = if asked.is_absolute() { asked } else { start(cfg)?.join(asked) };
     let mut existing = asked.as_path();
     let mut missing = Vec::new();
     let real = loop {
@@ -113,9 +179,14 @@ pub fn resolve(cfg: &Config, path: &str) -> Result<PathBuf> {
             }
         }
     };
-    let real = missing.iter().rev().fold(real, |p, name| p.join(name));
-    if !roots.iter().any(|r| real.starts_with(r)) {
-        bail!("{path} is outside the allowed folders ({})", cfg.tools.roots.join(", "));
+    Ok(missing.iter().rev().fold(real, |p, name| p.join(name)))
+}
+
+/// Like `locate`, but only for paths inside an open folder.
+pub fn resolve(cfg: &Config, path: &str) -> Result<PathBuf> {
+    let real = locate(cfg, path)?;
+    if !roots(cfg).iter().any(|r| real.starts_with(r)) {
+        bail!("{path} is outside the open folders ({})", cfg.tools.roots.join(", "));
     }
     if denied(cfg, &real) {
         bail!("{path} is blocked by tools.deny");
@@ -185,7 +256,8 @@ pub fn preview(cfg: &Config, name: &str, args: &Value) -> Result<String> {
         }
         "shell" => {
             let net = if args["network"] == json!(true) { "\n(with internet access)" } else { "" };
-            format!("{}{net}", arg(args, "command")?)
+            let cwd = args["cwd"].as_str().map_or(String::new(), |d| format!("\n(in {d})"));
+            format!("{}{cwd}{net}", arg(args, "command")?)
         }
         _ => serde_json::to_string_pretty(args)?,
     })
@@ -227,14 +299,9 @@ fn grep(cfg: &Config, pattern: &str, root: &Path) -> Result<String> {
     Ok(if out.is_empty() { "No matches.".into() } else { out })
 }
 
-async fn shell(cfg: &Config, args: &Value) -> Result<(String, bool)> {
-    let command = arg(args, "command")?;
-    refuse_stub(command)?;
+/// The sandbox: the system read-only, the open folders, and nothing else.
+fn bwrap(cfg: &Config, args: &Value, plan: bool) -> tokio::process::Command {
     let roots = roots(cfg);
-    let cwd = match args["cwd"].as_str() {
-        Some(dir) => resolve(cfg, dir)?,
-        None => roots.first().context("no allowed folders are set in tools.roots")?.clone(),
-    };
     let mut bwrap = tokio::process::Command::new("bwrap");
     bwrap.args(["--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]);
     bwrap.args(["--setenv", "PATH", "/usr/local/bin:/usr/bin", "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8", "--setenv", "TERM", "dumb"]);
@@ -247,7 +314,7 @@ async fn shell(cfg: &Config, args: &Value) -> Result<(String, bool)> {
         bwrap.args(["--share-net", "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf", "--ro-bind-try", "/etc/hosts", "/etc/hosts"]);
     }
     for root in &roots {
-        bwrap.arg("--bind").arg(root).arg(root);
+        bwrap.arg(if plan { "--ro-bind-try" } else { "--bind-try" }).arg(root).arg(root);
     }
     // Hide blocked files the sandbox would otherwise expose through a root.
     for path in blocked_files(cfg, &roots) {
@@ -257,14 +324,37 @@ async fn shell(cfg: &Config, args: &Value) -> Result<(String, bool)> {
             bwrap.arg("--ro-bind").arg("/dev/null").arg(path);
         }
     }
-    bwrap.arg("--chdir").arg(&cwd).args(["bash", "-c"]).arg(format!("exec 2>&1\n{command}"));
-    let mut child = bwrap
+    bwrap
+}
+
+async fn shell(ctx: &Ctx, args: &Value) -> Result<(String, bool)> {
+    let cfg = &*ctx.cfg;
+    let command = arg(args, "command")?;
+    refuse_stub(command)?;
+    let cwd = args["cwd"].as_str().map_or_else(|| start(cfg), |dir| resolve(cfg, dir))?;
+    let mut shell = if ctx.scope.mode == Mode::Yeet {
+        let mut bash = tokio::process::Command::new("bash");
+        bash.current_dir(&cwd);
+        if let Some(path) = &ctx.scope.path {
+            bash.env("PATH", path);
+        }
+        bash
+    } else {
+        let mut bwrap = bwrap(cfg, args, ctx.scope.mode == Mode::Plan);
+        bwrap.arg("--chdir").arg(&cwd).arg("bash");
+        bwrap
+    };
+    // lostrad's own umask is 077; files made here should look like the user made them.
+    shell.arg("-c").arg(format!("umask 022; exec 2>&1\n{command}"));
+    let mut child = shell
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
+        .process_group(0)
         .spawn()
-        .context("bubblewrap is not installed")?;
+        .context(if ctx.scope.mode == Mode::Yeet { "bash did not start" } else { "bubblewrap is not installed" })?;
+    let group = Group::of(&child);
     let mut stdout = child.stdout.take().context("no stdout")?.take(MAX_OUTPUT);
     let mut stderr = child.stderr.take().context("no stderr")?.take(MAX_OUTPUT);
     let limit = args["timeout"].as_u64().unwrap_or(cfg.tools.timeout_seconds).clamp(1, 3600);
@@ -282,6 +372,7 @@ async fn shell(cfg: &Config, args: &Value) -> Result<(String, bool)> {
     match finished {
         Ok(status) => {
             let status = status?;
+            group.forget();
             if !status.success() {
                 text.push_str(&format!("\n[{status}]"));
             }
@@ -416,7 +507,7 @@ async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<(String, bool, 
         "web_map" => web::map(&ctx.cfg, arg(args, "url")?, args["limit"].as_u64().unwrap_or(100)).await?,
         "web_crawl" => web::crawl(&ctx.cfg, arg(args, "url")?, args["limit"].as_u64().unwrap_or(10), args["depth"].as_u64().unwrap_or(2)).await?,
         "shell" => {
-            let (text, ok) = shell(&ctx.cfg, args).await?;
+            let (text, ok) = shell(ctx, args).await?;
             return Ok((text, ok, vec![]));
         }
         _ if name.contains("__") => ctx.mcp.call(name, args).await?,
@@ -489,6 +580,7 @@ mod tests {
             budget_px: 1_000_000,
             vision: true,
             max_frames: 8,
+            scope: Scope::default(),
         }
     }
 
@@ -505,6 +597,74 @@ mod tests {
             assert!(resolve(&c.cfg, bad).is_err(), "{bad} must be refused");
         }
         assert_eq!(resolve(&c.cfg, "new/file.txt").unwrap(), root.canonicalize().unwrap().join("new/file.txt"));
+    }
+
+    #[test]
+    fn folders_open_by_window_and_by_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let base = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(base.join("work/sub")).unwrap();
+        std::fs::write(base.join("work/f.txt"), "x").unwrap();
+        let scope = |mode, cwd: &Path| Scope { mode, cwd: Some(cwd.into()), path: None };
+
+        let here = scoped(&c.cfg, &scope(Mode::Default, &base.join("work")), &[]);
+        assert_eq!(resolve(&here, "f.txt").unwrap(), base.join("work/f.txt"), "relative paths start in the window's folder");
+        assert!(resolve(&here, "/etc/hostname").is_err());
+        let home = expand("~").canonicalize().unwrap();
+        for wide in [home.as_path(), Path::new("/")] {
+            assert_eq!(scoped(&c.cfg, &scope(Mode::Default, wide), &[]).tools.roots, c.cfg.tools.roots, "{wide:?} must not be opened whole");
+        }
+
+        let read = |p: &str| json!({"path": p});
+        let file = base.join("work/f.txt").display().to_string();
+        assert_eq!(outside(&c.cfg, "read_file", &read(&file)), [base.join("work")]);
+        assert_eq!(outside(&here, "read_file", &read(&file)), Vec::<PathBuf>::new());
+        let opened = scoped(&c.cfg, &Scope::default(), &[base.join("work")]);
+        assert!(resolve(&opened, &file).is_ok());
+        assert!(outside(&c.cfg, "read_file", &read("/etc/ssh/.env")).is_empty(), "blocked names are refused, not asked about");
+        let shell = json!({"command": "true", "folders": [base.join("work/sub"), "/etc"]});
+        assert_eq!(outside(&c.cfg, "shell", &shell), [base.join("work/sub"), PathBuf::from("/etc")]);
+
+        let yeet = scoped(&c.cfg, &scope(Mode::Yeet, &base.join("work")), &[]);
+        assert!(resolve(&yeet, "/etc/hostname").is_ok() && resolve(&yeet, ".env").is_ok());
+        assert_eq!(resolve(&yeet, "sub").unwrap(), base.join("work/sub"));
+    }
+
+    #[test]
+    fn modes_change_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = (*ctx(dir.path()).cfg).clone();
+        let ask = |cfg: &Config, mode, tool: &str, args: Value| permission(cfg, mode, tool, &args);
+        assert_eq!(ask(&cfg, Mode::Default, "shell", json!({})), Permission::Ask);
+        assert_eq!(ask(&cfg, Mode::Plan, "shell", json!({})), Permission::Allow);
+        assert_eq!(ask(&cfg, Mode::Plan, "shell", json!({"network": true})), Permission::Ask);
+        assert_eq!(ask(&cfg, Mode::Plan, "edit_file", json!({})), Permission::Deny);
+        assert_eq!(ask(&cfg, Mode::Yeet, "edit_file", json!({})), Permission::Allow);
+        cfg.tools.permissions.insert("shell".into(), Permission::Deny);
+        assert_eq!(ask(&cfg, Mode::Yeet, "shell", json!({})), Permission::Deny, "a tool that is turned off stays off");
+    }
+
+    #[tokio::test]
+    async fn plan_shell_is_read_only_and_yeet_shell_is_not_sandboxed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ctx(dir.path());
+        let root = dir.path().join("root");
+        std::fs::write(root.join("f"), "seen").unwrap();
+        c.scope.mode = Mode::Plan;
+        if std::process::Command::new("bwrap").args(["--unshare-all", "--ro-bind", "/", "/", "true"]).status().is_ok_and(|s| s.success()) {
+            let out = run(&c, "shell", &json!({"command": "cat f; echo no > f"})).await;
+            assert!(!out.ok && out.text.contains("seen") && out.text.contains("Read-only"), "{}", out.text);
+        }
+        c.scope = Scope { mode: Mode::Yeet, cwd: Some(root.clone()), path: Some("/usr/bin:/lostra-test".into()) };
+        c.cfg = Arc::new(scoped(&c.cfg, &c.scope, &[]));
+        let out = run(&c, "shell", &json!({"command": "pwd; echo $PATH; ls -d /etc; echo yes > made; stat -c %a made"})).await;
+        for want in [root.canonicalize().unwrap().to_str().unwrap(), "/lostra-test", "/etc", "644"] {
+            assert!(out.ok && out.text.contains(want), "{want} missing in {}", out.text);
+        }
+        let begun = std::time::Instant::now();
+        assert!(!run(&c, "shell", &json!({"command": "sleep 30 & sleep 30", "timeout": 1})).await.ok);
+        assert!(begun.elapsed() < Duration::from_secs(5), "children are stopped too");
     }
 
     #[tokio::test]

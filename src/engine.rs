@@ -1,6 +1,6 @@
 //! Starts the pinned engine a profile asks for and speaks OpenAI chat completions to it.
 //! NInfer-all, llama-server and UnbiasedStrata share one wire format; only the launch arguments differ.
-use crate::config::{Config, EngineKind, Paths, Profile, expand, write_private};
+use crate::config::{Config, EngineKind, Paths, Profile, Sampling, expand, write_private};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 const START_TIMEOUT: Duration = Duration::from_secs(900);
 
@@ -190,7 +191,28 @@ impl Client {
     }
 }
 
+/// A process group that is killed when this is dropped. Basalt runs its engine as a child of a Python server,
+/// and killing only the server would leave the model in GPU memory.
+pub struct Group(Option<i32>);
+impl Group {
+    pub fn of(child: &Child) -> Self {
+        Self(child.id().map(|id| id as i32))
+    }
+    pub fn forget(mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            unsafe { libc::killpg(id, libc::SIGKILL) };
+        }
+    }
+}
+
 struct Running {
+    // Before the child, so the group goes first.
+    _group: Group,
     profile_name: String,
     profile: Profile,
     child: Child,
@@ -203,6 +225,8 @@ pub struct Supervisor {
     running: Mutex<Option<Running>>,
     state: StdMutex<State>,
     failures: StdMutex<u32>,
+    /// Cancelled by `stop`, so it does not have to wait for a model that is still loading.
+    stopping: StdMutex<CancellationToken>,
     notify: Box<dyn Fn(State) + Send + Sync>,
 }
 
@@ -223,10 +247,30 @@ pub fn engine_binary(cfg: &Config, kind: EngineKind) -> Result<PathBuf> {
         EngineKind::Ninfer => binary(&cfg.engines.ninfer, "ninfer", "ninfer-serve"),
         EngineKind::Llama => binary(&cfg.engines.llama, "llama", "llama-server"),
         EngineKind::Strata => binary(&cfg.engines.strata, "unbiased-strata", "unbiased-strata"),
+        EngineKind::Basalt => binary(&cfg.engines.basalt, "basalt", "basalt"),
     }
 }
 
-/// Program arguments for a profile. `secret` is a 0600 file that holds the API key where the engine can read one.
+/// What goes in the 0600 key file: NInfer reads a settings file, the others a bare key.
+fn secret_text(kind: EngineKind, key: &str) -> String {
+    if kind == EngineKind::Ninfer { format!("api-key = {key}\n") } else { format!("{key}\n") }
+}
+
+/// The part of a profile the running engine depends on. Sampling and prompts travel with each request instead.
+fn launch_part(p: &Profile) -> Profile {
+    Profile {
+        sampling: Sampling { thinking: Default::default(), direct: Default::default() },
+        reasoning_effort: String::new(),
+        image_budget_px: 0,
+        system_prompt: None,
+        system_prompt_file: None,
+        download: vec![],
+        measured: None,
+        ..p.clone()
+    }
+}
+
+/// Program arguments for a profile. `secret` is the path of the key file.
 pub fn launch_args(cfg: &Config, p: &Profile, port: u16, key: &str, secret: &std::path::Path) -> Result<Vec<String>> {
     let model = cfg.find_model(&p.model)?.display().to_string();
     let mut args: Vec<String> = Vec::new();
@@ -234,7 +278,6 @@ pub fn launch_args(cfg: &Config, p: &Profile, port: u16, key: &str, secret: &std
     let (port, ctx) = (port.to_string(), p.ctx.to_string());
     match p.engine {
         EngineKind::Ninfer => {
-            write_private(secret, format!("api-key = {key}\n").as_bytes())?;
             add(&[&model, "--config", &secret.display().to_string(), "--model-id", "lostra"]);
             add(&["--host", "127.0.0.1", "--port", &port, "--max-context", &ctx, "--kv-capacity", &ctx]);
             if let Some(table) = &p.ngram_table {
@@ -255,7 +298,6 @@ pub fn launch_args(cfg: &Config, p: &Profile, port: u16, key: &str, secret: &std
             args.extend(p.extra_args.iter().cloned());
         }
         EngineKind::Llama => {
-            write_private(secret, format!("{key}\n").as_bytes())?;
             add(&["-m", &model, "--alias", "lostra", "--host", "127.0.0.1", "--port", &port, "-c", &ctx, "-np", "1", "--jinja"]);
             add(&["--api-key-file", &secret.display().to_string()]);
             if let Some(mmproj) = p.mmproj.as_ref().filter(|_| p.vision) {
@@ -272,6 +314,20 @@ pub fn launch_args(cfg: &Config, p: &Profile, port: u16, key: &str, secret: &std
             add(&["--", "--model", &model, "--max-context", &ctx]);
             args.extend(p.extra_args.iter().cloned());
         }
+        EngineKind::Basalt => {
+            add(&["serve", "--model", &model, "--alias", "lostra", "--host", "127.0.0.1", "--port", &port, "--gpu", "0"]);
+            add(&["--api-key-file", &secret.display().to_string(), "--max-context", &ctx]);
+            if let Some(kv) = &p.kv_dtype {
+                add(&["--kv", kv]);
+            }
+            if let Some(table) = &p.ngram_residency {
+                add(&["--ple-io", if table == "disk" { "direct" } else { "ram" }]);
+            }
+            if p.vision {
+                add(&["--vision", "dynamic"]);
+            }
+            args.extend(p.extra_args.iter().cloned());
+        }
     }
     Ok(args)
 }
@@ -283,6 +339,7 @@ impl Supervisor {
             running: Mutex::new(None),
             state: StdMutex::new(State::Stopped),
             failures: StdMutex::new(0),
+            stopping: StdMutex::default(),
             notify: Box::new(notify),
         }
     }
@@ -298,21 +355,28 @@ impl Supervisor {
 
     /// The running engine for a profile, started (or swapped in) if needed.
     pub async fn ensure(&self, cfg: &Config, name: &str, profile: &Profile) -> Result<Client> {
+        let stopping = self.stopping.lock().unwrap().clone();
         let mut running = self.running.lock().await;
         if let Some(r) = running.as_mut() {
-            if r.child.try_wait()?.is_none() && r.profile_name == name && r.profile == *profile {
+            if r.child.try_wait()?.is_none() && r.profile_name == name && launch_part(&r.profile) == launch_part(profile) {
                 return Ok(r.client.clone());
             }
             shutdown(running.take()).await;
         }
         self.set(State::Starting { profile: name.into() });
-        let failures = *self.failures.lock().unwrap();
-        if failures > 0 {
-            tokio::time::sleep(Duration::from_secs(1 << failures.min(5))).await;
-        }
         // Reset if this future is dropped half way, for example when the user cancels the turn.
         let mut guard = StartGuard { sup: self, done: false };
-        let started = self.start(cfg, name, profile).await;
+        let failures = *self.failures.lock().unwrap();
+        let start = async {
+            if failures > 0 {
+                tokio::time::sleep(Duration::from_secs(1 << failures.min(5))).await;
+            }
+            self.start(cfg, name, profile).await
+        };
+        let started = tokio::select! {
+            r = start => r,
+            _ = stopping.cancelled() => bail!("stopped"),
+        };
         guard.done = true;
         match started {
             Ok(r) => {
@@ -335,9 +399,11 @@ impl Supervisor {
         // shortcut: another process could take the port between this check and the engine's bind; it then fails to start and is retried.
         let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let key = crate::vault::Key::random().bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let args = launch_args(cfg, profile, port, &key, &self.paths.runtime.join("engine.key"))?;
+        let secret = self.paths.runtime.join("engine.key");
+        let args = launch_args(cfg, profile, port, &key, &secret)?;
+        write_private(&secret, secret_text(profile.engine, &key).as_bytes())?;
         let mut command = Command::new(&bin);
-        command.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+        command.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).process_group(0);
         // Keep engine cache files on tmpfs: they can hold prompt text.
         command.current_dir(&self.paths.runtime);
         unsafe {
@@ -347,18 +413,10 @@ impl Supervisor {
             });
         }
         let mut child = command.spawn().with_context(|| format!("start {}", bin.display()))?;
+        let group = Group::of(&child);
         let tail = Arc::new(StdMutex::new(VecDeque::new()));
-        let (sink, stderr) = (tail.clone(), child.stderr.take().context("no stderr")?);
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let mut tail = sink.lock().unwrap();
-                if tail.len() == 12 {
-                    tail.pop_front();
-                }
-                tail.push_back(line.chars().take(400).collect());
-            }
-        });
+        keep_tail(child.stdout.take().context("no stdout")?, tail.clone());
+        keep_tail(child.stderr.take().context("no stderr")?, tail.clone());
         let http = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
         let client = Client { http: http.clone(), base: format!("http://127.0.0.1:{port}"), key, model: "lostra".into() };
         let begun = Instant::now();
@@ -369,7 +427,11 @@ impl Supervisor {
                 bail!("{} stopped while loading ({status})\n{log}", bin.display());
             }
             let health = http.get(format!("{}/health", client.base)).timeout(Duration::from_secs(5)).send().await;
-            if health.is_ok_and(|r| r.status().is_success()) {
+            if let Ok(r) = health
+                && r.status().is_success()
+                // Basalt answers while it still loads, and says so.
+                && r.json::<Value>().await.map_or(true, |v| v["loaded"] != json!(false))
+            {
                 break;
             }
             if begun.elapsed() > START_TIMEOUT {
@@ -377,7 +439,7 @@ impl Supervisor {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        Ok(Running { profile_name: name.into(), profile: profile.clone(), child, client, tail })
+        Ok(Running { _group: group, profile_name: name.into(), profile: profile.clone(), child, client, tail })
     }
 
     /// If the engine died, record why. Returns true when it is gone.
@@ -402,11 +464,25 @@ impl Supervisor {
     }
 
     pub async fn stop(&self) {
+        std::mem::take(&mut *self.stopping.lock().unwrap()).cancel();
         let mut running = self.running.lock().await;
         shutdown(running.take()).await;
         *self.failures.lock().unwrap() = 0;
         self.set(State::Stopped);
     }
+}
+
+fn keep_tail(out: impl AsyncRead + Unpin + Send + 'static, tail: Arc<StdMutex<VecDeque<String>>>) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(out).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut tail = tail.lock().unwrap();
+            if tail.len() == 12 {
+                tail.pop_front();
+            }
+            tail.push_back(line.chars().take(400).collect());
+        }
+    });
 }
 
 struct StartGuard<'a> {
@@ -473,6 +549,17 @@ mod tests {
             assert!(args.contains(want), "{want} missing in {args}");
         }
         assert!(!args.contains("SECRET"), "the key must not show in the process list");
-        assert_eq!(std::fs::read_to_string(secret).unwrap(), "api-key = SECRET\n");
+        assert_eq!(secret_text(EngineKind::Ninfer, "K"), "api-key = K\n");
+
+        let basalt = Profile { engine: EngineKind::Basalt, ngram_residency: Some("ram".into()), kv_dtype: Some("int8".into()), ..prof.clone() };
+        let args = launch_args(&cfg, &basalt, 1, "SECRET", &secret).unwrap().join(" ");
+        assert!(args.starts_with("serve --model ") && args.contains("--ple-io ram") && args.contains("--kv int8") && args.contains("--vision dynamic"));
+        assert!(!args.contains("SECRET") && !args.contains("--spec"), "{args}");
+
+        let mut warmer = prof.clone();
+        warmer.sampling.direct.insert("temperature".into(), 2.0.into());
+        warmer.system_prompt = Some("hi".into());
+        assert_eq!(launch_part(&warmer), launch_part(&prof), "new sampling or prompts must not reload the model");
+        assert_ne!(launch_part(&Profile { ctx: 4096, ..prof.clone() }), launch_part(&prof));
     }
 }

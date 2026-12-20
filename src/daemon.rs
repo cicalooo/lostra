@@ -1,5 +1,5 @@
 //! lostrad: the one process that holds keys, writes the store, starts engines and runs tools.
-use crate::config::{Config, Paths, Permission, Profile, private_dir, write_private};
+use crate::config::{Config, Mode, Paths, Permission, Profile, Scope, private_dir, write_private};
 use crate::context::{self, Active, SUMMARY_TOKENS, View};
 use crate::engine::{self, Delta, Reply, Supervisor};
 use crate::mcp::Mcp;
@@ -32,6 +32,14 @@ struct Decision {
 struct Turn {
     cancel: CancellationToken,
     partial: Arc<Mutex<(String, String)>>,
+    scope: Arc<Mutex<Scope>>,
+}
+
+/// Open connections, and whether the engine should stop when the last one closes.
+#[derive(Default)]
+struct Clients {
+    open: usize,
+    unload: bool,
 }
 
 pub struct Daemon {
@@ -44,6 +52,9 @@ pub struct Daemon {
     turns: Mutex<HashMap<String, Turn>>,
     approvals: Mutex<HashMap<String, (Approval, oneshot::Sender<Decision>)>>,
     always: Mutex<HashSet<(String, String)>>,
+    /// Folders the user opened for one chat.
+    opened: Mutex<HashMap<String, Vec<PathBuf>>>,
+    clients: Mutex<Clients>,
     background: Mutex<CancellationToken>,
     mcp: OnceCell<Arc<Mcp>>,
     active: Mutex<Instant>,
@@ -94,6 +105,8 @@ pub async fn serve(paths: Paths) -> Result<()> {
         turns: Mutex::default(),
         approvals: Mutex::default(),
         always: Mutex::default(),
+        opened: Mutex::default(),
+        clients: Mutex::default(),
         background: Mutex::default(),
         mcp: OnceCell::new(),
         active: Mutex::new(Instant::now()),
@@ -149,7 +162,15 @@ impl Daemon {
                 }
             }
         });
+        lock(&self.clients).open += 1;
+        let mut window = false;
         while let Ok(Some(v)) = proto::read(&mut read).await {
+            // A chat window owns the engine's memory: the model goes when the last window does, however it ends.
+            if let Some(on) = v["method"].as_str().and_then(|m| Some(m == "window.open").filter(|on| *on || m == "window.detach")) {
+                window = on;
+                let _ = out.send(proto::response(&v["id"], Ok(Value::Null)));
+                continue;
+            }
             let (this, out) = (self.clone(), out.clone());
             tokio::spawn(async move {
                 let method = v["method"].as_str().unwrap_or("").to_string();
@@ -159,6 +180,24 @@ impl Daemon {
         }
         drop(out);
         writer.abort();
+        let unload = {
+            let mut clients = lock(&self.clients);
+            clients.open -= 1;
+            clients.unload |= window;
+            clients.open == 0 && std::mem::take(&mut clients.unload)
+        };
+        if unload {
+            self.unload().await;
+        }
+    }
+
+    /// Stop every reply and free the engine's memory.
+    async fn unload(&self) {
+        lock(&self.background).cancel();
+        for turn in lock(&self.turns).values() {
+            turn.cancel.cancel();
+        }
+        self.engine.stop().await;
     }
 
     fn emit(&self, e: Event) {
@@ -176,6 +215,7 @@ impl Daemon {
         }
         lock(&self.approvals).clear();
         lock(&self.always).clear();
+        lock(&self.opened).clear();
         // Running tasks drop their own handle to the store as they stop.
         if lock(&self.open).take().is_some() {
             self.emit(Event::Locked);
@@ -249,7 +289,7 @@ impl Daemon {
                 return Ok(Value::Null);
             }
             "engine.stop" => {
-                self.engine.stop().await;
+                self.unload().await;
                 return Ok(Value::Null);
             }
             _ => {}
@@ -381,7 +421,7 @@ impl Daemon {
                     m
                 };
                 self.emit(Event::Message { session: id.into(), data: m });
-                self.start_turn(db, id)
+                self.start_turn(db, id, scope(p))
             }
             "regenerate" => {
                 self.idle_session(id)?;
@@ -393,7 +433,23 @@ impl Daemon {
                     }
                     self.changed(store.update_session(id, |s| s.leaf = Some(m.id))?)?;
                 }
-                self.start_turn(db, id)
+                self.start_turn(db, id, scope(p))
+            }
+            // Takes effect at the next tool call of a running reply.
+            "mode" => {
+                if let Some(t) = lock(&self.turns).get(id) {
+                    lock(&t.scope).mode = scope(p).mode;
+                }
+                Ok(Value::Null)
+            }
+            "folder.open" => {
+                let path = PathBuf::from(text_param(p, "path")?).canonicalize().context("there is no such folder")?;
+                let mut opened = lock(&self.opened);
+                let list = opened.entry(id.into()).or_default();
+                if !list.contains(&path) {
+                    list.push(path.clone());
+                }
+                Ok(json!(path))
             }
             "cancel" => {
                 if let Some(t) = lock(&self.turns).get(id) {
@@ -414,7 +470,7 @@ impl Daemon {
             }
             "compact" => {
                 self.idle_session(id)?;
-                let cancel = self.claim(id)?;
+                let cancel = self.claim(id, Scope::default())?;
                 let this = self.clone();
                 let id = id.to_string();
                 tokio::spawn(async move {
@@ -429,10 +485,11 @@ impl Daemon {
             "tools" => {
                 let cfg = Config::load(&self.paths)?;
                 let mcp = self.mcp(&cfg).await;
-                let names: Vec<Value> = tools::specs(&cfg, true, &mcp)
+                let mode = scope(p).mode;
+                let names: Vec<Value> = tools::specs(&cfg, true, &mcp, mode)
                     .iter()
                     .map(|t| &t["function"])
-                    .map(|f| json!({"name": f["name"], "about": f["description"], "permission": tools::permission(&cfg, f["name"].as_str().unwrap_or(""))}))
+                    .map(|f| json!({"name": f["name"], "about": f["description"], "permission": tools::permission(&cfg, mode, f["name"].as_str().unwrap_or(""), &Value::Null)}))
                     .collect();
                 Ok(json!(names))
             }
@@ -523,13 +580,13 @@ impl Daemon {
 
     // Turns
 
-    fn claim(&self, id: &str) -> Result<CancellationToken> {
+    fn claim(&self, id: &str, scope: Scope) -> Result<CancellationToken> {
         let mut turns = lock(&self.turns);
         if turns.contains_key(id) {
             bail!("wait for the current reply, or stop it first");
         }
         lock(&self.background).cancel();
-        let turn = Turn::default();
+        let turn = Turn { scope: Arc::new(Mutex::new(scope)), ..Default::default() };
         let cancel = turn.cancel.clone();
         turns.insert(id.into(), turn);
         self.emit(Event::TurnStart { session: id.into() });
@@ -547,8 +604,8 @@ impl Daemon {
         self.emit(Event::TurnEnd { session: id.into(), error });
     }
 
-    fn start_turn(self: &Arc<Self>, db: Db, id: &str) -> Result<Value> {
-        let cancel = self.claim(id)?;
+    fn start_turn(self: &Arc<Self>, db: Db, id: &str, scope: Scope) -> Result<Value> {
+        let cancel = self.claim(id, scope)?;
         let (this, id) = (self.clone(), id.to_string());
         tokio::spawn(async move {
             let result = tokio::select! {
@@ -591,15 +648,17 @@ impl Daemon {
     }
 
     async fn turn(&self, db: &Db, id: &str) -> Result<()> {
-        let cfg = Arc::new(Config::load(&self.paths)?);
+        let cfg = Config::load(&self.paths)?;
         let name = lock(db).session(id)?.profile;
         let profile = Config::profile(&self.paths, &name)?;
         let mcp = self.mcp(&cfg).await;
-        let specs = tools::specs(&cfg, profile.vision, &mcp);
-        let system = context::system_prompt(&cfg, &self.paths);
-        let partial = lock(&self.turns).get(id).context("stopped")?.partial.clone();
+        let (partial, scope) = lock(&self.turns).get(id).map(|t| (t.partial.clone(), t.scope.clone())).context("stopped")?;
         let mut rounds = 0;
         loop {
+            // Each round again: the user can switch the mode while the model works.
+            let now = lock(&scope).clone();
+            let specs = tools::specs(&cfg, profile.vision, &mcp, now.mode);
+            let system = context::system_prompt(&tools::scoped(&cfg, &now, &[]), &self.paths, &profile, now.mode)?;
             let reply = {
                 let _gpu = self.gpu.lock().await;
                 let mut retried = false;
@@ -646,16 +705,17 @@ impl Daemon {
                 return Ok(());
             }
             rounds += 1;
-            if rounds >= cfg.tools.max_rounds {
+            // Yeet mode asks nothing, but an endless loop still has to end somewhere.
+            if rounds >= cfg.tools.max_rounds * if now.mode == Mode::Yeet { 8 } else { 1 } {
                 let question = format!("The model has used tools {rounds} times in this turn. Keep going?");
-                if !self.ask(id, "continue", json!({}), question).await?.allow {
+                if !self.ask(id, "continue", json!({}), question, &[]).await?.allow {
                     bail!("stopped after {rounds} tool rounds");
                 }
                 rounds = 0;
             }
             let room = profile.ctx.saturating_sub((reply.prompt_tokens + reply.output_tokens) as usize);
             let ctx = tools::Ctx {
-                cfg: cfg.clone(),
+                cfg: Arc::new(cfg.clone()),
                 runtime: self.paths.runtime.clone(),
                 store: db.clone(),
                 session: id.into(),
@@ -663,8 +723,9 @@ impl Daemon {
                 budget_px: profile.image_budget_px,
                 vision: profile.vision,
                 max_frames: (room / cfg.media.tokens_per_frame.max(1) / 2).max(1),
+                scope: now,
             };
-            self.run_tools(db, &ctx, &calls).await?;
+            self.run_tools(db, &ctx, &scope, &calls).await?;
         }
     }
 
@@ -695,15 +756,22 @@ impl Daemon {
         Ok(reply.tools.clone())
     }
 
-    async fn ask(&self, session: &str, tool: &str, args: Value, preview: String) -> Result<Decision> {
+    async fn ask(&self, session: &str, tool: &str, args: Value, preview: String, folders: &[PathBuf]) -> Result<Decision> {
         let (tx, rx) = oneshot::channel();
-        let data = Approval { id: new_id(), session: session.into(), tool: tool.into(), args, preview };
+        let data = Approval { id: new_id(), session: session.into(), tool: tool.into(), args, preview, folders: folders.iter().map(|f| f.display().to_string()).collect() };
         lock(&self.approvals).insert(data.id.clone(), (data.clone(), tx));
         self.emit(Event::Approval { data });
         rx.await.context("stopped")
     }
 
-    async fn run_tools(&self, db: &Db, ctx: &tools::Ctx, calls: &[engine::ToolCall]) -> Result<()> {
+    /// The call's context as it is now: the mode may have changed and folders may have been opened since the last call.
+    fn current(&self, base: &tools::Ctx, scope: &Mutex<Scope>) -> tools::Ctx {
+        let scope = lock(scope).clone();
+        let opened = lock(&self.opened).get(&base.session).cloned().unwrap_or_default();
+        tools::Ctx { cfg: Arc::new(tools::scoped(&base.cfg, &scope, &opened)), scope, ..base.clone() }
+    }
+
+    async fn run_tools(&self, db: &Db, base: &tools::Ctx, scope: &Mutex<Scope>, calls: &[engine::ToolCall]) -> Result<()> {
         let parsed: Vec<Result<Value, String>> = calls
             .iter()
             .map(|c| match serde_json::from_str(if c.args.trim().is_empty() { "{}" } else { &c.args }) {
@@ -712,14 +780,15 @@ impl Daemon {
             })
             .collect();
         // Read-only calls next to each other run together; anything that writes or asks runs alone, in order.
-        let together = |i: usize| {
+        let together = |ctx: &tools::Ctx, i: usize| {
             parsed[i].is_ok()
                 && !["write_file", "edit_file", "shell", "notes"].contains(&calls[i].name.as_str())
                 && self.allowed(ctx, &calls[i].name, parsed[i].as_ref().unwrap()) == Permission::Allow
         };
         let mut i = 0;
         while i < calls.len() {
-            let end = (i..calls.len()).find(|j| !together(*j)).unwrap_or(calls.len());
+            let ctx = &self.current(base, scope);
+            let end = (i..calls.len()).find(|j| !together(ctx, *j)).unwrap_or(calls.len());
             if end > i {
                 let outputs = join_all((i..end).map(|j| tools::run(ctx, &calls[j].name, parsed[j].as_ref().unwrap()))).await;
                 for (call, out) in calls[i..end].iter().zip(outputs) {
@@ -744,7 +813,9 @@ impl Daemon {
     }
 
     fn allowed(&self, ctx: &tools::Ctx, tool: &str, args: &Value) -> Permission {
-        match tools::permission(&ctx.cfg, tool) {
+        match tools::permission(&ctx.cfg, ctx.scope.mode, tool, args) {
+            Permission::Deny => Permission::Deny,
+            _ if !tools::outside(&ctx.cfg, tool, args).is_empty() => Permission::Ask,
             Permission::Ask if lock(&self.always).contains(&(ctx.session.clone(), Self::always_key(tool, args))) => Permission::Allow,
             p => p,
         }
@@ -753,28 +824,39 @@ impl Daemon {
     async fn run_one(&self, ctx: &tools::Ctx, tool: &str, args: &Value) -> Result<tools::Output> {
         let mut args = args.clone();
         let mut note = String::new();
-        match self.allowed(ctx, tool, &args) {
+        let mut ctx = ctx.clone();
+        let widen = |ctx: &mut tools::Ctx, folders: &[PathBuf]| {
+            Arc::make_mut(&mut ctx.cfg).tools.roots.extend(folders.iter().map(|f| f.display().to_string()));
+        };
+        match self.allowed(&ctx, tool, &args) {
+            Permission::Deny if ctx.scope.mode == Mode::Plan => return Ok(failed(format!("Error: {tool} is not available in plan mode; describe the change in your plan instead"))),
             Permission::Deny => return Ok(failed(format!("Error: the user has turned {tool} off"))),
             Permission::Allow => {}
             Permission::Ask => {
+                let folders = tools::outside(&ctx.cfg, tool, &args);
+                widen(&mut ctx, &folders);
                 let preview = match tools::preview(&ctx.cfg, tool, &args) {
                     Ok(p) => p,
                     Err(e) => return Ok(failed(format!("Error: {e:#}"))),
                 };
-                let decision = self.ask(&ctx.session, tool, args.clone(), preview).await?;
+                let decision = self.ask(&ctx.session, tool, args.clone(), preview, &folders).await?;
                 if !decision.allow {
                     return Ok(failed("The user declined this call. Ask what they want instead of trying it again.".into()));
                 }
                 if let Some(edited) = decision.args.filter(|a| *a != args) {
                     note = format!("[the user changed the arguments to {edited}]\n");
                     args = edited;
+                    let more = tools::outside(&ctx.cfg, tool, &args);
+                    widen(&mut ctx, &more);
                 }
-                if decision.always {
+                if decision.always && !folders.is_empty() {
+                    lock(&self.opened).entry(ctx.session.clone()).or_default().extend(folders);
+                } else if decision.always {
                     lock(&self.always).insert((ctx.session.clone(), Self::always_key(tool, &args)));
                 }
             }
         }
-        let mut out = tools::run(ctx, tool, &args).await;
+        let mut out = tools::run(&ctx, tool, &args).await;
         out.text.insert_str(0, &note);
         Ok(out)
     }
@@ -998,6 +1080,10 @@ impl Daemon {
         Ok(json!({"prompt_tokens": reply.prompt_tokens, "prefill_tps": reply.prompt_tokens as f64 / reply.prefill_secs.max(0.001),
             "decode_tps": reply.tps(), "vram_peak_mib": vram}))
     }
+}
+
+fn scope(p: &Value) -> Scope {
+    serde_json::from_value(p["scope"].clone()).unwrap_or_default()
 }
 
 fn failed(text: String) -> tools::Output {
