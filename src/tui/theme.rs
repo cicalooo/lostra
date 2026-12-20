@@ -68,6 +68,19 @@ pub fn load(paths: &Paths, name: &str) -> Result<Theme> {
     parse(text, truecolor).with_context(|| format!("theme {name}"))
 }
 
+impl Theme {
+    /// Card colors are made from the theme's own, so they fit every theme and light ones too.
+    pub fn fill(&self, fill: super::markdown::Fill) -> Color {
+        use super::markdown::Fill;
+        let made = match fill {
+            Fill::User => mix(self.background, self.user, 0.20),
+            Fill::Head => mix(self.background, self.text, 0.10),
+            Fill::Body => mix(self.background, self.text, 0.045),
+        };
+        if made == self.background && fill != Fill::Body { self.surface } else { made }
+    }
+}
+
 /// A color between two others. Without RGB values there is nothing in between, so it is the nearer one.
 pub fn mix(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0.0, 1.0);
@@ -144,6 +157,7 @@ fn indexed(c: Color) -> Color {
 
 #[cfg(test)]
 mod tests {
+    use super::super::markdown::Fill;
     use super::*;
 
     fn luminance(c: Color) -> f64 {
@@ -160,9 +174,12 @@ mod tests {
         for (name, text) in BUILT_IN {
             let t = parse(text, true).unwrap();
             for (role, c) in [("text", t.text), ("muted", t.muted), ("accent", t.accent), ("user", t.user), ("tool", t.tool), ("thinking", t.thinking), ("warning", t.warning), ("error", t.error)] {
-                let (a, b) = (luminance(c), luminance(t.background));
-                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                assert!(ratio >= 4.5 || (role == "muted" && ratio >= 4.0), "{name} {role}: contrast {ratio:.2}");
+                // On the window and on every kind of card in the chat.
+                for behind in [t.background, t.fill(Fill::User), t.fill(Fill::Head), t.fill(Fill::Body)] {
+                    let (a, b) = (luminance(c), luminance(behind));
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(ratio >= 4.5, "{name} {role} on {behind:?}: contrast {ratio:.2}");
+                }
             }
             parse(text, false).unwrap();
         }

@@ -5,7 +5,7 @@ Each item says what should happen. `nvidia-smi` in a second terminal shows the V
 
 ## Start here
 
-- [ ] `lostra --version` prints 2.1.0, and `lostra doctor` has no red lines.
+- [ ] `lostra --version` prints 2.1.1, and `lostra doctor` has no red lines.
 - [ ] `lostra` opens, accepts your passphrase and shows your earlier chats.
 
 ## The model and memory
@@ -20,8 +20,9 @@ Each item says what should happen. `nvidia-smi` in a second terminal shows the V
 
 ## Look and motion
 
-- [ ] Thinking streams in a window of 8 lines with a soft top edge, and folds up when the answer starts.
+- [ ] Thinking streams in a window of up to 16 lines (half of a small window) with a soft top edge, and folds up when the answer starts.
 - [ ] The motion feels right and does not flicker in your terminal. `[ui] reduced_motion = true` turns it off.
+- [ ] Your messages, the thinking and tool cards, and the answers are easy to tell apart at a glance, also over a wallpaper.
 - [ ] Click a thinking line or a tool call: it opens and closes. `t` while reading opens all thinking.
 - [ ] Colors are readable in your theme, also the dashed frame of plan mode and the thick red one of yeet mode.
 - [ ] It still looks right in a small window and while you resize it during a reply.

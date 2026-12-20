@@ -2144,11 +2144,26 @@ mod tests {
         };
         let (none, one) = (HashSet::new(), HashSet::from(["1"]));
         assert_eq!(draw(&call, false, &one), "▸ Thought for 3s\n");
-        assert_eq!(draw(&call, true, &one), "▾ Thought for 3s\n│ hm\n│ yes\n");
-        assert!(draw(&call, false, &none).contains("shell  ls -l  did not run"));
-        assert_eq!(draw(&result(true, "a\nb"), false, &one), "▸ ✓ shell  ls -l  2 lines\n");
-        assert_eq!(draw(&result(true, "a\nb"), true, &one), "▾ ✓ shell  ls -l  2 lines\n│ $ ls -l\n│ a\n│ b\n");
+        assert_eq!(draw(&call, true, &one), "▾ Thought for 3s\n  hm\n  yes\n");
+        let unanswered = draw(&call, false, &none);
+        assert!(unanswered.contains("shell  ls -l") && unanswered.contains("did not run"), "{unanswered}");
+        let head = |mark: &str, sum: &str| format!("{:<width$}{sum}\n", format!("{mark} ✓ shell  ls -l"), width = 60 - sum.len());
+        assert_eq!(draw(&result(true, "a\nb"), false, &one), head("▸", "2 lines"));
+        assert_eq!(draw(&result(true, "a\nb"), true, &one), head("▾", "2 lines") + "  $ ls -l\n  a\n  b\n");
         assert!(draw(&result(false, "boom\nmore"), false, &one).contains("failed\n  boom"), "a failure shows its reason while closed");
+    }
+
+    #[test]
+    fn thoughts_and_answers_do_not_touch() {
+        let t = dusk();
+        let m = Message::new("s", None, Role::Assistant, vec![Part::Reasoning { text: "hm".into(), secs: 3.0 }, Part::Text { text: "Answer\n\n```\ncode\n```".into() }]);
+        let (args, answered) = Default::default();
+        let look = view::Look { t: &t, width: 40, sibling: None, open: &|_, _| true, args: &args, answered: &answered, show_thinking: false, tight: false, busy: false };
+        let rows = view::message_block(&m, &look).rows;
+        let seen: Vec<(String, Option<markdown::Fill>)> = rows.iter().map(|r| (r.line.to_string(), r.card.map(|c| c.fill))).collect();
+        use markdown::Fill::{Body, Head};
+        let want = [("▾ Thought for 3s", Some(Head)), ("  hm", Some(Body)), ("", None), ("Answer", None), ("╭ 1 text  ⧉ copy", Some(Body)), ("│ code", Some(Body)), ("╰", Some(Body)), ("", None)];
+        assert_eq!(seen, want.map(|(s, f)| (s.to_string(), f)));
     }
 
     #[test]

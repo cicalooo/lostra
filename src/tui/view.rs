@@ -1,6 +1,6 @@
 //! Drawing. Reads the app state and records where things ended up, for the mouse and the cursor.
 use super::keys::{ACTIONS, Scope};
-use super::markdown::{self, DRAWN, Doc, Row};
+use super::markdown::{self, Card, DRAWN, Doc, Fill, Row};
 use super::theme::{Theme, mix};
 use super::{App, Focus, Overlay};
 use crate::config::Mode;
@@ -9,7 +9,7 @@ use crate::engine::State;
 use crate::store::{Message, Part, Role};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use std::collections::{HashMap, HashSet};
@@ -21,7 +21,7 @@ use unicode_width::UnicodeWidthStr;
 pub const SPINNER: [&str; 8] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇", "⠏", "⠹"];
 const THUMB_ROWS: u16 = 10;
 /// How much of the model's thinking shows while it thinks.
-const LIVE_THINKING: usize = 8;
+const LIVE_THINKING: usize = 16;
 pub const FOLD_TIME: Duration = Duration::from_millis(160);
 pub const UNFOLD_TIME: Duration = Duration::from_millis(110);
 
@@ -107,7 +107,7 @@ pub struct Look<'a> {
     pub args: &'a HashMap<&'a str, &'a str>,
     pub answered: &'a HashSet<&'a str>,
     pub show_thinking: bool,
-    /// The next message is another tool result, so no gap is needed.
+    /// This message ends in thinking or tools and the next one goes on with them: they share one card.
     pub tight: bool,
     pub busy: bool,
 }
@@ -116,17 +116,37 @@ struct Section<'a> {
     doc: &'a mut Doc,
     key: Rc<str>,
     open: bool,
+    edge: Color,
+}
+
+fn card(fill: Fill, edge: Color) -> Option<Card> {
+    Some(Card { fill, edge: Some(edge) })
+}
+
+/// Thoughts and tool calls form cards, answers do not. Leave a line between the two.
+fn part_ways(doc: &mut Doc, to_card: bool) {
+    if doc.rows.last().is_some_and(|r| r.line.width() > 0 && r.card.is_some_and(|c| c.edge.is_some()) != to_card) {
+        doc.rows.push(Row::default());
+    }
+}
+
+/// A text with another one at the right end of the row.
+fn justify(spans: &mut Vec<Span<'static>>, right: Span<'static>, width: usize) {
+    let used: usize = spans.iter().map(|s| s.content.width()).sum();
+    spans.push(Span::raw(" ".repeat(width.saturating_sub(used + right.content.width()))));
+    spans.push(right);
 }
 
 impl Section<'_> {
     fn head(&mut self, mut spans: Vec<Span<'static>>, t: &Theme) {
+        part_ways(self.doc, true);
         spans.insert(0, Span::styled(if self.open { "▾ " } else { "▸ " }, Style::new().fg(t.muted)));
-        self.doc.rows.push(Row { line: Line::from(spans), fold: Some((self.key.clone(), true)), skip: 2, ..Default::default() });
+        self.doc.rows.push(Row { line: Line::from(spans), fold: Some((self.key.clone(), true)), skip: 2, card: card(Fill::Head, self.edge), ..Default::default() });
     }
     fn body(&mut self, rows: impl IntoIterator<Item = Row>) {
         if self.open {
-            let key = self.key.clone();
-            self.doc.rows.extend(rows.into_iter().map(|r| Row { fold: Some((key.clone(), false)), ..r }));
+            let (key, edge) = (self.key.clone(), self.edge);
+            self.doc.rows.extend(rows.into_iter().map(|r| Row { fold: Some((key.clone(), false)), card: card(Fill::Body, edge), ..r }));
         }
     }
 }
@@ -138,15 +158,13 @@ fn diff_rows(text: &str, width: usize, t: &Theme) -> Vec<Row> {
         Some('@') => t.muted,
         _ => t.text,
     };
-    let rail = Style::new().fg(t.muted);
-    text.lines().flat_map(|l| markdown::plain(&l.replace('\t', "    "), width, Style::new().fg(color(l)), "│ ", rail)).collect()
+    text.lines().flat_map(|l| markdown::plain(&l.replace('\t', "    "), width, Style::new().fg(color(l)), "  ", Style::new())).collect()
 }
 
 pub fn message_block(m: &Message, look: &Look) -> Doc {
     let (t, width) = (look.t, look.width);
     let mut doc = Doc::default();
     let muted = Style::new().fg(t.muted);
-    let rail = Style::new().fg(t.user);
     let mut about = Vec::new();
     if let Some((at, of)) = look.sibling {
         about.push(Span::styled(format!("version {at} of {of}  "), Style::new().fg(t.accent)));
@@ -155,7 +173,6 @@ pub fn message_block(m: &Message, look: &Look) -> Doc {
         about.push(Span::styled("kept through compaction  ", Style::new().fg(t.warning)));
     }
     if m.role == Role::User && !about.is_empty() {
-        about.insert(0, Span::styled("▌ ", rail));
         doc.rows.push(Row { line: Line::from(std::mem::take(&mut about)), skip: DRAWN, ..Default::default() });
     }
     let calls = m.parts.iter().any(|p| matches!(p, Part::ToolCall { .. }));
@@ -163,13 +180,17 @@ pub fn message_block(m: &Message, look: &Look) -> Doc {
         let key: Rc<str> = format!("{}/{i}", m.id).into();
         match part {
             Part::Reasoning { text, secs } => {
-                let mut s = Section { open: (look.open)(i, look.show_thinking), key, doc: &mut doc };
+                let mut s = Section { open: (look.open)(i, look.show_thinking), key, edge: t.thinking, doc: &mut doc };
                 let label = if *secs >= 1.0 { format!("Thought for {}", seconds(*secs)) } else { "Thought briefly".into() };
                 s.head(vec![Span::styled(label, Style::new().fg(t.thinking))], t);
-                s.body(markdown::plain(text.trim(), width, Style::new().fg(t.thinking), "│ ", muted));
+                s.body(markdown::plain(text.trim(), width, Style::new().fg(t.thinking), "  ", muted));
             }
-            Part::Text { text } if m.role == Role::User => doc.rows.extend(markdown::plain(text, width, Style::new().fg(t.text), "▌ ", rail)),
+            Part::Text { text } if m.role == Role::User => doc.rows.extend(markdown::plain(text, width, Style::new().fg(t.text), "", muted)),
             Part::Text { text } => {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                part_ways(&mut doc, false);
                 let mut body = markdown::render(text, width, t, true);
                 let known = doc.codes.len();
                 body.rows.iter_mut().for_each(|r| r.code = r.code.map(|c| c + known));
@@ -177,9 +198,11 @@ pub fn message_block(m: &Message, look: &Look) -> Doc {
                 doc.codes.append(&mut body.codes);
             }
             Part::Document { name, text } => {
-                let mut s = Section { open: (look.open)(i, false), key, doc: &mut doc };
-                s.head(vec![Span::styled(clip_width(name, width.saturating_sub(16)), Style::new().fg(t.tool)), Span::styled(format!("  {} lines", text.lines().count()), muted)], t);
-                s.body(markdown::plain(text, width, muted, "│ ", muted));
+                let mut s = Section { open: (look.open)(i, false), key, edge: t.tool, doc: &mut doc };
+                let mut head = vec![Span::styled(clip_width(&tilde(name), width.saturating_sub(16)), Style::new().fg(t.tool))];
+                justify(&mut head, Span::styled(format!("{} lines", text.lines().count()), muted), width.saturating_sub(2));
+                s.head(head, t);
+                s.body(markdown::plain(text, width, muted, "  ", muted));
             }
             Part::Image { blob, name, .. } => {
                 doc.rows.push(Line::styled(clip_width(&format!("▧ {name}"), width), Style::new().fg(t.tool)).into());
@@ -189,18 +212,19 @@ pub fn message_block(m: &Message, look: &Look) -> Doc {
             Part::ToolCall { id, name, args } => {
                 if !look.busy && !look.answered.contains(id.as_str()) {
                     let args = serde_json::from_str(args).unwrap_or_default();
-                    let line = vec![
-                        Span::styled(format!("✗ {name}  "), Style::new().fg(t.warning)),
-                        Span::styled(clip_width(&gist(name, &args), width.saturating_sub(name.width() + 16)), muted),
-                        Span::styled("  did not run", Style::new().fg(t.warning)),
+                    let mut line = vec![
+                        Span::styled(format!("  ✗ {name}  "), Style::new().fg(t.warning)),
+                        Span::styled(clip_width(&gist(name, &args), width.saturating_sub(name.width() + 19)), muted),
                     ];
-                    doc.rows.push(Line::from(line).into());
+                    justify(&mut line, Span::styled("did not run", Style::new().fg(t.warning)), width);
+                    part_ways(&mut doc, true);
+                    doc.rows.push(Row { line: Line::from(line), card: card(Fill::Head, t.warning), ..Default::default() });
                 }
             }
             Part::ToolResult { id, name, text, ok, .. } => {
                 let args: serde_json::Value = look.args.get(id.as_str()).and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
                 let edit = ["write_file", "edit_file"].contains(&name.as_str());
-                let mut s = Section { open: (look.open)(i, false), key, doc: &mut doc };
+                let mut s = Section { open: (look.open)(i, false), key, edge: if *ok { t.tool } else { t.error }, doc: &mut doc };
                 let count = |c: char| text.lines().skip(1).filter(|l| l.starts_with(c)).count();
                 let sum = match (ok, edit) {
                     (false, _) => "failed".into(),
@@ -212,18 +236,17 @@ pub fn message_block(m: &Message, look: &Look) -> Doc {
                 };
                 let room = width.saturating_sub(name.width() + sum.width() + 8);
                 let (mark, color) = if *ok { ("✓", t.tool) } else { ("✗", t.error) };
-                s.head(
-                    vec![
-                        Span::styled(format!("{mark} {name}  "), Style::new().fg(color)),
-                        Span::styled(clip_width(&gist(name, &args), room), Style::new().fg(t.text)),
-                        Span::styled(format!("  {sum}"), if *ok { muted } else { Style::new().fg(t.error) }),
-                    ],
-                    t,
-                );
+                let mut head = vec![
+                    Span::styled(format!("{mark} {name}  "), Style::new().fg(color)),
+                    Span::styled(clip_width(&gist(name, &args), room), Style::new().fg(t.text)),
+                ];
+                justify(&mut head, Span::styled(sum, if *ok { muted } else { Style::new().fg(t.error) }), width.saturating_sub(2));
+                s.head(head, t);
                 if !ok && !s.open {
                     // The reason is worth a line even when the rest stays closed.
                     let why = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-                    s.doc.rows.push(Line::styled(format!("  {}", clip_width(why, width.saturating_sub(2))), Style::new().fg(t.error)).into());
+                    let line = Line::styled(format!("  {}", clip_width(why, width.saturating_sub(2))), Style::new().fg(t.error));
+                    s.doc.rows.push(Row { line, skip: 2, card: card(Fill::Head, t.error), ..Default::default() });
                 }
                 if s.open && !edit {
                     let shown: String = match args["command"].as_str() {
@@ -233,23 +256,43 @@ pub fn message_block(m: &Message, look: &Look) -> Doc {
                         }
                         None => String::new(),
                     };
-                    s.body(markdown::plain(&shown, width, Style::new().fg(t.tool), "│ ", muted));
+                    s.body(markdown::plain(&shown, width, Style::new().fg(t.tool), "  ", muted));
                 }
                 let shown: String = text.lines().take(1000).map(|l| format!("{}\n", clip(l, 2000))).collect();
-                s.body(if edit && *ok { diff_rows(&shown, width, t) } else { markdown::plain(&shown, width, muted, "│ ", muted) });
+                s.body(if edit && *ok { diff_rows(&shown, width, t) } else { markdown::plain(&shown, width, muted, "  ", muted) });
             }
         }
     }
     if let Some(s) = m.stats.as_ref().filter(|s| m.role == Role::Assistant && !calls && s.output_tokens > 0) {
-        about.push(Span::styled(format!("{:.0} tok/s  {}", s.tps, seconds(s.secs)), muted));
+        // At the right, so it does not read as the last line of the answer.
+        justify(&mut about, Span::styled(format!("{:.0} tok/s  {}", s.tps, seconds(s.secs)), muted), width);
     }
     if !about.is_empty() {
         doc.rows.push(Row { line: Line::from(about), skip: DRAWN, ..Default::default() });
+    }
+    if m.role == Role::User {
+        for row in &mut doc.rows {
+            let fill = if row.card.is_some_and(|c| c.fill == Fill::Body) { Fill::Body } else { Fill::User };
+            row.card = card(fill, t.user);
+        }
     }
     if !look.tight && !doc.rows.is_empty() {
         doc.rows.push(Row::default());
     }
     doc
+}
+
+/// Whether a message starts and ends with thoughts or tools. None if it shows nothing.
+fn ends(m: &Message, answered: &HashSet<&str>, busy: bool) -> Option<(bool, bool)> {
+    let shown = |p: &Part| match p {
+        Part::Reasoning { .. } | Part::ToolResult { .. } => Some(true),
+        Part::ToolCall { id, .. } => (!busy && !answered.contains(id.as_str())).then_some(true),
+        Part::Text { text } => (!text.trim().is_empty()).then_some(false),
+        _ => Some(false),
+    };
+    let mut kinds = m.parts.iter().filter_map(shown);
+    let first = kinds.next()?;
+    Some((first, kinds.next_back().unwrap_or(first)))
 }
 
 pub fn clip_width(s: &str, width: usize) -> String {
@@ -269,7 +312,6 @@ pub fn clip_width(s: &str, width: usize) -> String {
     out + "…"
 }
 
-
 /// Show only the first part of one section, for the moment it opens or closes.
 fn trim_section(doc: &mut Doc, key: &str, share: f32, window: usize) {
     let inside = |r: &Row| r.fold.as_ref().is_some_and(|f| !f.1 && &*f.0 == key);
@@ -279,13 +321,13 @@ fn trim_section(doc: &mut Doc, key: &str, share: f32, window: usize) {
     doc.rows.retain(|r| !inside(r) || { seen += 1; seen <= keep });
 }
 
-/// The newest words are still settling: they come up from the background color.
-fn fade_tail(row: &mut Row, t: &Theme, columns: usize) {
+/// The newest words are still settling: they come up from the color behind them.
+fn fade_tail(row: &mut Row, t: &Theme, behind: Color, columns: usize) {
     let mut cells: Vec<(char, Style)> = row.line.spans.iter().flat_map(|s| s.content.chars().map(|c| (c, s.style))).collect();
     let from = cells.len().saturating_sub(columns).max(row.skip as usize);
     for (i, cell) in cells.iter_mut().enumerate().skip(from) {
         let share = (i - from + 1) as f32 / columns as f32;
-        cell.1 = cell.1.fg(mix(cell.1.fg.unwrap_or(t.text), t.background, share * 0.65));
+        cell.1 = cell.1.fg(mix(cell.1.fg.unwrap_or(t.text), behind, share * 0.65));
     }
     row.line = Line::from(cells.into_iter().map(|(c, s)| Span::styled(c.to_string(), s)).collect::<Vec<_>>());
 }
@@ -294,6 +336,7 @@ fn fade_tail(row: &mut Row, t: &Theme, columns: usize) {
 fn live_block(app: &mut App, width: usize) -> Doc {
     let t = app.theme;
     let muted = Style::new().fg(t.muted);
+    let body_fill = t.fill(Fill::Body);
     let mut doc = Doc::default();
     let (reasoning, text) = &app.partial;
     let thinking = text.is_empty();
@@ -305,17 +348,19 @@ fn live_block(app: &mut App, width: usize) -> Doc {
     };
     if !reasoning.trim().is_empty() {
         let open = app.folds.get("live").copied().unwrap_or(thinking || app.show_thinking || share > 0.0);
-        let mut s = Section { key: "live".into(), open, doc: &mut doc };
+        let mut s = Section { key: "live".into(), open, edge: t.thinking, doc: &mut doc };
         let secs = app.think_secs();
         s.head(vec![Span::styled(if thinking { format!("Thinking  {}", seconds(secs)) } else { format!("Thought for {}", seconds(secs)) }, Style::new().fg(t.thinking))], &t);
-        let cap = if app.show_thinking { usize::MAX } else { (LIVE_THINKING as f32 * share).ceil() as usize };
+        // In a small window the thoughts leave room for what they are about.
+        let most = LIVE_THINKING.min((app.areas.transcript.height as usize / 2).max(4));
+        let cap = if app.show_thinking { usize::MAX } else { (most as f32 * share).ceil() as usize };
         // Wrap whole lines from the end, so only what is visible is laid out and nothing jumps around.
         let mut rows: Vec<Row> = Vec::new();
         for line in reasoning.trim().lines().rev() {
             if rows.len() > cap {
                 break;
             }
-            let mut wrapped = markdown::plain(if line.is_empty() { " " } else { line }, width, Style::new().fg(t.thinking), "│ ", muted);
+            let mut wrapped = markdown::plain(if line.is_empty() { " " } else { line }, width, Style::new().fg(t.thinking), "  ", muted);
             wrapped.append(&mut rows);
             rows = wrapped;
         }
@@ -323,11 +368,11 @@ fn live_block(app: &mut App, width: usize) -> Doc {
         rows.drain(..hidden);
         if hidden > 0 && rows.len() >= 4 {
             for (row, share) in rows.iter_mut().zip([0.65, 0.35]) {
-                row.line.spans.iter_mut().for_each(|s| s.style.fg = s.style.fg.map(|c| mix(c, t.background, share)));
+                row.line.spans.iter_mut().for_each(|s| s.style.fg = s.style.fg.map(|c| mix(c, body_fill, share)));
             }
         }
         if thinking && !app.reduced && let Some(last) = rows.last_mut() {
-            fade_tail(last, &t, 12);
+            fade_tail(last, &t, body_fill, 12);
         }
         s.body(rows);
     }
@@ -338,8 +383,9 @@ fn live_block(app: &mut App, width: usize) -> Doc {
         }
         let mut body = app.live_doc.as_ref().map(|l| l.2.clone()).unwrap_or_default();
         if !app.reduced && let Some(last) = body.rows.iter_mut().rev().find(|r| r.skip != DRAWN) {
-            fade_tail(last, &t, 14);
+            fade_tail(last, &t, if last.card.is_some() { body_fill } else { t.background }, 14);
         }
+        part_ways(&mut doc, false);
         doc.rows.append(&mut body.rows);
         doc.codes = body.codes;
     }
@@ -357,7 +403,8 @@ fn live_block(app: &mut App, width: usize) -> Doc {
                     Span::styled(format!("  {spin} {name}  "), Style::new().fg(t.tool)),
                     Span::styled(clip_width(&gist(name, &args), width.saturating_sub(name.width() + 8)), Style::new().fg(t.text)),
                 ];
-                doc.rows.push(Line::from(line).into());
+                part_ways(&mut doc, true);
+                doc.rows.push(Row { line: Line::from(line), card: card(Fill::Head, t.tool), ..Default::default() });
             }
         }
     }
@@ -392,6 +439,10 @@ pub fn layout(app: &mut App, width: usize) {
     let window = app.areas.transcript.height.max(1) as usize;
     let busy = app.busy();
     if let Some(v) = &app.view {
+        let near: Vec<_> = (0..v.messages.len()).map(|i| around(&v.messages, i)).collect();
+        let shapes: Vec<_> = v.messages.iter().zip(&near).map(|(m, n)| ends(m, &n.1, busy)).collect();
+        // How the reply that is being written starts.
+        let live = busy.then(|| !app.partial.0.trim().is_empty() || app.partial.1.is_empty());
         for (i, m) in v.messages.iter().enumerate() {
             let sibling = v.siblings.get(&m.id).copied();
             let anim = app.fold_anim.as_ref().filter(|a| a.0.split_once('/').is_some_and(|k| k.0 == m.id));
@@ -400,9 +451,10 @@ pub fn layout(app: &mut App, width: usize) {
                 // While it closes, the section is still drawn.
                 anim.is_some_and(|a| a.0 == key) || app.folds.get(&key).copied().unwrap_or(usual)
             };
-            let tight = v.messages.get(i + 1).is_some_and(|n| n.role == Role::Tool) && m.role != Role::User;
-            let (args, answered) = around(&v.messages, i);
-            let look = Look { t: &app.theme, width, sibling, open: &open, args: &args, answered: &answered, show_thinking: app.show_thinking, tight, busy };
+            let next = shapes[i + 1..].iter().flatten().next().map(|s| s.0).or(live);
+            let tight = shapes[i].is_some_and(|s| s.1) && next == Some(true);
+            let (args, answered) = &near[i];
+            let look = Look { t: &app.theme, width, sibling, open: &open, args, answered, show_thinking: app.show_thinking, tight, busy };
             let block = if let Some((key, since, opening)) = anim {
                 let mut doc = message_block(m, &look);
                 let share = ease(since.elapsed(), FOLD_TIME);
@@ -618,11 +670,20 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
     let selection = app.selection_range();
     let chosen = mix(t.background, t.accent, 0.38);
     let chosen = if chosen == t.background { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new().bg(chosen) };
+    let here = mix(t.background, t.accent, 0.22);
+    let here = if here == t.background { t.surface } else { here };
     let mut images: Vec<(Rect, String)> = Vec::new();
     for y in 0..height.min(app.rows.total) {
         let at = app.scroll + y;
         let Some(row) = app.rows.row(at) else { continue };
         let rect = Rect { y: inner.y + y as u16, height: 1, ..inner };
+        if let Some(card) = row.card {
+            // As wide as the message box below, with its edge in line with the frame.
+            f.buffer_mut().set_style(Rect { x: area.x, width: area.width, ..rect }, Style::new().bg(t.fill(card.fill)));
+            if let Some(edge) = card.edge {
+                f.buffer_mut()[(area.x, rect.y)].set_symbol("▌").set_fg(edge);
+            }
+        }
         f.render_widget(&row.line, rect);
         if let Some((blob, 0)) = &row.image
             && y + THUMB_ROWS as usize <= height
@@ -638,7 +699,7 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
                 f.buffer_mut().set_style(span, chosen);
             }
         } else if focused && at == app.cursor {
-            f.buffer_mut().set_style(Rect { x: area.x, width: area.width, ..rect }, Style::new().bg(t.surface));
+            f.buffer_mut().set_style(Rect { x: area.x, width: area.width, ..rect }, Style::new().bg(here));
         }
     }
     for (rect, blob) in images {
@@ -654,7 +715,7 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
             let text = format!(" {left} more ↓ ");
             let w = text.width() as u16;
             let rect = Rect::new(inner.right().saturating_sub(w), inner.bottom() - 1, w, 1);
-            f.render_widget(Line::styled(text, Style::new().bg(t.surface).fg(t.muted)), rect);
+            f.render_widget(Line::styled(text, Style::new().bg(t.accent).fg(t.background)), rect);
         }
     }
 }

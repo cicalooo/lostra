@@ -23,6 +23,24 @@ pub struct Row {
     pub soft: bool,
     /// Columns at the start that are drawing, not text. `DRAWN` means all of them.
     pub skip: u16,
+    pub card: Option<Card>,
+}
+
+/// The background a row is drawn on, and the color of its left edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Card {
+    pub fill: Fill,
+    pub edge: Option<Color>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fill {
+    /// Something the user wrote.
+    User,
+    /// The line of a thought or tool call that opens it.
+    Head,
+    /// What is inside, and code.
+    Body,
 }
 
 pub const DRAWN: u16 = u16::MAX;
@@ -127,7 +145,7 @@ fn syntax_theme() -> &'static SynTheme {
 }
 
 fn code_rows(doc: &mut Doc, lang: &str, code: &str, width: usize, t: &Theme, indent: &str, highlight: bool) {
-    let n = doc.codes.len();
+    let (n, top) = (doc.codes.len(), doc.rows.len());
     let label = format!("{indent}╭ {} {}  ⧉ copy", n + 1, if lang.is_empty() { "text" } else { lang });
     doc.rows.push(Row { line: Line::styled(label, Style::new().fg(t.muted)), code: Some(n), skip: DRAWN, ..Default::default() });
     let syntax = syntaxes().find_syntax_by_token(lang).filter(|_| highlight && code.len() < 200_000);
@@ -165,6 +183,7 @@ fn code_rows(doc: &mut Doc, lang: &str, code: &str, width: usize, t: &Theme, ind
         doc.rows.push(Row { line: Line::from(row), soft, skip, ..Default::default() });
     }
     doc.rows.push(Row { line: Line::styled(format!("{indent}╰"), Style::new().fg(t.muted)), skip: DRAWN, ..Default::default() });
+    doc.rows[top..].iter_mut().for_each(|r| r.card = Some(Card { fill: Fill::Body, edge: None }));
     doc.codes.push(code.trim_end_matches('\n').to_string());
 }
 
@@ -206,6 +225,43 @@ fn table_rows(doc: &mut Doc, rows: &[Vec<String>], width: usize, t: &Theme) {
     }
 }
 
+/// Models write `a \`b\` c` for code that contains backticks. Markdown knows no such escape and would end the code at
+/// the first one and turn the rest of the paragraph inside out, so write it the way markdown wants it.
+fn mend(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut fenced = false;
+    for line in text.split_inclusive('\n') {
+        let fence = line.trim_start().starts_with("```");
+        fenced ^= fence;
+        if fence || fenced || !line.contains("\\`") {
+            out.push_str(line);
+            continue;
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find('`') {
+            let run = rest[at..].chars().take_while(|c| *c == '`').count();
+            let body = &rest[at + run..];
+            out.push_str(&rest[..at]);
+            let escaped = run > 1 || rest[..at].ends_with('\\');
+            // The first backtick without a backslash ends the code.
+            let end = (!escaped).then(|| body.match_indices('`').map(|m| m.0).find(|i| !body[..*i].ends_with('\\'))).flatten();
+            let inside = end.map(|e| &body[..e]).filter(|b| { let n = b.matches("\\`").count(); n > 0 && n % 2 == 0 });
+            if let (Some(code), Some(end)) = (inside, end) {
+                out.push_str(&format!("`` {} ``", code.replace("\\`", "`")));
+                rest = &body[end + 1..];
+                continue;
+            }
+            // Ordinary code: step over all of it, so its end is not taken for a beginning.
+            let mark = "`".repeat(run);
+            let next = if rest[..at].ends_with('\\') { 0 } else { body.find(&mark).map_or(0, |e| e + run) };
+            out.push_str(&rest[at..at + run + next]);
+            rest = &body[next..];
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
 pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
     let mut doc = Doc::default();
     let base = Style::new().fg(t.text);
@@ -236,7 +292,8 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
         }
     };
 
-    for event in Parser::new_ext(text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS) {
+    let text = mend(text);
+    for event in Parser::new_ext(&text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS) {
         let top = *style.last().unwrap_or(&base);
         match event {
             Event::Start(tag) => match tag {
@@ -350,6 +407,16 @@ mod tests {
     fn theme() -> Theme {
         let dir = tempfile::tempdir().unwrap();
         crate::tui::theme::load(&crate::config::test_paths(dir.path()), "terminal").unwrap()
+    }
+
+    #[test]
+    fn escaped_backticks_stay_inside_code() {
+        assert_eq!(mend(r"a `new Error(\`HTTP ${s}\`)` and `b`"), "a `` new Error(`HTTP ${s}`) `` and `b`");
+        for same in ["`a` and `b`", r"a lone `\` and `x`", r"\`not code\`", "``x \\`y\\` z``", "```\n`\\`a\\``\n```\n"] {
+            assert_eq!(mend(same), same);
+        }
+        let doc = render(r"say `a \`b\` c` now", 80, &theme(), false);
+        assert_eq!(doc.rows[0].line.to_string(), "say a `b` c now");
     }
 
     #[test]

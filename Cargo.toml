@@ -1,6 +1,6 @@
 [package]
 name = "lostra"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 description = "Encrypted terminal chat for local LLMs on Arch Linux"
 license = "Apache-2.0"
