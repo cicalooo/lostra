@@ -24,7 +24,7 @@ The other folders in `packaging/aur/` are optional, one package each:
 | `lostra-meta` | All of the above |
 
 Lostra uses the engines from these packages first and looks in `$PATH` if they are not installed. The engine packages are
-built for the RTX 30 series (compute capability 86).
+built for the RTX 30 series (compute capability 86). Basalt is used from `$PATH`.
 
 ## First run
 
@@ -43,17 +43,42 @@ experts; 48 GB of RAM also fits the Q8_0 n-gram table.
 
 ## Use
 
-`F1` lists every key and `Ctrl+K` finds every command. The basics:
+`F1` lists every key. Type `/` to see every command with an explanation, or press `Ctrl+K` to search them. The basics:
 
 | Key | Does |
 | --- | --- |
 | `Enter`, `Alt+Enter` | Send, new line |
-| `Ctrl+V`, `Ctrl+O`, `/screenshot` | Attach an image, text or file (PDF and video too) |
-| `Tab` | Move between the input, the transcript and the chat list |
-| `e`, `r`, `[`, `]`, `B` | Edit, regenerate, switch versions, show the tree |
-| `y`, or a number then `y` | Copy the message, or that code block |
-| `Ctrl+C` | Stop the reply |
+| `Esc` | Stop the reply |
+| `Shift+Tab` | Switch between default and plan mode |
+| `Ctrl+P` | Edit profiles: model files, context, sampling, prompts |
+| `Ctrl+V` or `Ctrl+Shift+V`, `Ctrl+O`, `/screenshot` | Attach an image, text or file (PDF and video too) |
+| Drag with the mouse | Select and copy text. Double-click takes a word, triple-click a line |
+| `Ctrl+Shift+C` | Copy what is selected |
+| Click, or `t` while reading | Open or close thinking and tool calls |
+| `Tab` | Move between the message box, the chat and the chat list |
+| `e`, `r`, `[`, `]`, `B` | While reading: edit, regenerate, switch versions, show the tree |
+| `y`, or a number then `y` | While reading: copy the message, or that code block |
+| `Ctrl+C` | Close Lostra and unload the model |
+| `Ctrl+Q` | Close the window, keep the model and a running reply |
 | `Ctrl+L` twice | Lock |
+
+Closing the terminal unloads the model too. With several windows open, the last one to close does it. Some terminals send
+`Ctrl+Shift+C` as `Ctrl+C`; in those, `Ctrl+C` copies while text is selected.
+
+### Modes
+
+| Mode | Start with | The model can |
+| --- | --- | --- |
+| default | `lostra` | Use its open folders, and ask before it changes anything or reaches outside them |
+| plan | `lostra plan`, `Shift+Tab` | Read, search and run read-only commands. It ends with a plan; `/go` carries it out |
+| yeet | `lostra yeet`, `/yeet` | Do anything you can do, without a sandbox and without asking |
+
+The mode belongs to the window, so a new window is always in default mode. In plan mode an MCP tool always asks, because
+Lostra cannot know what it changes.
+
+The folder you start Lostra in is open to the tools, unless it is your home folder or above it. When the model needs
+another folder, a card asks: `y` allows it once, `a` opens the folder for this chat. `/allow FOLDER` opens one beforehand,
+`/allow FOLDER always` adds it for every chat, and `/cd FOLDER` moves the window there.
 
 From scripts: `lostra ask "question"`, `lostra ask -c "follow-up"`, `lostra ask -f photo.png "what is this"`. Calls that
 need permission are refused when there is no terminal to ask in.
@@ -65,9 +90,12 @@ Also: `lostra doctor`, `lostra bench`, `lostra models list|pull|verify|rm`, `los
 
 `lostra config default` prints every setting with comments. Put the ones you change in `~/.config/lostra/config.toml`.
 
+- `Ctrl+P` edits profiles and the shared settings, and explains each one. The files below are what it writes.
 - `profiles/NAME.toml` adds a model or overrides a built-in profile (`qwen4-dealign`, `qwen4-dealign-llama`, `qwen36-strata`).
 - `themes/NAME.toml` adds a theme, with Lostra's named colors or a Base16 scheme (`base00` to `base0F`).
 - `keymap.toml` remaps keys by action name under `[global]`, `[transcript]` and `[sidebar]`.
+- `system_prompt` or `system_prompt_file`, in a profile or under `[session]`, replaces the system prompt. A profile wins over
+  the shared one, and a file over a text.
 - `RULES.md` is added to the system prompt.
 - `[mcp.NAME]` starts an MCP server over stdio and offers its tools to the model.
 
@@ -75,9 +103,11 @@ Also: `lostra doctor`, `lostra bench`, `lostra models list|pull|verify|rm`, `los
 
 The model will try whatever it is asked, so the limits are in Lostra:
 
-- File tools stay inside `tools.roots`, never follow links out of them, and refuse names in `tools.deny` (`.env`, keys).
+- File tools stay inside the open folders (`tools.roots`, the folder you started in, and those you allowed), never follow
+  links out of them, and refuse names in `tools.deny` (`.env`, keys).
 - Writing, editing and shell commands ask first and show the exact change or command.
-- Shell commands run in bubblewrap. They see only the roots and have no network unless the request says so.
+- Shell commands run in bubblewrap. They see only the open folders and have no network unless the request says so.
+- Yeet mode drops all of the above except tools you set to `"deny"`. It never becomes root: `sudo` does not work in it.
 - Web tools refuse addresses on your machine and local network.
 
 Reading files and fetching pages are allowed without asking. A web page with hidden instructions could therefore make the
@@ -95,7 +125,7 @@ Lostra is unlocked, or hide what the terminal and clipboard show. `lostra doctor
 ## How it fits together
 
 `lostra` draws and sends requests over a Unix socket. `lostrad` holds the keys, writes the store, runs the tools and starts
-the engine, so a long reply continues after the terminal closes.
+the engine, so a long reply continues after `Ctrl+Q`.
 
 | File | Job |
 | --- | --- |
@@ -106,6 +136,7 @@ the engine, so a long reply continues after the terminal closes.
 | `tools.rs`, `web.rs`, `media.rs`, `mcp.rs` | Tools and attachments |
 | `tui/` | The interface |
 
-`cargo test` runs everything against a scripted engine; it needs no GPU and no model.
+`cargo test` runs everything against a scripted engine; it needs no GPU and no model. What it cannot cover is in
+[docs/testing-checklist.md](docs/testing-checklist.md).
 
 Licence: Apache-2.0. SearXNG and Firecrawl Local are AGPL-3.0 and run as separate programs.
