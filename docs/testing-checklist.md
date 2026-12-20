@@ -6,7 +6,7 @@ Each item says what should happen. `nvidia-smi` in a second terminal shows the V
 ## Start here
 
 - [ ] `lostra --version` prints 2.1.1, and `lostra doctor` has no red lines.
-- [ ] `lostra` opens, accepts your passphrase and shows your earlier chats.
+- [ ] `lostra` opens, accepts your passphrase and shows your earlier chats, if there are any.
 
 ## The model and memory
 
@@ -50,7 +50,7 @@ Each item says what should happen. `nvidia-smi` in a second terminal shows the V
 
 ## Profile editor (Ctrl+P)
 
-- [ ] `qwen4-dealign` shows your real settings (BF16 table, read from disk) and says "ready".
+- [ ] `qwen4-dealign` shows the settings that `lostra setup` chose and says "ready".
 - [ ] Change a sampling value with the arrow keys, then `Backspace`: it goes back to the default.
 - [ ] Edit the system prompt, save with `Ctrl+S`, and ask the model something that shows it follows the new prompt.
 - [ ] Point "Prompt file" at a markdown file, change that file in another editor, and the next reply follows it.
@@ -61,13 +61,13 @@ Each item says what should happen. `nvidia-smi` in a second terminal shows the V
 Only its scripted mode was tested: starting, the key, streaming and unloading. The options for a real model were not.
 
 - [ ] `Ctrl+P`, `n`, "New basalt", give it a name, then `Enter` on Model file and pick your pack.
-- [ ] `l` shows the command. Compare it with `/opt/basalt/configs/rtx3090-parasyte-vision.json`.
+- [ ] `l` shows the command. Compare it with the config that came with your pack.
 - [ ] `u`, then send a message. The model loads, thinks, answers and calls a tool.
 - [ ] Attach an image (vision is on in a new Basalt profile).
 - [ ] `Ctrl+C` frees the VRAM. `pgrep -f serve.server` prints nothing afterwards.
 - [ ] `lostra bench -p NAME` fills in the measured speed, which `l` then shows.
 
-## Left over from the first version
+## Everything else
 
 - [ ] Attach a PDF and a short video and ask about them.
 - [ ] Ask something that needs the web: search results, then a page read through Firecrawl.

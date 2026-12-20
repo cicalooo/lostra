@@ -1,18 +1,34 @@
 # Lostra
 
-An encrypted terminal chat for local LLMs on Arch Linux. It runs the model on your own GPU, searches and reads the web
-without API keys, works with files through a sandbox, and keeps every chat encrypted on disk.
+An encrypted terminal chat for local LLMs on Arch Linux, written in Rust. It runs the model on your own GPU, searches and
+reads the web without API keys, works with files through a sandbox, and keeps every chat encrypted on disk.
 
-Version 2 is a rewrite in Rust. The Go version (a coding agent for Basalt) is in the history up to `a9f0852`.
-Version 2 does not read its sessions or settings.
+- **Four engines.** Lostra starts, watches and unloads [NInfer-all](https://github.com/iamwavecut/ninfer-all),
+  [llama.cpp](https://github.com/ggml-org/llama.cpp), [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) or
+  [Basalt](https://github.com/jesdga95/basalt). Closing the last window frees the memory.
+- **Three modes.** Ask before every change, plan without changing anything, or full access.
+- **A chat you can read.** Thinking and tool calls sit in cards that fold, apart from the answer. Select text with the
+  mouse to copy it, and edit, regenerate or branch any message.
+- **Profiles in the app.** Pick model files, context, sampling and system prompt with `Ctrl+P`.
+- **Files and the web.** Images, PDFs, video, search, page reading, shell commands and MCP servers.
+- **Long chats.** Older turns are summarised for the model when the context fills up. You keep all of them.
+- **Six themes**, and your own from a few colors or a Base16 scheme.
+
+## What you need
+
+- Arch Linux on x86_64. Other distributions are untested.
+- An NVIDIA GPU. The default model needs 24 GB of VRAM and about 18 GiB of free RAM; smaller models need less.
+- At least one engine, from the packages below or already in your `$PATH`.
 
 ## Install
 
 ```sh
-cd packaging/aur/lostra && makepkg -si     # the chat itself
+git clone https://github.com/cicalooo/lostra
+cd lostra/packaging/aur/lostra
+makepkg -si
 ```
 
-The other folders in `packaging/aur/` are optional, one package each:
+The other folders in `packaging/aur/` are optional and build the same way. They are not in the AUR.
 
 | Package | Brings |
 | --- | --- |
@@ -21,10 +37,14 @@ The other folders in `packaging/aur/` are optional, one package each:
 | `lostra-unbiasedstrata` | UnbiasedStrata |
 | `lostra-search` | SearXNG on 127.0.0.1:8888 |
 | `lostra-firecrawl` | Firecrawl Local on 127.0.0.1:3002 |
-| `lostra-meta` | All of the above |
+| `lostra-meta` | Nothing itself: it depends on all of the above, so build it last |
 
 Lostra uses the engines from these packages first and looks in `$PATH` if they are not installed. The engine packages are
-built for the RTX 30 series (compute capability 86). Basalt is used from `$PATH`.
+built for the RTX 30 series: for another card, change `86` in their `PKGBUILD` to its compute capability. Basalt has no
+package here and is used from `$PATH`. It has only been tested in its scripted mode, not yet with a real model.
+
+To build without a package, run `cargo build --release` and put `lostra` and `lostrad` from `target/release` in your
+`$PATH`. You also need `bubblewrap` for the shell tool.
 
 ## First run
 
@@ -38,8 +58,7 @@ Setup looks at your GPU and RAM, decides where the model's parts go, downloads w
 the vault. It prints a recovery code once. Without the passphrase and that code, your chats cannot be recovered.
 
 The default model is WaveCut's NInfer-all pack of DealignAI's Qwen4-35B-A3B. It has no refusals, and its licence covers
-personal and internal use only: do not serve it to other people. It needs a 24 GB GPU and about 18 GiB of free RAM for its
-experts; 48 GB of RAM also fits the Q8_0 n-gram table.
+personal and internal use only: do not serve it to other people. With 48 GB of RAM its Q8_0 n-gram table fits too.
 
 ## Use
 
@@ -122,7 +141,7 @@ holds it, in locked memory, and drops it after 30 idle minutes.
 This protects a stolen disk, backups and other users on the machine. It does not protect against root or malware while
 Lostra is unlocked, or hide what the terminal and clipboard show. `lostra doctor` warns about unencrypted swap.
 
-## How it fits together
+## Development
 
 `lostra` draws and sends requests over a Unix socket. `lostrad` holds the keys, writes the store, runs the tools and starts
 the engine, so a long reply continues after `Ctrl+Q`.
@@ -139,4 +158,10 @@ the engine, so a long reply continues after `Ctrl+Q`.
 `cargo test` runs everything against a scripted engine; it needs no GPU and no model. What it cannot cover is in
 [docs/testing-checklist.md](docs/testing-checklist.md).
 
-Licence: Apache-2.0. SearXNG and Firecrawl Local are AGPL-3.0 and run as separate programs.
+## Licence
+
+Apache-2.0. SearXNG and Firecrawl Local are AGPL-3.0 and run as separate programs.
+
+## Previous version
+
+Lostra 1 was a coding agent for Basalt, written in Go. Version 2 does not read its sessions or settings.

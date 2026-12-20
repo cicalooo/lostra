@@ -6,7 +6,10 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    container: archlinux:latest
+    container:
+      image: archlinux:latest
+      # Without this bubblewrap cannot start, and the sandbox test would be skipped.
+      options: --privileged
     steps:
       - run: pacman -Syu --noconfirm rust git gcc pkgconf openssl python bubblewrap
       - uses: actions/checkout@v4
