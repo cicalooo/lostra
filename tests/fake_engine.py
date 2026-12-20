@@ -83,4 +83,6 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
+if os.path.exists(os.path.join(HERE, "slowstart")):
+    time.sleep(60)
 ThreadingHTTPServer(("127.0.0.1", int(arg("--port"))), Handler).serve_forever()

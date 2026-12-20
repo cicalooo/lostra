@@ -303,3 +303,30 @@ async fn the_model_goes_with_the_last_window() {
         assert!(r.last(&id).await.starts_with("tick"), "what was written is kept");
     }
 }
+
+#[tokio::test]
+async fn closing_the_window_stops_a_model_that_is_still_loading() {
+    let mut r = rig(32_768).await;
+    let id = r.session().await;
+    let model = r.dir.path().join("fake.ninfer");
+    let processes = || String::from_utf8(Command::new("pgrep").arg("-f").arg(&model).output().unwrap().stdout).unwrap().lines().count();
+    let slow = r.dir.path().join("slowstart");
+    std::fs::write(&slow, "").unwrap();
+    r.call("window.open", json!({})).await;
+    r.call("send", json!({"session": id, "text": "hi"})).await;
+    for _ in 0..100 {
+        if processes() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(processes(), 1, "it is loading");
+    r.client = None;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(processes(), 0);
+    std::fs::remove_file(slow).unwrap();
+    let (client, events) = connect(&r.paths).await;
+    (r.client, r.events) = (Some(client), events);
+    r.say(&id, "again").await;
+    assert_eq!(r.last(&id).await, "echo: again", "the next message loads it without a penalty");
+}
