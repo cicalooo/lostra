@@ -29,6 +29,9 @@ impl Key {
         rand::rng().fill_bytes(&mut bytes);
         Self::new(bytes)
     }
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self::new(bytes)
+    }
     pub fn bytes(&self) -> &[u8; 32] {
         &self.0
     }

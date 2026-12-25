@@ -44,17 +44,24 @@ pub fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write a 0600 file through a synced temp file, so a crash leaves the old one or the new one.
+/// Write a 0600 file through a unique synced temp file, so a crash leaves the old one or the new one.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut name = path.file_name().context("path has no file name")?.to_os_string();
-    name.push(".tmp");
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().context("path has no file name")?);
+    name.push(format!(".tmp.{}", crate::store::new_id()));
     let tmp = path.with_file_name(name);
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let res = (|| -> Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 pub fn expand(path: &str) -> PathBuf {
@@ -483,5 +490,26 @@ mod tests {
         assert!(Config::load(&p).unwrap().find_model("").is_err());
         assert!(Config::profile(&p, "../x").is_err());
         assert!(Config::profile(&p, "nope").is_err());
+    }
+
+    #[test]
+    fn write_private_leaves_neighbour_tmp_and_symlinks_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("data.csv");
+        let neighbour = dir.path().join("data.csv.tmp");
+        std::fs::write(&neighbour, "keep me").unwrap();
+        write_private(&target, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&neighbour).unwrap(), "keep me");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "secret").unwrap();
+        let target2 = dir.path().join("other");
+        std::os::unix::fs::symlink(&outside, dir.path().join("other.tmp")).unwrap();
+        write_private(&target2, b"safe").unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
+        assert_eq!(std::fs::read_to_string(&target2).unwrap(), "safe");
+        assert_eq!(std::fs::metadata(&target2).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

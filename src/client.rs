@@ -20,16 +20,21 @@ pub struct Client {
 }
 
 impl Client {
+    /// Connect to an already running lostrad without starting one.
+    pub async fn try_connect(paths: &Paths) -> Option<(Self, mpsc::UnboundedReceiver<Event>)> {
+        UnixStream::connect(paths.socket()).await.ok().map(Self::over)
+    }
+
     /// Connect to lostrad, starting it first if it is not running.
     pub async fn connect(paths: &Paths) -> Result<(Self, mpsc::UnboundedReceiver<Event>)> {
-        if let Ok(stream) = UnixStream::connect(paths.socket()).await {
-            return Ok(Self::over(stream));
+        if let Some(c) = Self::try_connect(paths).await {
+            return Ok(c);
         }
         start_daemon()?;
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            if let Ok(stream) = UnixStream::connect(paths.socket()).await {
-                return Ok(Self::over(stream));
+            if let Some(c) = Self::try_connect(paths).await {
+                return Ok(c);
             }
         }
         bail!("lostrad did not start; try `lostrad` in another terminal or `journalctl --user -u lostrad`")

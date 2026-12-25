@@ -330,3 +330,28 @@ async fn closing_the_window_stops_a_model_that_is_still_loading() {
     r.say(&id, "again").await;
     assert_eq!(r.last(&id).await, "echo: again", "the next message loads it without a penalty");
 }
+
+#[tokio::test]
+async fn detaching_last_window_keeps_model_after_another_window_closed() {
+    let mut r = rig(32_768).await;
+    let id = r.session().await;
+    let model = r.dir.path().join("fake.ninfer").display().to_string();
+    let processes = || String::from_utf8(Command::new("pgrep").args(["-f", &model]).output().unwrap().stdout).unwrap().lines().count();
+    let (second, _) = connect(&r.paths).await;
+    r.call("window.open", json!({})).await;
+    second.call("window.open", json!({})).await.unwrap();
+    r.call("send", json!({"session": id, "text": "SLOW"})).await;
+    while !matches!(r.events.recv().await.unwrap(), Event::Text { .. }) {}
+    // Closing window 1 sets unload=true; detaching window 2 must clear it.
+    r.client = None;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    second.call("window.detach", json!({})).await.unwrap();
+    drop(second);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let (client, events) = connect(&r.paths).await;
+    (r.client, r.events) = (Some(client), events);
+    let state = r.call("status", json!({})).await;
+    assert_eq!((state["engine"]["state"].as_str(), processes()), (Some("ready"), 1));
+    r.call("cancel", json!({"session": id})).await;
+    r.turn_end(true).await;
+}

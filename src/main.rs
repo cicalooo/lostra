@@ -196,8 +196,9 @@ async fn run() -> Result<()> {
             println!("Lostra now unlocks with your desktop keyring.");
         }
         Cmd::Lock | Cmd::Stop => {
-            let (client, _events) = Client::connect(&paths).await?;
-            client.call(if matches!(command, Cmd::Lock) { "lock" } else { "engine.stop" }, json!({})).await?;
+            if let Some((client, _events)) = Client::try_connect(&paths).await {
+                client.call(if matches!(command, Cmd::Lock) { "lock" } else { "engine.stop" }, json!({})).await?;
+            }
         }
     }
     Ok(())
@@ -219,17 +220,12 @@ async fn models(paths: &Paths, action: &str, name: Option<String>) -> Result<()>
             }
         }
         "pull" => {
-            for d in Config::profile(paths, &named()?)?.download {
+            for d in setup::downloads(&Config::profile(paths, &named()?)?) {
                 setup::pull(&cfg, &d).await?;
             }
         }
         "verify" => {
-            let p = Config::profile(paths, &named()?)?;
-            for mut d in p.download.clone() {
-                // Setup may have picked another table than the one in the download list.
-                if d.file.contains("ngram-table") {
-                    d.file = p.ngram_table.clone().unwrap_or(d.file);
-                }
+            for d in setup::downloads(&Config::profile(paths, &named()?)?) {
                 setup::verify(&cfg, &d).await?;
             }
         }

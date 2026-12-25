@@ -406,7 +406,7 @@ fn blocked_files(cfg: &Config, roots: &[PathBuf]) -> Vec<PathBuf> {
     found
 }
 
-fn media_parts(ctx: &Ctx, name: &str, args: &Value) -> Result<Vec<Part>> {
+async fn media_parts(ctx: &Ctx, name: &str, args: &Value) -> Result<Vec<Part>> {
     let path = resolve(&ctx.cfg, arg(args, "path")?)?;
     let target = media::Target {
         cfg: &ctx.cfg,
@@ -418,11 +418,11 @@ fn media_parts(ctx: &Ctx, name: &str, args: &Value) -> Result<Vec<Part>> {
         max_frames: ctx.max_frames,
     };
     if name == "pdf_pages" {
-        return media::pdf_parts(&target, &path, args["pages"].as_str().unwrap_or("1-10"));
+        return media::pdf_parts(&target, &path, args["pages"].as_str().unwrap_or("1-10")).await;
     }
     let range = (args["start"].is_number() || args["end"].is_number())
         .then(|| (args["start"].as_f64().unwrap_or(0.0), args["end"].as_f64().unwrap_or(f64::MAX)));
-    media::video_parts(&target, &path, range)
+    media::video_parts(&target, &path, range).await
 }
 
 fn file_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
@@ -510,26 +510,23 @@ async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<(String, bool, 
             let (text, ok) = shell(ctx, args).await?;
             return Ok((text, ok, vec![]));
         }
+        "video_frames" | "pdf_pages" => {
+            let mut text = String::new();
+            let mut images = Vec::new();
+            for part in media_parts(ctx, name, args).await? {
+                match part {
+                    Part::Image { .. } => images.push(part),
+                    Part::Text { text: t } => text.push_str(&format!("{t}\n")),
+                    Part::Document { name, text: t } => text.push_str(&format!("## {name}\n{t}\n")),
+                    _ => {}
+                }
+            }
+            return Ok((text, true, images));
+        }
         _ if name.contains("__") => ctx.mcp.call(name, args).await?,
         _ => {
             let (ctx, name, args) = (ctx.clone(), name.to_string(), args.clone());
-            return tokio::task::spawn_blocking(move || {
-                if name != "video_frames" && name != "pdf_pages" {
-                    return Ok((file_tool(&ctx, &name, &args)?, true, vec![]));
-                }
-                let mut text = String::new();
-                let mut images = Vec::new();
-                for part in media_parts(&ctx, &name, &args)? {
-                    match part {
-                        Part::Image { .. } => images.push(part),
-                        Part::Text { text: t } => text.push_str(&format!("{t}\n")),
-                        Part::Document { name, text: t } => text.push_str(&format!("## {name}\n{t}\n")),
-                        _ => {}
-                    }
-                }
-                Ok((text, true, images))
-            })
-            .await?;
+            return tokio::task::spawn_blocking(move || Ok((file_tool(&ctx, &name, &args)?, true, vec![]))).await?;
         }
     };
     Ok((text, true, vec![]))

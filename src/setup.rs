@@ -199,6 +199,22 @@ pub fn needed(p: &Profile) -> Vec<&String> {
     std::iter::once(&p.model).chain(&p.ngram_table).chain(p.mmproj.as_ref().filter(|_| p.vision)).collect()
 }
 
+/// Download list for a profile, substituting its chosen n-gram table when set.
+pub fn downloads(p: &Profile) -> Vec<Download> {
+    p.download
+        .iter()
+        .cloned()
+        .map(|mut d| {
+            if d.file.contains("ngram-table")
+                && let Some(table) = &p.ngram_table
+            {
+                d.file = table.clone();
+            }
+            d
+        })
+        .collect()
+}
+
 // Setup
 
 pub async fn setup(paths: &Paths, models: Option<PathBuf>, config_only: bool) -> Result<()> {
@@ -226,10 +242,7 @@ pub async fn setup(paths: &Paths, models: Option<PathBuf>, config_only: bool) ->
     Config::set(paths, profile, &["ngram_table"], Toml::String(table.into()))?;
     Config::set(paths, profile, &["ngram_residency"], Toml::String(residency.into()))?;
     let mut missing = Vec::new();
-    for mut d in Config::profile(paths, "qwen4-dealign")?.download {
-        if d.file.contains("ngram-table") {
-            d.file = table.into();
-        }
+    for d in downloads(&Config::profile(paths, "qwen4-dealign")?) {
         match cfg.find_model(&d.file) {
             Ok(path) => println!("Model  {}", path.display()),
             Err(_) => missing.push(d),
@@ -380,5 +393,15 @@ mod tests {
         assert_eq!(placement(96, false, true), (TABLE_BF16, "ram"));
         assert_eq!(placement(32, false, false), (TABLE_Q8, "disk"));
         assert_eq!(placement(63, false, false), (TABLE_Q8, "ram"));
+    }
+
+    #[test]
+    fn downloads_follow_chosen_ngram_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = crate::config::test_paths(dir.path());
+        let mut prof = Config::profile(&p, "qwen4-dealign").unwrap();
+        prof.ngram_table = Some(TABLE_BF16.into());
+        assert!(downloads(&prof).iter().any(|d| d.file == TABLE_BF16));
+        assert!(!downloads(&prof).iter().any(|d| d.file == TABLE_Q8));
     }
 }

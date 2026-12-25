@@ -4,7 +4,7 @@ use crate::vault::{Key, decrypt_blob, encrypt_blob, keyed_id};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -341,7 +341,7 @@ impl Store {
         let mut q = self.db.prepare(
             "WITH RECURSIVE up(id, parent, depth) AS (
                SELECT id, parent, 0 FROM messages WHERE id=?2 AND session=?1
-               UNION ALL SELECT m.id, m.parent, up.depth+1 FROM messages m JOIN up ON m.id=up.parent)
+               UNION ALL SELECT m.id, m.parent, up.depth+1 FROM messages m JOIN up ON m.id=up.parent WHERE up.depth < 100000)
              SELECT messages.* FROM up JOIN messages ON messages.id=up.id ORDER BY up.depth DESC",
         )?;
         Ok(q.query_map(params![session, leaf], message)?.collect::<rusqlite::Result<_>>()?)
@@ -356,7 +356,10 @@ impl Store {
             }
         }
         let mut id = from.to_string();
-        while let Some(next) = newest.get(&id) {
+        let mut seen = HashSet::new();
+        while seen.insert(id.clone())
+            && let Some(next) = newest.get(&id)
+        {
             id = next.clone();
         }
         Ok(id)
@@ -374,16 +377,22 @@ impl Store {
         let rows = q.query_map(params![terms.join(" "), session, limit as i64], |r| {
             Ok(Hit { session: r.get(0)?, title: r.get(1)?, message: r.get(2)?, snippet: r.get(3)? })
         })?;
-        let mut hits: Vec<Hit> = rows.collect::<rusqlite::Result<_>>()?;
+        let mut out: Vec<Hit> = Vec::new();
         if session.is_none() {
             let needle = query.to_lowercase();
             for s in self.sessions()?.into_iter().filter(|s| s.title.to_lowercase().contains(&needle)) {
                 if let Some(leaf) = s.leaf {
-                    hits.insert(0, Hit { session: s.id, snippet: s.title.clone(), title: s.title, message: leaf });
+                    out.push(Hit { session: s.id, snippet: s.title.clone(), title: s.title, message: leaf });
                 }
             }
         }
-        Ok(hits)
+        for hit in rows.collect::<rusqlite::Result<Vec<_>>>()? {
+            if !out.iter().any(|h| h.session == hit.session && h.message == hit.message) {
+                out.push(hit);
+            }
+        }
+        out.truncate(limit);
+        Ok(out)
     }
 
     // Blobs
@@ -425,9 +434,11 @@ impl Store {
     }
 
     pub fn uncaptioned(&self, session: &str) -> Result<Vec<BlobInfo>> {
-        let mut q = self.db.prepare("SELECT id FROM blobs WHERE session=?1 AND kind='image' AND caption='' LIMIT 8")?;
-        let ids: Vec<String> = q.query_map([session], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        ids.iter().map(|id| self.blob_info(id)).collect()
+        let mut q = self.db.prepare("SELECT id,kind,name,size,caption FROM blobs WHERE session=?1 AND kind='image' AND caption='' LIMIT 8")?;
+        let rows = q.query_map([session], |r| {
+            Ok(BlobInfo { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, size: r.get::<_, i64>(3)? as usize, caption: r.get(4)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     // Compactions
@@ -471,6 +482,22 @@ impl Store {
         compactions: Vec<Compaction>,
         blobs: Vec<(BlobInfo, Vec<u8>)>,
     ) -> Result<Session> {
+        let mut parents: HashMap<&str, Option<&str>> = HashMap::new();
+        for m in &messages {
+            if parents.insert(m.id.as_str(), m.parent.as_deref()).is_some() {
+                bail!("the bundle contains duplicate message ids");
+            }
+        }
+        for m in &messages {
+            let mut seen = HashSet::new();
+            let mut cur = Some(m.id.as_str());
+            while let Some(id) = cur {
+                if !seen.insert(id) {
+                    bail!("the bundle contains a message cycle");
+                }
+                cur = *parents.get(id).context("the bundle refers to a missing item")?;
+            }
+        }
         let mut ids: HashMap<String, String> = HashMap::new();
         for m in &messages {
             ids.insert(m.id.clone(), new_id());
@@ -478,37 +505,47 @@ impl Store {
         let map = |ids: &HashMap<String, String>, id: &str| ids.get(id).cloned().context("the bundle refers to a missing item");
         s.id = new_id();
         let leaf = s.leaf.take();
-        let tx = self.db.unchecked_transaction()?;
-        self.save_session(&s)?;
-        for (info, data) in blobs {
-            let id = self.put_blob(&s.id, &info.kind, &info.name, &data)?;
-            self.set_caption(&id, &info.caption)?;
-            ids.insert(info.id, id);
-        }
-        for mut m in messages {
-            m.id = map(&ids, &m.id)?;
-            m.session = s.id.clone();
-            m.parent = m.parent.map(|p| map(&ids, &p)).transpose()?;
-            for part in &mut m.parts {
-                match part {
-                    Part::Image { blob, .. } => *blob = map(&ids, blob)?,
-                    Part::ToolResult { handle: Some(h), .. } => *h = map(&ids, h)?,
-                    _ => {}
-                }
+        let mut written = Vec::new();
+        let res = (|| -> Result<Session> {
+            let tx = self.db.unchecked_transaction()?;
+            self.save_session(&s)?;
+            for (info, data) in blobs {
+                let id = self.put_blob(&s.id, &info.kind, &info.name, &data)?;
+                written.push(id.clone());
+                self.set_caption(&id, &info.caption)?;
+                ids.insert(info.id, id);
             }
-            self.insert_message(&m)?;
+            for mut m in messages {
+                m.id = map(&ids, &m.id)?;
+                m.session = s.id.clone();
+                m.parent = m.parent.map(|p| map(&ids, &p)).transpose()?;
+                for part in &mut m.parts {
+                    match part {
+                        Part::Image { blob, .. } => *blob = map(&ids, blob)?,
+                        Part::ToolResult { handle: Some(h), .. } => *h = map(&ids, h)?,
+                        _ => {}
+                    }
+                }
+                self.insert_message(&m)?;
+            }
+            for mut c in compactions {
+                (c.id, c.session, c.upto) = (new_id(), s.id.clone(), map(&ids, &c.upto)?);
+                self.db.execute(
+                    "INSERT INTO compactions(id,session,kind,upto,summary,turns,saved,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                    params![c.id, c.session, c.kind, c.upto, c.summary, c.turns as i64, c.saved as i64, c.created],
+                )?;
+            }
+            s.leaf = leaf.map(|l| map(&ids, &l)).transpose()?;
+            self.save_session(&s)?;
+            tx.commit()?;
+            Ok(s)
+        })();
+        if res.is_err() {
+            for id in written {
+                let _ = std::fs::remove_file(self.blobs.join(id));
+            }
         }
-        for mut c in compactions {
-            (c.id, c.session, c.upto) = (new_id(), s.id.clone(), map(&ids, &c.upto)?);
-            self.db.execute(
-                "INSERT INTO compactions(id,session,kind,upto,summary,turns,saved,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![c.id, c.session, c.kind, c.upto, c.summary, c.turns as i64, c.saved as i64, c.created],
-            )?;
-        }
-        s.leaf = leaf.map(|l| map(&ids, &l)).transpose()?;
-        self.save_session(&s)?;
-        tx.commit()?;
-        Ok(s)
+        res
     }
 }
 
@@ -564,5 +601,32 @@ mod tests {
         assert!(store.search("zebra", None, 5).unwrap().is_empty());
         assert!(!dir.path().join("blobs").join(blob).exists());
         assert!(store.tree(&s.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_rejects_cycles_and_cleans_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), &Key::random()).unwrap();
+        let s = store.create_session("p", "high", true).unwrap();
+        let a = Message { id: "a".into(), parent: Some("b".into()), ..text(&s, None, Role::User, "hi") };
+        let b = Message { id: "b".into(), parent: Some("a".into()), ..text(&s, None, Role::Assistant, "yo") };
+        let blob = BlobInfo { id: "b1".into(), kind: "image".into(), name: "x.png".into(), size: 3, caption: String::new() };
+        assert!(store.import(s, vec![a, b], vec![], vec![(blob, b"IMG".to_vec())]).is_err());
+        assert_eq!(std::fs::read_dir(dir.path().join("blobs")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn search_respects_limit_and_deduplicates_title_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), &Key::random()).unwrap();
+        for i in 0..5 {
+            let s = store.create_session("p", "high", true).unwrap();
+            let s = store.update_session(&s.id, |s| s.title = format!("alpha {i}")).unwrap();
+            store.add_message(&text(&s, None, Role::User, "alpha body")).unwrap();
+        }
+        let hits = store.search("alpha", None, 3).unwrap();
+        assert_eq!(hits.len(), 3);
+        let all = store.search("alpha", None, 10).unwrap();
+        assert_eq!(all.len(), 5, "title hit and leaf message hit must not duplicate");
     }
 }

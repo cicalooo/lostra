@@ -224,7 +224,7 @@ pub struct Supervisor {
     paths: Paths,
     running: Mutex<Option<Running>>,
     state: StdMutex<State>,
-    failures: StdMutex<u32>,
+    failures: StdMutex<(String, u32)>,
     /// Cancelled by `stop`, so it does not have to wait for a model that is still loading.
     stopping: StdMutex<CancellationToken>,
     notify: Box<dyn Fn(State) + Send + Sync>,
@@ -340,7 +340,7 @@ impl Supervisor {
             paths,
             running: Mutex::new(None),
             state: StdMutex::new(State::Stopped),
-            failures: StdMutex::new(0),
+            failures: StdMutex::new((String::new(), 0)),
             stopping: StdMutex::default(),
             notify: Box::new(notify),
         }
@@ -365,10 +365,20 @@ impl Supervisor {
             }
             shutdown(running.take()).await;
         }
+        engine_binary(cfg, profile.engine)?;
+        for file in crate::setup::needed(profile) {
+            cfg.find_model(file)?;
+        }
         self.set(State::Starting { profile: name.into() });
         // Reset if this future is dropped half way, for example when the user cancels the turn.
         let mut guard = StartGuard { sup: self, done: false };
-        let failures = *self.failures.lock().unwrap();
+        let failures = {
+            let mut f = self.failures.lock().unwrap();
+            if f.0 != name {
+                *f = (name.into(), 0);
+            }
+            f.1
+        };
         let start = async {
             if failures > 0 {
                 tokio::time::sleep(Duration::from_secs(1 << failures.min(5))).await;
@@ -384,12 +394,17 @@ impl Supervisor {
             Ok(r) => {
                 let client = r.client.clone();
                 *running = Some(r);
-                *self.failures.lock().unwrap() = 0;
+                *self.failures.lock().unwrap() = (name.into(), 0);
                 self.set(State::Ready { profile: name.into() });
                 Ok(client)
             }
             Err(e) => {
-                *self.failures.lock().unwrap() += 1;
+                let mut f = self.failures.lock().unwrap();
+                if f.0 == name {
+                    f.1 += 1;
+                } else {
+                    *f = (name.into(), 1);
+                }
                 self.set(State::Failed { error: format!("{e:#}") });
                 Err(e)
             }
@@ -452,7 +467,7 @@ impl Supervisor {
             Ok(Some(status)) => {
                 let last = r.tail.lock().unwrap().back().cloned().unwrap_or_default();
                 *running = None;
-                *self.failures.lock().unwrap() += 1;
+                self.failures.lock().unwrap().1 += 1;
                 self.set(State::Failed { error: format!("engine stopped ({status}) {last}") });
                 true
             }
@@ -469,7 +484,7 @@ impl Supervisor {
         std::mem::take(&mut *self.stopping.lock().unwrap()).cancel();
         let mut running = self.running.lock().await;
         shutdown(running.take()).await;
-        *self.failures.lock().unwrap() = 0;
+        *self.failures.lock().unwrap() = (String::new(), 0);
         self.set(State::Stopped);
     }
 }
@@ -564,5 +579,64 @@ mod tests {
         warmer.system_prompt = Some("hi".into());
         assert_eq!(launch_part(&warmer), launch_part(&prof), "new sampling or prompts must not reload the model");
         assert_ne!(launch_part(&Profile { ctx: 4096, ..prof.clone() }), launch_part(&prof));
+    }
+
+    #[tokio::test]
+    async fn client_chat_handles_split_sse_truncation_and_http_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for mode in ["split", "eof", "err"] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                match mode {
+                    "split" => {
+                        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n").await.unwrap();
+                        let parts = [
+                            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"he",
+                            "llo\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"grep\",\"arguments\":\"{}\"}}]}}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+                            "data: [DONE]\n\n",
+                        ];
+                        for p in parts {
+                            sock.write_all(p.as_bytes()).await.unwrap();
+                            sock.flush().await.unwrap();
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    "eof" => {
+                        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"cut\"}}]}\n\n").await.unwrap();
+                    }
+                    _ => {
+                        let body = r#"{"error":{"message":"bad request"}}"#;
+                        sock.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+        let client = Client { http: reqwest::Client::new(), base: format!("http://{addr}"), key: "k".into(), model: "m".into() };
+        let reply = client.chat(json!({}), |_| ()).await.unwrap();
+        assert_eq!((reply.reasoning.as_str(), reply.text.as_str(), reply.prompt_tokens, reply.output_tokens), ("think", "hello", 5, 2));
+        assert_eq!(reply.tools.len(), 1);
+        assert!(reply.tools[0].id.starts_with("call_") && reply.tools[0].name == "grep" && reply.tools[0].args == "{}");
+        assert!(client.chat(json!({}), |_| ()).await.unwrap_err().to_string().contains("middle of a reply"));
+        assert!(client.chat(json!({}), |_| ()).await.unwrap_err().to_string().contains("bad request"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_model_does_not_bump_failure_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = test_paths(dir.path());
+        std::fs::create_dir_all(&p.config).unwrap();
+        std::fs::write(p.config.join("config.toml"), "[engines]\nninfer = \"/bin/true\"\n").unwrap();
+        let cfg = Config::load(&p).unwrap();
+        let prof = Config::profile(&p, "qwen4-dealign").unwrap();
+        let sup = Supervisor::new(p, |_| ());
+        assert!(sup.ensure(&cfg, "qwen4-dealign", &prof).await.is_err());
+        assert_eq!(sup.failures.lock().unwrap().1, 0);
     }
 }

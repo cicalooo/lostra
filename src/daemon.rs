@@ -168,6 +168,9 @@ impl Daemon {
             // A chat window owns the engine's memory: the model goes when the last window does, however it ends.
             if let Some(on) = v["method"].as_str().and_then(|m| Some(m == "window.open").filter(|on| *on || m == "window.detach")) {
                 window = on;
+                if !on {
+                    lock(&self.clients).unload = false;
+                }
                 let _ = out.send(proto::response(&v["id"], Ok(Value::Null)));
                 continue;
             }
@@ -298,13 +301,16 @@ impl Daemon {
         let id = p["session"].as_str().unwrap_or("");
         match method {
             "vault.passphrase" => {
+                let _one = self.unlocking.lock().await;
                 let new = text_param(p, "new")?.to_string();
                 let old = text_param(p, "old")?.to_string();
                 tokio::task::spawn_blocking(move || vault.change_passphrase(&vault.unlock(&old)?, &new, Cost::tuned()?)).await??;
                 Ok(Value::Null)
             }
             "vault.keyring" => {
-                vault.add_keyring(&lock(&self.open).as_ref().context("locked")?.0)?;
+                let _one = self.unlocking.lock().await;
+                let master = Key::from_bytes(*lock(&self.open).as_ref().context("locked")?.0.bytes());
+                tokio::task::spawn_blocking(move || vault.add_keyring(&master)).await??;
                 Ok(Value::Null)
             }
             "sessions" => Ok(json!(lock(&db).sessions()?)),
@@ -532,37 +538,32 @@ impl Daemon {
         let s = lock(&db).session(id)?;
         let profile = Config::profile(&self.paths, &s.profile)?;
         let room = profile.ctx.saturating_sub(s.ctx_tokens) / cfg.media.tokens_per_frame.max(1);
-        let runtime = self.paths.runtime.clone();
-        let p = p.clone();
-        tokio::task::spawn_blocking(move || {
-            let full = p["full"].as_bool().unwrap_or(false);
-            let target = media::Target {
-                cfg: &cfg,
-                runtime: &runtime,
-                store: &db,
-                session: &s.id,
-                budget_px: profile.image_budget_px,
-                vision: profile.vision,
-                // Leave at least half of the remaining window for the conversation.
-                max_frames: (room / 2).max(1),
-            };
-            let parts = match p["data"].as_str() {
-                Some(data) => vec![media::image_part(&target, p["name"].as_str().unwrap_or("clipboard.png"), &B64.decode(data)?, full)?],
-                None => {
-                    let path = PathBuf::from(text_param(&p, "path")?);
-                    let pages = p["pages"].as_str().unwrap_or("");
-                    if media::kind(&path) == "pdf" && pages.is_empty() {
-                        let count = media::pdf_count(&path)?;
-                        if count > 20 {
-                            return Ok(json!({"choose_pages": count}));
-                        }
+        let full = p["full"].as_bool().unwrap_or(false);
+        let target = media::Target {
+            cfg: &cfg,
+            runtime: &self.paths.runtime,
+            store: &db,
+            session: &s.id,
+            budget_px: profile.image_budget_px,
+            vision: profile.vision,
+            // Leave at least half of the remaining window for the conversation.
+            max_frames: (room / 2).max(1),
+        };
+        let parts = match p["data"].as_str() {
+            Some(data) => vec![media::image_part(&target, p["name"].as_str().unwrap_or("clipboard.png"), &B64.decode(data)?, full).await?],
+            None => {
+                let path = PathBuf::from(text_param(p, "path")?);
+                let pages = p["pages"].as_str().unwrap_or("");
+                if media::kind(&path) == "pdf" && pages.is_empty() {
+                    let count = media::pdf_count(&path).await?;
+                    if count > 20 {
+                        return Ok(json!({"choose_pages": count}));
                     }
-                    media::file_parts(&target, &path, pages, full)?
                 }
-            };
-            Ok(json!({"tokens": media::parts_tokens(&parts), "parts": parts}))
-        })
-        .await?
+                media::file_parts(&target, &path, pages, full).await?
+            }
+        };
+        Ok(json!({"tokens": media::parts_tokens(&parts), "parts": parts}))
     }
 
     async fn mcp(&self, cfg: &Config) -> Arc<Mcp> {
@@ -625,7 +626,7 @@ impl Daemon {
             this.release(&id, result.err().map(|e| format!("{e:#}")));
             if ok {
                 let token = CancellationToken::new();
-                *lock(&this.background) = token.clone();
+                std::mem::replace(&mut *lock(&this.background), token.clone()).cancel();
                 tokio::select! {
                     r = this.after_turn(&db, &id) => if let Err(e) = r {
                         this.emit(Event::Notice { text: format!("background job: {e:#}") });
@@ -1037,7 +1038,11 @@ impl Daemon {
             let messages = vec![json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}},
                 {"type": "text", "text": "Describe this image in one line, with any important text in it."}]})];
             let reply = client.chat(context::request(&profile, "off", messages, 120), |_| ()).await?;
-            lock(db).set_caption(&info.id, &context::clip(reply.text.trim(), 400))?;
+            let caption = match reply.text.trim() {
+                "" => "no caption".to_string(),
+                text => context::clip(text, 400),
+            };
+            lock(db).set_caption(&info.id, &caption)?;
         }
         let fixed = context::rough_tokens(&cfg.session.system_prompt) + 2000;
         self.count(db, &client, &mut path).await?;

@@ -852,6 +852,7 @@ fn draw_input(f: &mut Frame, area: Rect, chips: u16, app: &mut App) {
     }
     let field = Rect { y: inner.y + chips, height: inner.height.saturating_sub(chips), ..inner };
     let width = field.width as usize;
+    app.areas.input_field = field;
     app.input_width = width;
     if app.input.text.is_empty() {
         let hint = match (focused, app.mode) {
@@ -863,9 +864,33 @@ fn draw_input(f: &mut Frame, area: Rect, chips: u16, app: &mut App) {
     }
     let (x, y) = app.input.position(width);
     let skip = (y + 1).saturating_sub(field.height as usize);
+    app.input_scroll = skip;
     let command = app.input.text.starts_with('/') && app.input.text.split_whitespace().next().is_some_and(|w| ACTIONS.iter().any(|a| a.scope == Scope::Global && a.name == &w[1..]));
     let style = if command { Style::new().fg(t.accent) } else { Style::new() };
-    let lines: Vec<Line> = app.input.lines(width).into_iter().skip(skip).map(|(a, b)| Line::styled(app.input.text[a..b].replace('\t', " "), style)).collect();
+    let chosen = mix(t.background, t.accent, 0.38);
+    let chosen = if chosen == t.background { style.add_modifier(Modifier::REVERSED) } else { style.bg(chosen) };
+    let sel = app.input.selection();
+    let lines: Vec<Line> = app
+        .input
+        .lines(width)
+        .into_iter()
+        .skip(skip)
+        .map(|(a, b)| match sel.filter(|&(s0, s1)| s0 < b && s1 > a) {
+            Some((s0, s1)) => {
+                let (lo, hi) = (s0.max(a), s1.min(b));
+                let mut spans = Vec::with_capacity(3);
+                if a < lo {
+                    spans.push(Span::styled(app.input.text[a..lo].replace('\t', " "), style));
+                }
+                spans.push(Span::styled(app.input.text[lo..hi].replace('\t', " "), chosen));
+                if hi < b {
+                    spans.push(Span::styled(app.input.text[hi..b].replace('\t', " "), style));
+                }
+                Line::from(spans)
+            }
+            None => Line::styled(app.input.text[a..b].replace('\t', " "), style),
+        })
+        .collect();
     f.render_widget(Paragraph::new(lines), field);
     if focused && matches!(app.overlay, Overlay::None) {
         f.set_cursor_position(Position::new((field.x + x as u16).min(field.right()), field.y + (y - skip) as u16));

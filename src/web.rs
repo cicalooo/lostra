@@ -25,6 +25,10 @@ fn public(ip: IpAddr) -> bool {
 /// Parse a URL and resolve it, refusing anything on this machine or the local network.
 /// The model picks these URLs, so a page it read could otherwise point it at a router or a local service.
 async fn check_url(url: &str) -> Result<(reqwest::Url, Vec<std::net::SocketAddr>)> {
+    check_url_with(url, public).await
+}
+
+async fn check_url_with(url: &str, mut allow: impl FnMut(IpAddr) -> bool) -> Result<(reqwest::Url, Vec<std::net::SocketAddr>)> {
     let url = reqwest::Url::parse(url).context("not a full URL")?;
     if !matches!(url.scheme(), "http" | "https") {
         bail!("only http and https URLs work");
@@ -32,20 +36,28 @@ async fn check_url(url: &str) -> Result<(reqwest::Url, Vec<std::net::SocketAddr>
     let host = url.host_str().context("the URL has no host")?.trim_matches(['[', ']']).to_string();
     let port = url.port_or_known_default().unwrap_or(443);
     let addrs: Vec<_> = tokio::net::lookup_host((host.as_str(), port)).await.with_context(|| format!("cannot resolve {host}"))?.collect();
-    if addrs.is_empty() || addrs.iter().any(|a| !public(a.ip())) {
+    if addrs.is_empty() || addrs.iter().any(|a| !allow(a.ip())) {
         bail!("{host} is on the local machine or network; web tools only reach the public internet");
     }
     Ok((url, addrs))
 }
 
-fn local_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(90)).build()?)
+fn local_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(90))
+            .build()
+            .expect("HTTP client")
+    })
 }
 
 pub async fn search(cfg: &Config, query: &str, page: u64) -> Result<String> {
     let mut url = reqwest::Url::parse(&cfg.web.searxng_url)?.join("/search")?;
     url.query_pairs_mut().append_pair("q", query).append_pair("format", "json").append_pair("pageno", &page.max(1).to_string());
-    let response = local_client()?.get(url).send().await.context("SearXNG is not running (systemctl --user start lostra-searxng)")?;
+    let response = local_client().get(url).send().await.context("SearXNG is not running (systemctl --user start lostra-searxng)")?;
     if response.status() == 403 {
         bail!("SearXNG refused JSON output; add `json` to search.formats in its settings.yml");
     }
@@ -63,7 +75,7 @@ pub async fn search(cfg: &Config, query: &str, page: u64) -> Result<String> {
 }
 
 async fn firecrawl(cfg: &Config, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
-    let mut request = local_client()?.request(method, format!("{}{path}", cfg.web.firecrawl_url.trim_end_matches('/')));
+    let mut request = local_client().request(method, format!("{}{path}", cfg.web.firecrawl_url.trim_end_matches('/')));
     if !cfg.web.firecrawl_key_file.is_empty() {
         let key = std::fs::read_to_string(expand(&cfg.web.firecrawl_key_file)).context("read web.firecrawl_key_file")?;
         // Accept a bare token or a KEY=value env file.
@@ -96,9 +108,13 @@ pub async fn fetch(cfg: &Config, url: &str) -> Result<String> {
 }
 
 async fn plain_fetch(start: &str) -> Result<String> {
+    plain_fetch_with(start, |_, ip| public(ip)).await
+}
+
+async fn plain_fetch_with(start: &str, mut allow: impl FnMut(usize, IpAddr) -> bool) -> Result<String> {
     let mut next = start.to_string();
-    for _ in 0..6 {
-        let (url, addrs) = check_url(&next).await?;
+    for hop in 0..6 {
+        let (url, addrs) = check_url_with(&next, |ip| allow(hop, ip)).await?;
         // Pin the checked addresses, so the name cannot resolve to something else for the request itself.
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -172,5 +188,47 @@ mod tests {
             assert!(check_url(url).await.is_err(), "{url}");
         }
         assert!(check_url("http://1.1.1.1/").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn plain_fetch_guards_redirects_type_and_size() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n]);
+                let path = line.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                let resp = match path {
+                    "/redir" => format!("HTTP/1.1 302 Found\r\nLocation: http://{addr}/ok\r\nContent-Length: 0\r\n\r\n"),
+                    "/loop" => format!("HTTP/1.1 302 Found\r\nLocation: http://{addr}/loop\r\nContent-Length: 0\r\n\r\n"),
+                    "/bin" => "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 2\r\n\r\nhi".into(),
+                    "/big" => {
+                        let len = MAX_PAGE + 10;
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {len}\r\n\r\n");
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&vec![b'a'; len]).await;
+                        continue;
+                    }
+                    _ => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 14\r\n\r\n<p>hello!</p>\n".into(),
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let base = format!("http://{addr}");
+        let err = plain_fetch_with(&format!("{base}/redir"), |hop, ip| hop == 0 || public(ip)).await.unwrap_err();
+        assert!(err.to_string().contains("local machine or network"), "{err}");
+        let err = plain_fetch_with(&format!("{base}/loop"), |_, _| true).await.unwrap_err();
+        assert!(err.to_string().contains("too many redirects"), "{err}");
+        let err = plain_fetch_with(&format!("{base}/bin"), |_, _| true).await.unwrap_err();
+        assert!(err.to_string().contains("not a page"), "{err}");
+        let err = plain_fetch_with(&format!("{base}/big"), |_, _| true).await.unwrap_err();
+        assert!(err.to_string().contains("larger than 8 MiB"), "{err}");
+        let ok = plain_fetch_with(&format!("{base}/ok"), |_, _| true).await.unwrap();
+        assert!(ok.contains("hello!"), "{ok}");
+        server.abort();
     }
 }

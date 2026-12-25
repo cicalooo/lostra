@@ -1,15 +1,17 @@
 //! The terminal interface. It only draws and sends requests; lostrad does the work.
+mod commands;
 mod editor;
 mod keys;
 mod hints;
 mod markdown;
 mod profiles;
+mod select;
 mod theme;
 mod view;
 
 use crate::client::Client;
 use crate::clipboard::{self, Clip};
-use crate::config::{Config, Mode, Paths, Scope as Reach, expand, write_private};
+use crate::config::{Config, Mode, Paths, Scope as Reach, write_private};
 use crate::engine::State;
 use crate::proto::{Approval, Event};
 use crate::store::{Compaction, Hit, Message, Part, Role, Session, now};
@@ -19,18 +21,16 @@ use crossterm::event::{self, Event as Input, EventStream, KeyCode, KeyEvent, Key
 use crossterm::{execute, terminal};
 use editor::Editor;
 use futures_util::StreamExt;
-use keys::{ACTIONS, Keymap, Scope, combo};
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Matcher, Utf32Str};
+use keys::{Keymap, Scope, combo};
 use ratatui::layout::{Position, Rect};
 use ratatui_image::picker::Picker as ImagePicker;
+use select::{fuzzy, line_at, pasted_path, text_between, word_at};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use tachyonfx::{Effect, Interpolation, Motion, fx};
 use theme::Theme;
 use tokio::sync::mpsc;
 
@@ -117,6 +117,7 @@ struct Areas {
     side_rows: Vec<Option<usize>>,
     transcript: Rect,
     input: Rect,
+    input_field: Rect,
 }
 
 /// Answers from work that runs beside the event loop.
@@ -184,6 +185,8 @@ struct App {
     hint_index: Option<usize>,
     input: Editor,
     input_width: usize,
+    input_scroll: usize,
+    input_drag: bool,
     chips: Vec<Chip>,
     editing: Option<String>,
     draft_dirty: Option<Instant>,
@@ -229,7 +232,6 @@ struct App {
     wanted_images: Vec<String>,
     areas: Areas,
     frame: usize,
-    effects: Vec<Effect>,
     last_key: (Option<&'static str>, Instant),
     open_editor: Option<Outside>,
     /// The chat to go back to after unlocking.
@@ -247,37 +249,6 @@ fn group(s: &Session) -> &'static str {
         _ if age < 7 * 86_400 => "This week",
         _ => "Older",
     }
-}
-
-fn fuzzy(query: &str, items: &[Item]) -> Vec<usize> {
-    if query.is_empty() {
-        return (0..items.len()).collect();
-    }
-    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
-    let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
-    let mut buffer = Vec::new();
-    let mut scored: Vec<(u32, usize)> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, item)| Some((pattern.score(Utf32Str::new(&item.label, &mut buffer), &mut matcher)?, i)))
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    scored.into_iter().map(|s| s.1).collect()
-}
-
-/// A dropped or pasted file arrives as a path, sometimes quoted or as a file:// URL.
-fn pasted_path(text: &str) -> Option<PathBuf> {
-    let t = text.trim();
-    if t.is_empty() || t.contains('\n') || t.len() > 4096 {
-        return None;
-    }
-    let t = t.trim_matches(['\'', '"']);
-    let decoded = match t.strip_prefix("file://") {
-        Some(url) => reqwest::Url::parse(&format!("file://{url}")).ok()?.to_file_path().ok()?,
-        None if t.starts_with('/') || t.starts_with("~/") => expand(&t.replace("\\ ", " ")),
-        None => return None,
-    };
-    decoded.is_file().then_some(decoded)
 }
 
 impl App {
@@ -313,6 +284,8 @@ impl App {
             view: None,
             input: Editor::default(),
             input_width: 60,
+            input_scroll: 0,
+            input_drag: false,
             chips: vec![],
             editing: None,
             draft_dirty: None,
@@ -355,7 +328,6 @@ impl App {
             wanted_images: vec![],
             areas: Areas::default(),
             frame: 0,
-            effects: vec![],
             last_key: (None, Instant::now()),
             open_editor: None,
             resume: None,
@@ -395,10 +367,8 @@ impl App {
     fn fail(&mut self, e: impl std::fmt::Display) {
         self.notice = Some((format!("{e:#}"), true, Instant::now()));
     }
-    fn animate(&mut self, effect: Effect) {
-        if !self.reduced {
-            self.effects.push(effect);
-        }
+    fn has_selection(&self) -> bool {
+        self.select.is_some() || self.input.selection().is_some()
     }
     fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
         let (a, b) = (self.select?, (self.cursor, self.column));
@@ -407,6 +377,8 @@ impl App {
     fn clear_selection(&mut self) {
         self.select = None;
         self.drag = None;
+        self.input.clear_selection();
+        self.input_drag = false;
         self.scroll_by(0);
     }
     fn think_secs(&self) -> f32 {
@@ -504,7 +476,6 @@ impl App {
             self.forget_live();
             self.images.clear();
             self.follow = true;
-            self.animate(fx::sweep_in(Motion::LeftToRight, 12, 0, self.theme.background, (180, Interpolation::QuadOut)));
         }
         self.cache.clear();
         self.select = None;
@@ -540,7 +511,6 @@ impl App {
         let (input, chips) = (self.input.clone(), std::mem::take(&mut self.chips));
         self.open(&s.id, None).await?;
         (self.input, self.chips) = (input, chips);
-        self.effects.clear();
         Ok(s.id)
     }
 
@@ -662,7 +632,6 @@ impl App {
                 self.compacting = false;
                 let done = if what == "summary" { "summarised" } else { "trimmed" };
                 self.say(format!("{turns} turns {done}, {} tokens saved", view::tokens(saved)));
-                self.animate(fx::fade_from_fg(self.theme.warning, (240, Interpolation::QuadOut)));
             }
             Event::TurnEnd { session, error } => {
                 self.busy_sessions.remove(&session);
@@ -760,7 +729,7 @@ impl App {
             return self.gate_key(k);
         }
         let global = self.keymap.find(Scope::Global, key);
-        if global == Some("quit") && !self.enhanced && self.select.is_some() {
+        if global == Some("quit") && !self.enhanced && self.has_selection() {
             // This terminal may send Ctrl+Shift+C as Ctrl+C, so copying wins while something is selected.
             return self.act("copy-selection", "").await;
         }
@@ -784,7 +753,7 @@ impl App {
                 self.hint_closed = true;
                 return Ok(());
             }
-            if self.select.is_some() {
+            if self.has_selection() {
                 self.clear_selection();
                 return Ok(());
             }
@@ -920,8 +889,15 @@ impl App {
                 self.chips.pop();
             }
             KeyCode::Up | KeyCode::Down => {
-                if !self.input.vertical(self.input_width, k.code == KeyCode::Down) && k.code == KeyCode::Up {
-                    self.focus = Focus::Transcript;
+                let down = k.code == KeyCode::Down;
+                let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+                if !self.input.vertical(self.input_width, down, shift) {
+                    if shift {
+                        self.input.anchor.get_or_insert(self.input.cursor);
+                        self.input.cursor = if down { self.input.text.len() } else { 0 };
+                    } else if !down {
+                        self.focus = Focus::Transcript;
+                    }
                 }
             }
             KeyCode::PageUp | KeyCode::PageDown => self.scroll_by(if k.code == KeyCode::PageUp { -10 } else { 10 }),
@@ -1089,7 +1065,7 @@ impl App {
                     let down = matches!(code, KeyCode::Down | KeyCode::PageDown);
                     let rows = if matches!(code, KeyCode::PageUp | KeyCode::PageDown) { 15 } else { 1 };
                     (0..rows).for_each(|_| {
-                        w.input.vertical(w.width, down);
+                        w.input.vertical(w.width, down, k.modifiers.contains(KeyModifiers::SHIFT));
                     });
                 }
                 _ => drop(edit(&mut w.input, k)),
@@ -1292,8 +1268,7 @@ impl App {
 
     /// The selected text as it was written: wrapped lines joined again, rails and frames left out.
     fn selected_text(&self) -> Option<String> {
-        let ((r0, c0), (r1, c1)) = self.selection_range()?;
-        Some(text_between(&self.rows, (r0, c0), (r1, c1)))
+        self.input.selected().map(str::to_string).or_else(|| self.selection_range().map(|(a, b)| text_between(&self.rows, a, b)))
     }
 
     /// Open or close the section at a row. The cursor ends up on its header.
@@ -1320,332 +1295,6 @@ impl App {
         true
     }
 
-    // Actions
-
-    async fn act(&mut self, name: &str, arg: &str) -> Result<()> {
-        let previous = std::mem::replace(&mut self.last_key, (ACTIONS.iter().find(|a| a.name == name).map(|a| a.name), Instant::now()));
-        let twice = previous.0 == Some(name) && previous.1.elapsed() < Duration::from_millis(1500);
-        let id = self.session_id();
-        let number = self.number.take();
-        let half = (self.areas.transcript.height / 2) as usize;
-        match name {
-            "quit" => self.quit = true,
-            "detach" => (self.quit, self.detach) = (true, true),
-            "stop" => {
-                if self.busy() {
-                    self.send("cancel", json!({"session": id}), "");
-                    self.say("Stopping");
-                } else {
-                    self.say("Nothing is running");
-                }
-            }
-            "mode" => {
-                let next = match (arg, self.mode) {
-                    ("", Mode::Default) => Mode::Plan,
-                    ("", Mode::Plan) if self.yeeted => Mode::Yeet,
-                    ("", _) => Mode::Default,
-                    (name, _) => serde_json::from_value(json!(name)).map_err(|_| anyhow::anyhow!("use /mode default, /mode plan or /mode yeet"))?,
-                };
-                self.set_mode(next);
-            }
-            "plan" | "yeet" => {
-                self.set_mode(if name == "plan" { Mode::Plan } else { Mode::Yeet });
-                if !arg.is_empty() {
-                    Box::pin(self.submit_text(arg)).await?;
-                }
-            }
-            "go" => {
-                self.set_mode(if arg == "yeet" { Mode::Yeet } else { Mode::Default });
-                Box::pin(self.submit_text("Go ahead and carry out the plan.")).await?;
-            }
-            "cd" => {
-                let dir = expand(if arg.is_empty() { "~" } else { arg.trim_matches(['"', '\'']) }).canonicalize().with_context(|| format!("there is no folder {arg}"))?;
-                std::env::set_current_dir(&dir).with_context(|| format!("cannot work in {}", dir.display()))?;
-                (self.cwd_open, self.cwd) = (opens(&self.cfg, &dir), dir);
-                let shown = view::tilde(&self.cwd.display().to_string());
-                self.say(if self.cwd_open || self.mode == Mode::Yeet {
-                    format!("Working in {shown}")
-                } else {
-                    format!("Working in {shown}, which is too wide to open by itself. The model asks for folders inside it")
-                });
-            }
-            "allow" if arg.is_empty() => self.say("Add a folder: /allow ~/Projects/thing, or with always at the end"),
-            "allow" => {
-                let (path, always) = arg.strip_suffix(" always").map_or((arg, false), |p| (p.trim(), true));
-                let dir = expand(path.trim_matches(['"', '\''])).canonicalize().with_context(|| format!("there is no folder {path}"))?;
-                let shown = view::tilde(&dir.display().to_string());
-                if always {
-                    let mut roots = self.cfg.tools.roots.clone();
-                    if !roots.contains(&shown) {
-                        roots.push(shown.clone());
-                    }
-                    Config::set(&self.paths, "config.toml", &["tools", "roots"], toml::Value::Array(roots.into_iter().map(Into::into).collect()))?;
-                    self.reload_config()?;
-                    self.say(format!("{shown} is open to every chat from the next message"));
-                } else {
-                    let id = self.ensure_session().await?;
-                    self.send("folder.open", json!({"session": id, "path": dir}), &format!("{shown} is open to this chat"));
-                }
-            }
-            "profiles" | "prompt" => {
-                let current = self.profile_name();
-                profiles::open(self, (name == "prompt").then_some(current.as_str()));
-            }
-            "copy-selection" => match self.selected_text() {
-                Some(text) => {
-                    self.clear_selection();
-                    self.copy(text, "selection");
-                }
-                None => self.say("Drag over text to select it first"),
-            },
-            "panic-lock" if !twice => self.say("Press Ctrl+L again to lock"),
-            "panic-lock" | "lock" => {
-                self.lock_screen(false);
-                self.send("lock", json!({}), "");
-            }
-            "help" => self.overlay = Overlay::Text { title: "Keys".into(), text: view::help(self), scroll: 0 },
-            "palette" => {
-                let mut items: Vec<Item> = Vec::new();
-                for a in ACTIONS.iter().filter(|a| a.name != "palette" && a.scope != Scope::Sidebar) {
-                    if ["up", "down", "top", "bottom", "page-up", "page-down"].contains(&a.name) || items.iter().any(|i| i.value == a.name) {
-                        continue;
-                    }
-                    let key = self.keymap.key_for(a.scope, a.name);
-                    items.push(Item { label: format!("{}  {}", a.name, a.about), detail: key, value: a.name.into() });
-                }
-                self.pick("Commands", "palette", items);
-            }
-            "new" => {
-                self.save_draft().await;
-                self.view = None;
-                self.input.take();
-                self.chips.clear();
-                self.editing = None;
-                (self.focus, self.follow) = (Focus::Input, true);
-                self.profile = self.cfg.session.default_profile.clone();
-                self.forget_live();
-                self.ctx = Config::profile(&self.paths, &self.profile)?.ctx;
-            }
-            "sidebar" => {
-                self.sidebar = !self.sidebar;
-                if !self.sidebar && self.focus == Focus::Sidebar {
-                    self.focus = Focus::Input;
-                }
-            }
-            "search" => self.pick("Search every chat", "search", vec![]),
-            "editor" => self.open_editor = Some(Outside::Message),
-            "attach" if arg.is_empty() => {
-                self.pick("Attach a file", "file", vec![]);
-                let done = self.done.clone();
-                tokio::task::spawn_blocking(move || {
-                    let _ = done.send(Done::Files(files_below(Path::new("."), 20_000)));
-                });
-            }
-            "attach" => {
-                // The last word may be a page range or "full", unless the whole text is a file name.
-                let whole = expand(arg.trim_matches(['"', '\'']));
-                match arg.rsplit_once(' ') {
-                    Some((path, extra)) if !whole.exists() => self.attach(&expand(path.trim_matches(['"', '\''])), extra).await?,
-                    _ => self.attach(&whole, "").await?,
-                }
-            }
-            "paste" => match tokio::task::spawn_blocking(clipboard::read).await? {
-                Clip::Image(data) => {
-                    let id = self.ensure_session().await?;
-                    self.attach_call("clipboard image".into(), String::new(), json!({"session": id, "name": "clipboard.png", "data": B64.encode(data)}));
-                }
-                Clip::Text(text) => self.paste(text).await?,
-                Clip::Empty => self.say("The clipboard is empty"),
-            },
-            "screenshot" => {
-                let data = tokio::task::spawn_blocking(clipboard::screenshot).await??;
-                let id = self.ensure_session().await?;
-                self.attach_call("screenshot".into(), String::new(), json!({"session": id, "name": "screenshot.png", "data": B64.encode(data)}));
-            }
-            "model" if arg.is_empty() => {
-                let now = self.profile_name();
-                let items = Config::profile_names(&self.paths)
-                    .into_iter()
-                    .map(|n| {
-                        let detail = Config::profile(&self.paths, &n).map_or_else(|e| format!("{e:#}"), |p| format!("{:?}, {}", p.engine, view::tokens(p.ctx)));
-                        Item { label: if n == now { format!("{n}  (current)") } else { n.clone() }, detail, value: n }
-                    })
-                    .collect();
-                self.pick("Model profile", "model", items);
-            }
-            "model" => {
-                self.ctx = Config::profile(&self.paths, arg)?.ctx;
-                self.profile = arg.into();
-                if id.is_some() {
-                    self.send("session.update", json!({"session": id, "profile": arg}), &format!("{arg} answers from the next message"));
-                }
-            }
-            "think" => {
-                let id = self.ensure_session().await?;
-                let next = match (arg, self.view.as_ref().map(|v| v.session.think.as_str())) {
-                    ("", Some("high")) => "low",
-                    ("", Some("low")) => "off",
-                    ("", _) => "high",
-                    (arg, _) => arg,
-                };
-                self.send("session.update", json!({"session": id, "think": next}), &format!("Thinking: {next}"));
-            }
-            "compact" if arg.is_empty() => self.send("compact", json!({"session": id.context("no chat is open")?}), ""),
-            "compact" => {
-                let on = arg == "on";
-                let text = if on { "This chat compacts by itself" } else { "Only /compact shortens this chat now" };
-                self.send("session.update", json!({"session": id.context("no chat is open")?, "auto_compact": on}), text);
-            }
-            "summary" => {
-                let found = self.view.as_ref().and_then(|v| v.compactions.iter().rev().find(|c| c.kind == "summary"));
-                let text = found.map_or("Nothing has been summarised in this chat.".to_string(), |c| c.summary.clone());
-                self.overlay = Overlay::Text { title: "Summary of older turns".into(), text, scroll: 0 };
-            }
-            "tools" => {
-                let list = self.client.call("tools", json!({"scope": self.reach()})).await?;
-                let row = |t: &Value| format!("{:<16} {:<6} {}\n", t["name"].as_str().unwrap_or(""), t["permission"].as_str().unwrap_or(""), t["about"].as_str().unwrap_or(""));
-                let text = list.as_array().into_iter().flatten().map(row).collect();
-                self.overlay = Overlay::Text { title: format!("Tools in {} mode", format!("{:?}", self.mode).to_lowercase()), text, scroll: 0 };
-            }
-            "export" | "import" if arg.is_empty() => self.say(format!("Add a file name: /{name} ~/chat.age")),
-            "export" => {
-                id.context("no chat is open")?;
-                let path = std::path::absolute(expand(arg))?.display().to_string();
-                if path.ends_with(".md") || path.ends_with(".json") {
-                    self.prompt("Write a readable file?", "Anyone who gets it can read it. Type yes to continue.", "export-plain", &path, "", false);
-                } else {
-                    self.prompt("Passphrase for the export", "You need it to import the file again.", "export", &path, "", true);
-                }
-            }
-            "import" => {
-                let path = std::path::absolute(expand(arg))?.display().to_string();
-                self.prompt("Passphrase of the file", "Leave it empty for a readable export.", "import", &path, "", true);
-            }
-            "theme" if arg.is_empty() => {
-                let items = theme::names(&self.paths).into_iter().map(|n| Item { label: n.clone(), detail: String::new(), value: n }).collect();
-                self.pick("Theme", "theme", items);
-            }
-            "theme" => self.picked("theme", arg.into()).await?,
-            "rename" => {
-                let title = self.view.as_ref().context("no chat is open")?.session.title.clone();
-                if arg.is_empty() {
-                    self.prompt("Rename this chat", "Enter saves, Esc cancels", "rename", "", &title, false);
-                } else {
-                    self.answered("rename", "", arg.into()).await?;
-                }
-            }
-            "tag" => {
-                let tags: Vec<&str> = arg.split_whitespace().map(|t| t.trim_start_matches('#')).collect();
-                self.send("session.update", json!({"session": id.context("no chat is open")?, "tags": tags}), "Tags saved; filter the list by tag with /");
-            }
-            "star" | "archive" => {
-                let s = &self.view.as_ref().context("no chat is open")?.session;
-                let params = if name == "star" { json!({"session": s.id, "pinned": !s.pinned}) } else { json!({"session": s.id, "archived": !s.archived}) };
-                self.send("session.update", params, "");
-            }
-            "delete" => {
-                id.context("no chat is open")?;
-                self.prompt("Delete this chat and its files?", "This cannot be undone. Type delete to confirm.", "delete", "", "", false);
-            }
-            "tree" => {
-                let all: Vec<Message> = self.client.get("session.tree", json!({"session": id.context("no chat is open")?})).await?;
-                let current: HashSet<String> = self.view.iter().flat_map(|v| v.messages.iter().map(|m| m.id.clone())).collect();
-                self.pick("Branches", "tree", tree_items(&all, &current));
-            }
-            "unload" => self.send("engine.stop", json!({}), "Engine stopped"),
-            "down" => self.move_cursor(self.cursor + 1),
-            "up" => self.move_cursor(self.cursor.saturating_sub(1)),
-            "page-down" => self.move_cursor(self.cursor + half),
-            "page-up" => self.move_cursor(self.cursor.saturating_sub(half)),
-            "top" if twice => self.move_cursor(0),
-            "top" => {}
-            "bottom" => self.move_cursor(usize::MAX),
-            "next-message" | "previous-message" => {
-                let at = self.rows.message_at(self.cursor).unwrap_or(0);
-                let to = if name == "next-message" { at + 1 } else { at.saturating_sub(1) };
-                if let Some(row) = self.rows.start_of(to) {
-                    self.move_cursor(row);
-                }
-            }
-            "select" => self.select = if self.select.is_some() { None } else { self.column = 0; Some((self.cursor, 0)) },
-            "copy" | "copy-plain" => {
-                if let Some(text) = self.selected_text() {
-                    self.clear_selection();
-                    self.copy(text, "selection");
-                    return Ok(());
-                }
-                let at = self.rows.message_at(self.cursor);
-                let codes = self.rows.blocks.iter().find(|b| b.message == at && at.is_some()).map(|b| b.doc.codes.clone()).unwrap_or_default();
-                if let Some(n) = number {
-                    if name == "copy-plain" {
-                        self.copy(codes.join("\n\n"), "all code");
-                    } else {
-                        let code = codes.get(n - 1).with_context(|| format!("this message has {} code blocks", codes.len()))?.clone();
-                        self.copy(code, &format!("block {n}"));
-                    }
-                } else if let Some(text) = self.selected().map(Message::text) {
-                    let plain = || {
-                        let mut rows = view::Rows::default();
-                        rows.add(Rc::new(view::Block_ { doc: markdown::render(&text, 10_000, &self.theme, false), message: None }));
-                        text_between(&rows, (0, 0), (rows.total.saturating_sub(1), usize::MAX - 1))
-                    };
-                    let text = if name == "copy-plain" { plain() } else { text };
-                    self.copy(text, "message");
-                }
-            }
-            "thinking" => {
-                self.show_thinking = !self.show_thinking;
-                self.folds.remove("live");
-                for m in self.view.iter().flat_map(|v| &v.messages) {
-                    for (i, _) in m.parts.iter().enumerate().filter(|(_, p)| matches!(p, Part::Reasoning { .. })) {
-                        self.folds.remove(&format!("{}/{i}", m.id));
-                    }
-                }
-                self.say(if self.show_thinking { "Thinking stays open" } else { "Thinking is folded; the newest lines show while it thinks" });
-            }
-            "expand" => {
-                if !self.toggle(self.cursor) {
-                    self.say("There is nothing to open in this message");
-                }
-            }
-            "edit" => {
-                let m = self.selected().filter(|m| m.role == Role::User).context("only your own messages can be edited")?.clone();
-                // Attachments carry over as one chip that can be removed.
-                let typed = matches!(m.parts.last(), Some(Part::Text { .. }));
-                let kept: Vec<Part> = m.parts[..m.parts.len() - usize::from(typed)].to_vec();
-                self.input.set(if let Some(Part::Text { text }) = m.parts.last() { text.clone() } else { String::new() });
-                self.chips.clear();
-                if !kept.is_empty() {
-                    self.chips.push(Chip { label: "its attachments".into(), tokens: crate::media::parts_tokens(&kept), parts: kept });
-                }
-                (self.editing, self.focus) = (Some(m.id), Focus::Input);
-            }
-            "regenerate" => {
-                let m = self.selected().context("select a reply first")?.id.clone();
-                self.send("regenerate", json!({"session": id, "message": m, "scope": self.reach()}), "");
-            }
-            "previous-branch" | "next-branch" => {
-                let at = self.rows.message_at(self.cursor).context("select a message first")?;
-                let v = self.view.as_ref().context("no chat is open")?;
-                let m = v.messages[..=at].iter().rev().find(|m| v.siblings.contains_key(&m.id)).context("there is only one version here")?.id.clone();
-                let step = if name == "next-branch" { 1 } else { -1 };
-                self.send("session.sibling", json!({"session": id, "message": m, "step": step}), "");
-            }
-            "branch" => {
-                let m = self.selected().context("select a message first")?.id.clone();
-                self.send("session.branch", json!({"session": id, "message": m}), "The next message starts a new branch here");
-                self.focus = Focus::Input;
-            }
-            "pin" => {
-                let (m, pinned) = self.selected().map(|m| (m.id.clone(), m.pinned)).context("select a message first")?;
-                self.client.call("message.pin", json!({"message": m, "pinned": !pinned})).await?;
-                let _ = self.done.send(Done::Reload);
-            }
-            _ => self.fail(format!("there is no command /{name}")),
-        }
-        Ok(())
-    }
-
     /// The place in the transcript under the mouse.
     fn spot(&self, column: u16, row: u16) -> (usize, usize) {
         let area = self.areas.transcript;
@@ -1666,6 +1315,19 @@ impl App {
         (self.cursor, self.column) = self.spot(x, y);
     }
 
+    fn input_spot(&self, column: u16, row: u16) -> usize {
+        let area = self.areas.input_field;
+        let r = if row < area.y {
+            self.input_scroll.saturating_sub(1)
+        } else if row >= area.bottom() {
+            self.input_scroll + area.height as usize
+        } else {
+            self.input_scroll + (row - area.y) as usize
+        };
+        let c = column.saturating_sub(area.x) as usize;
+        self.input.offset_at(self.input_width, r, c)
+    }
+
     async fn on_mouse(&mut self, m: event::MouseEvent) -> Result<()> {
         if self.gate.is_some() || !matches!(self.overlay, Overlay::None) {
             return Ok(());
@@ -1684,6 +1346,8 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.areas.sidebar.contains(at) {
+                    self.input.clear_selection();
+                    self.input_drag = false;
                     self.focus = Focus::Sidebar;
                     if let Some(Some(i)) = self.areas.side_rows.get((m.row - self.areas.sidebar.y) as usize).copied() {
                         self.side_index = i;
@@ -1691,9 +1355,33 @@ impl App {
                             self.open(&id, None).await?;
                         }
                     }
-                } else if self.areas.input.contains(at) {
+                } else if self.approval().is_none() && self.areas.input.contains(at) {
                     self.focus = Focus::Input;
+                    self.select = None;
+                    self.drag = None;
+                    if self.areas.input_field.contains(at) && !self.input.text.is_empty() {
+                        let again = self.click.1 == (m.column, m.row) && self.click.2.elapsed() < Duration::from_millis(400);
+                        self.click = (if again { self.click.0 % 3 + 1 } else { 1 }, (m.column, m.row), Instant::now());
+                        let pos = self.input_spot(m.column, m.row);
+                        match self.click.0 {
+                            2 => match self.input.word_range(pos) {
+                                Some((a, b)) => (self.input.anchor, self.input.cursor) = (Some(a), b),
+                                None => (self.input.anchor, self.input.cursor) = (Some(pos), pos),
+                            },
+                            3 => {
+                                let (a, b) = self.input.line_range(pos);
+                                (self.input.anchor, self.input.cursor) = (Some(a), b);
+                            }
+                            _ => (self.input.anchor, self.input.cursor) = (Some(pos), pos),
+                        }
+                        self.input_drag = true;
+                    } else {
+                        self.input.clear_selection();
+                        self.input_drag = false;
+                    }
                 } else if area.contains(at) && self.rows.total > 0 {
+                    self.input.clear_selection();
+                    self.input_drag = false;
                     let again = self.click.1 == (m.column, m.row) && self.click.2.elapsed() < Duration::from_millis(400);
                     self.click = (if again { self.click.0 % 3 + 1 } else { 1 }, (m.column, m.row), Instant::now());
                     self.select = None;
@@ -1712,7 +1400,9 @@ impl App {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some(d) = &mut self.drag {
+                if self.input_drag {
+                    self.input.cursor = self.input_spot(m.column, m.row);
+                } else if let Some(d) = &mut self.drag {
                     d.mouse = (m.column, m.row);
                     d.edge = if m.row < area.y { -1 } else { isize::from(m.row >= area.bottom()) };
                     d.moved = true;
@@ -1720,6 +1410,17 @@ impl App {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if self.input_drag {
+                    self.input_drag = false;
+                    if let Some(text) = self.input.selected().map(str::to_string) {
+                        if self.cfg.ui.copy_on_select {
+                            self.copy(text, "selection");
+                        }
+                    } else {
+                        self.input.clear_selection();
+                    }
+                    return Ok(());
+                }
                 let Some(d) = self.drag.take() else { return Ok(()) };
                 if d.moved {
                     if self.cfg.ui.copy_on_select
@@ -1766,7 +1467,7 @@ impl App {
 
     /// True while something on screen moves by itself.
     fn moving(&self) -> bool {
-        !self.effects.is_empty() || !self.busy_sessions.is_empty() || self.gate.as_ref().is_some_and(|g| g.working)
+        !self.busy_sessions.is_empty() || self.gate.as_ref().is_some_and(|g| g.working)
     }
 
     /// True while something on screen needs smooth frames.
@@ -1781,125 +1482,32 @@ fn opens(cfg: &Config, dir: &Path) -> bool {
     crate::tools::scoped(cfg, &reach, &[]).tools.roots.first().is_some_and(|r| Path::new(r) == dir.canonicalize().unwrap_or_default())
 }
 
-fn text_between(rows: &view::Rows, (r0, c0): (usize, usize), (r1, c1): (usize, usize)) -> String {
-    use unicode_width::UnicodeWidthChar;
-    let mut out = String::new();
-    let mut first = true;
-    for r in r0..=r1 {
-        let Some(row) = rows.row(r) else { break };
-        if row.skip == markdown::DRAWN {
-            continue;
-        }
-        let from = if r == r0 { c0 } else { 0 }.max(row.skip as usize);
-        let to = if r == r1 { c1 } else { usize::MAX };
-        if !first && !row.soft {
-            out.truncate(out.trim_end_matches(' ').len());
-            out.push('\n');
-        }
-        first = false;
-        let mut at = 0;
-        out.extend(row.line.spans.iter().flat_map(|s| s.content.chars()).filter(|c| {
-            let here = at;
-            at += c.width().unwrap_or(0);
-            here >= from && here <= to
-        }));
-    }
-    out.trim_end().to_string()
-}
-
-type Range = ((usize, usize), (usize, usize));
-
-/// The word, path or address under the mouse.
-fn word_at(rows: &view::Rows, (row, column): (usize, usize)) -> Option<Range> {
-    use unicode_width::UnicodeWidthChar;
-    let r = rows.row(row).filter(|r| r.skip != markdown::DRAWN)?;
-    let mut at = 0;
-    let cells: Vec<(usize, char)> = r.line.spans.iter().flat_map(|s| s.content.chars()).map(|c| { let here = at; at += c.width().unwrap_or(0); (here, c) }).collect();
-    let hit = cells.iter().rposition(|c| c.0 <= column)?;
-    let inside = |i: usize| cells[i].0 >= r.skip as usize && (cells[i].1.is_alphanumeric() || "_-./~:@".contains(cells[i].1));
-    if column >= at || !inside(hit) {
-        return None;
-    }
-    let from = (0..=hit).rev().take_while(|i| inside(*i)).last()?;
-    let to = (hit..cells.len()).take_while(|i| inside(*i)).last()?;
-    Some(((row, cells[from].0), (row, cells[to].0)))
-}
-
-/// The whole line at a row, including the rows it was wrapped onto.
-fn line_at(rows: &view::Rows, row: usize) -> Range {
-    let soft = |r: usize| rows.row(r).is_some_and(|r| r.soft);
-    let from = (0..=row).rev().find(|r| !soft(*r)).unwrap_or(row);
-    let to = (row + 1..rows.total).take_while(|r| soft(*r)).last().unwrap_or(row);
-    ((from, 0), (to, rows.row(to).map_or(0, |r| r.line.width())))
-}
-
 /// Apply a key to a text field. False if the key means nothing here.
 fn edit(e: &mut Editor, k: KeyEvent) -> bool {
-    let (ctrl, alt) = (k.modifiers.contains(KeyModifiers::CONTROL), k.modifiers.contains(KeyModifiers::ALT));
+    let (ctrl, alt, shift) = (
+        k.modifiers.contains(KeyModifiers::CONTROL),
+        k.modifiers.contains(KeyModifiers::ALT),
+        k.modifiers.contains(KeyModifiers::SHIFT),
+    );
     match k.code {
-        KeyCode::Char('a') if ctrl => e.home(),
+        KeyCode::Char('a') if ctrl => e.home(false),
         KeyCode::Char('w') if ctrl => e.delete_word(),
         KeyCode::Char('u') if ctrl => e.delete_to_start(),
-        KeyCode::Char('b') if alt => e.word_left(),
-        KeyCode::Char('f') if alt => e.word_right(),
+        KeyCode::Char('b') if alt => e.word_left(shift),
+        KeyCode::Char('f') if alt => e.word_right(shift),
         KeyCode::Char(c) if !ctrl && !alt => e.insert(c.encode_utf8(&mut [0; 4])),
-        KeyCode::Left if ctrl => e.word_left(),
-        KeyCode::Right if ctrl => e.word_right(),
-        KeyCode::Left => e.left(),
-        KeyCode::Right => e.right(),
-        KeyCode::Home => e.home(),
-        KeyCode::End => e.end(),
+        KeyCode::Left if ctrl => e.word_left(shift),
+        KeyCode::Right if ctrl => e.word_right(shift),
+        KeyCode::Left => e.left(shift),
+        KeyCode::Right => e.right(shift),
+        KeyCode::Home => e.home(shift),
+        KeyCode::End => e.end(shift),
         KeyCode::Backspace if ctrl || alt => e.delete_word(),
         KeyCode::Backspace => e.backspace(),
         KeyCode::Delete => e.delete(),
         _ => return false,
     }
     true
-}
-
-fn files_below(root: &Path, limit: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
-    while let Some(dir) = queue.pop_front() {
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let Ok(kind) = e.file_type() else { continue };
-            if name.starts_with('.') || ["node_modules", "target", "__pycache__"].contains(&name.as_str()) {
-                continue;
-            }
-            if kind.is_dir() {
-                queue.push_back(e.path());
-            } else if out.len() < limit {
-                out.push(e.path().strip_prefix(root).unwrap_or(&e.path()).display().to_string());
-            } else {
-                return out;
-            }
-        }
-    }
-    out
-}
-
-/// User and assistant messages as an indented list. Only forks add a level.
-fn tree_items(all: &[Message], current: &HashSet<String>) -> Vec<Item> {
-    let mut children: HashMap<Option<&str>, Vec<&Message>> = HashMap::new();
-    for m in all {
-        children.entry(m.parent.as_deref()).or_default().push(m);
-    }
-    let mut out = Vec::new();
-    let mut stack: Vec<(&Message, usize)> = children.get(&None).into_iter().flatten().rev().map(|m| (*m, 0)).collect();
-    while let Some((m, depth)) = stack.pop() {
-        if m.role != Role::Tool {
-            let text = m.text().lines().next().unwrap_or("").to_string();
-            let text = if text.is_empty() { "(tool calls)".into() } else { text };
-            let mark = if current.contains(&m.id) { "●" } else { "○" };
-            let who = if m.role == Role::User { "you" } else { "lostra" };
-            out.push(Item { label: format!("{}{mark} {}", "  ".repeat(depth), view::clip_width(&text, 70)), detail: who.into(), value: m.id.clone() });
-        }
-        let next = children.get(&Some(m.id.as_str())).map_or(&[][..], Vec::as_slice);
-        let deeper = depth + usize::from(next.len() > 1);
-        stack.extend(next.iter().rev().map(|c| (*c, deeper)));
-    }
-    out
 }
 
 /// Run $EDITOR on some text. The file lives on tmpfs and is removed afterwards.
@@ -1961,12 +1569,10 @@ pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiv
     let mut screen = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
     let mut keys = EventStream::new();
     app.refresh().await?;
-    let mut last = Instant::now();
     let mut polled = Instant::now() - Duration::from_secs(60);
     let mut slow = 0;
     while !app.quit {
-        let step = last.elapsed();
-        last = Instant::now();
+        let last = Instant::now();
         let phase = view::phase(&app).0;
         if std::mem::discriminant(&phase) != std::mem::discriminant(&app.phase) {
             app.phase_since = Instant::now();
@@ -1982,16 +1588,7 @@ pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiv
         }
         app.frame = (app.born.elapsed().as_millis() / 110) as usize;
         let _ = execute!(std::io::stdout(), terminal::BeginSynchronizedUpdate);
-        screen.draw(|f| {
-            view::draw(f, &mut app);
-            let area = app.areas.transcript;
-            let mut effects = std::mem::take(&mut app.effects);
-            effects.retain_mut(|e| {
-                e.process(step.min(Duration::from_millis(50)).into(), f.buffer_mut(), area);
-                !e.done()
-            });
-            app.effects = effects;
-        })?;
+        screen.draw(|f| view::draw(f, &mut app))?;
         let _ = execute!(std::io::stdout(), terminal::EndSynchronizedUpdate);
         // Over a slow connection, motion only adds lag.
         slow = if last.elapsed() > Duration::from_millis(80) { slow + 1 } else { 0 };
@@ -1999,7 +1596,7 @@ pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiv
             app.reduced = true;
         }
         app.load_images();
-        if polled.elapsed() > Duration::from_secs(5) {
+        if app.gate.is_none() && polled.elapsed() > Duration::from_secs(5) {
             polled = Instant::now();
             let done = app.done.clone();
             tokio::spawn(async move {
@@ -2007,7 +1604,6 @@ pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiv
             });
         }
         let wait = Duration::from_millis(match () {
-            _ if !app.effects.is_empty() => 16,
             _ if app.gliding() && !app.reduced => 33,
             _ if app.moving() && !app.reduced => 110,
             _ => 1000,
@@ -2027,7 +1623,7 @@ pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiv
                 while let Ok(event) = events.try_recv() {
                     result = result.and(app.on_event(event).await);
                 }
-                if app.effects.is_empty() && app.busy() {
+                if app.busy() {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
                 result
@@ -2094,41 +1690,8 @@ pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiv
 mod tests {
     use super::*;
 
-    #[test]
-    fn pasted_paths_and_fuzzy_search() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("my file.png");
-        std::fs::write(&file, "").unwrap();
-        let raw = file.display().to_string();
-        for text in [raw.clone(), format!("'{raw}'"), raw.replace(' ', "\\ "), format!("file://{}", raw.replace(' ', "%20"))] {
-            assert_eq!(pasted_path(&text), Some(file.clone()), "{text}");
-        }
-        assert_eq!(pasted_path("/no/such/file"), None);
-        assert_eq!(pasted_path("hello"), None);
-        let items: Vec<Item> = ["src/main.rs", "README.md"].map(|l| Item { label: l.into(), detail: String::new(), value: l.into() }).into();
-        assert_eq!(fuzzy("mnrs", &items), [0]);
-        assert_eq!(fuzzy("", &items), [0, 1]);
-    }
-
     fn dusk() -> Theme {
         theme::load(&crate::config::test_paths(tempfile::tempdir().unwrap().path()), "lostra-dusk").unwrap()
-    }
-
-    #[test]
-    fn selected_text_is_what_was_written() {
-        let text = "One paragraph that is long enough to wrap over more than one row.\n\n- an item that also has to wrap somewhere\n\n```sh\necho 'a long command that wraps too' --flag\n  indented\n```\n\nlast";
-        let mut rows = view::Rows::default();
-        rows.add(Rc::new(view::Block_ { doc: markdown::render(text, 24, &dusk(), false), message: None }));
-        let all = text_between(&rows, (0, 0), (rows.total - 1, 500));
-        for want in ["One paragraph that is long enough to wrap over more than one row.", "an item that also has to wrap somewhere", "echo 'a long command that wraps too' --flag\n  indented"] {
-            assert!(all.contains(want), "{want:?} missing in {all:?}");
-        }
-        assert!(!all.contains(['│', '╭', '╰']) && all.ends_with("\n\nlast"), "{all:?}");
-
-        assert_eq!(word_at(&rows, (0, 5)).map(|(a, b)| text_between(&rows, a, b)).as_deref(), Some("paragraph"));
-        assert_eq!(word_at(&rows, (0, 3)), None, "between words");
-        let (from, to) = line_at(&rows, 1);
-        assert_eq!(text_between(&rows, from, to), "One paragraph that is long enough to wrap over more than one row.");
     }
 
     #[test]
@@ -2164,16 +1727,5 @@ mod tests {
         use markdown::Fill::{Body, Head};
         let want = [("▾ Thought for 3s", Some(Head)), ("  hm", Some(Body)), ("", None), ("Answer", None), ("╭ 1 text  ⧉ copy", Some(Body)), ("│ code", Some(Body)), ("╰", Some(Body)), ("", None)];
         assert_eq!(seen, want.map(|(s, f)| (s.to_string(), f)));
-    }
-
-    #[test]
-    fn tree_indents_only_at_forks() {
-        let m = |p: Option<&Message>, role, t: &str| Message::new("s", p.map(|m| m.id.clone()), role, vec![Part::Text { text: t.into() }]);
-        let q = m(None, Role::User, "q");
-        let a = m(Some(&q), Role::Assistant, "a");
-        let b = m(Some(&q), Role::Assistant, "b");
-        let q2 = m(Some(&a), Role::User, "q2");
-        let labels: Vec<String> = tree_items(&[q, a, b, q2], &HashSet::new()).into_iter().map(|i| i.label).collect();
-        assert_eq!(labels, ["○ q", "  ○ a", "  ○ q2", "  ○ b"]);
     }
 }
