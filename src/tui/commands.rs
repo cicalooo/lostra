@@ -34,7 +34,7 @@ impl App {
             "mode" => {
                 let next = match (arg, self.mode) {
                     ("", Mode::Default) => Mode::Plan,
-                    ("", Mode::Plan) if self.yeeted => Mode::Yeet,
+                    ("", Mode::Plan) => Mode::Yeet,
                     ("", _) => Mode::Default,
                     (name, _) => serde_json::from_value(json!(name)).map_err(|_| anyhow::anyhow!("use /mode default, /mode plan or /mode yeet"))?,
                 };

@@ -199,17 +199,17 @@ impl App {
             "theme" => theme::names(&self.paths).into_iter().map(|n| (n, String::new())).collect(),
             "model" | "compare" => profiles(),
             "prompt" if rest.starts_with("use ") => presets().into_iter().map(|(n, a)| (format!("use {n}"), a)).collect(),
-            "prompt" if rest.starts_with("edit ") => fixed(&[("edit chat", "this chat override in $EDITOR"), ("edit profile", "profile prompt in $EDITOR"), ("edit shared", "shared prompt in $EDITOR"), ("edit rules", "RULES.md in $EDITOR")]),
+            "prompt" if rest.starts_with("edit ") => fixed(&[("edit chat", "this chat override in external editor"), ("edit profile", "profile prompt in external editor"), ("edit shared", "shared prompt in external editor"), ("edit rules", "RULES.md in external editor")]),
             "prompt" => fixed(&[
                 ("chat", "override the prompt for this chat only"),
                 ("profile", "edit this profile's prompt"),
                 ("shared", "edit the shared prompt"),
                 ("rules", "edit RULES.md"),
-                ("edit", "open directly in $EDITOR"),
+                ("edit", "open directly in external editor"),
                 ("use", "apply a saved template to this chat"),
                 ("clear", "clear this chat's prompt override"),
             ]),
-            "notes" => fixed(&[("edit", "open chat notes in $EDITOR"), ("clear", "empty chat notes")]),
+            "notes" => fixed(&[("edit", "open chat notes in external editor"), ("clear", "empty chat notes")]),
             "template" => {
                 let mut v = vec![("new".into(), "save a new template".into())];
                 v.extend(presets());

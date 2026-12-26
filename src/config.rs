@@ -98,6 +98,8 @@ pub struct Ui {
     pub copy_on_select: bool,
     #[serde(default)]
     pub bell: bool,
+    #[serde(default)]
+    pub editor: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

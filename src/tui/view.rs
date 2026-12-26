@@ -803,7 +803,7 @@ fn draw_empty(f: &mut Frame, area: Rect, app: &App) {
         row(clip_width(&cwd, 23), folder.into()),
         Line::default(),
         row("/".into(), "every command, explained as you type".into()),
-        row("Shift+Tab".into(), "plan first, then change things".into()),
+        row("Shift+Tab".into(), "switch between default, plan and yeet mode".into()),
         row("Ctrl+P".into(), "models, sampling and prompts".into()),
     ];
     if let State::Failed { error } = &app.engine {

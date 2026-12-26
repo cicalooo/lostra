@@ -1,5 +1,5 @@
 //! The profile editor: every setting of a model, with what it does. Changes are saved as they are made.
-use super::{App, Editor, Focus, Item, Overlay, Prompt, Write, view};
+use super::{App, Editor, Focus, Item, Overlay, Prompt, view};
 use crate::config::{Config, DEFAULT_CONFIG, EngineKind, Paths, expand, write_private};
 use crate::engine;
 use crate::model::{self, ModelInfo};
@@ -30,6 +30,7 @@ enum Kind {
     /// A list of words or folders.
     Words,
     Program,
+    Editor,
     Prompt,
     PromptFile,
 }
@@ -60,6 +61,7 @@ const SHARED: &[Field] = &[
     f("Engines", "Basalt", &["engines", "basalt"], Kind::Program, "Path of the program. Empty: the one in $PATH."),
     f("This window", "Copy on select", &["ui", "copy_on_select"], Kind::Switch, "Text you select with the mouse goes to the clipboard as soon as you let go."),
     f("This window", "Bell when waiting", &["ui", "bell"], Kind::Switch, "Rings the terminal bell when a reply finishes in another chat or asks for permission."),
+    f("This window", "Editor", &["ui", "editor"], Kind::Editor, "Program opened by Ctrl+E and /prompt edit. Empty picks your desktop text editor, or nano in a terminal."),
     f("This window", "Less motion", &["ui", "reduced_motion"], Kind::Switch, "Turns the animations off. Takes effect the next time you start Lostra."),
     f("This window", "Send with", &["ui", "send_key"], Kind::Choice(&[("enter", "Alt+Enter adds a line"), ("alt+enter", "Enter adds a line")]), "The key that sends a message."),
 ];
@@ -404,6 +406,10 @@ pub fn open(app: &mut App, prompt_of: Option<&str>) {
 }
 
 /// Read everything again from the settings files.
+pub fn reload(app: &mut App) {
+    load(app);
+}
+
 fn load(app: &mut App) {
     let Some(s) = &mut app.profiles else { return };
     s.names = Config::profile_names(&app.paths).into_iter().map(|n| (n.clone(), ready(&app.paths, &app.cfg, &n))).collect();
@@ -554,11 +560,6 @@ fn ask(app: &mut App, title: &str, hint: &str, value: String, about: Ask) {
     app.overlay = Overlay::Prompt(Prompt { title: title.into(), hint: hint.into(), kind: "profile", about: String::new(), secret: false, input });
 }
 
-/// The file behind the prompt that is being edited, if the prompt is a file.
-fn prompt_file(app: &App) -> Option<String> {
-    prompt_file_of(app.profiles.as_ref()?).map(str::to_string)
-}
-
 /// Enter: change the value in the way that suits it.
 fn enter(app: &mut App) -> Result<()> {
     let Some((f, now, engine)) = app.profiles.as_ref().and_then(|s| s.current().map(|f| (f, s.value(&f).map(show), engine_of(&s.values)))) else { return Ok(()) };
@@ -613,27 +614,33 @@ fn enter(app: &mut App) -> Result<()> {
             }
             app.pick("Prompt file", "profile", items);
         }
+        Kind::Editor => {
+            let mut items = vec![Item { label: "Automatic".into(), detail: "desktop editor, or nano in terminal".into(), value: CLEAR_FIELD.into() }];
+            for (cmd, about) in [
+                ("kate -b", "KDE Kate (wait for tab close)"),
+                ("kate --startanon", "KDE Kate (standalone window)"),
+                ("kwrite", "KDE KWrite"),
+                ("gnome-text-editor --standalone", "GNOME Text Editor"),
+                ("gedit --standalone", "gedit"),
+                ("code --wait", "VS Code"),
+                ("zed --wait", "Zed"),
+                ("nano", "nano in terminal"),
+                ("micro", "micro in terminal"),
+            ] {
+                let bin = cmd.split_whitespace().next().unwrap_or(cmd);
+                if super::has_bin(bin) {
+                    items.push(Item { label: cmd.into(), detail: about.into(), value: cmd.into() });
+                }
+            }
+            items.push(Item { label: "Type a command…".into(), detail: "custom editor command".into(), value: TYPE_A_PATH.into() });
+            app.pick("External editor", "profile", items);
+        }
         Kind::Prompt => {
-            let file = prompt_file(app);
-            let text = match &file {
-                Some(file) => std::fs::read_to_string(expand(file)).with_context(|| format!("cannot read {file}"))?,
-                None if raw.is_empty() => crate::context::shared_prompt(&app.cfg)?,
-                None => raw,
+            let target = match app.profiles.as_ref().and_then(State::name) {
+                Some(name) => super::WriteTarget::ProfileNamed(name.to_string()),
+                None => super::WriteTarget::Prompt(super::PromptScope::Shared),
             };
-            let mut input = Editor::default();
-            input.set(text.clone());
-            app.overlay = Overlay::Write(Write {
-                title: file.map_or("System prompt".into(), |f| format!("System prompt in {}", view::tilde(&f))),
-                hint: "Ctrl+S saves, Esc cancels, Ctrl+E opens your editor".into(),
-                input,
-                width: 80,
-                before: text,
-                warned: false,
-                kind: super::WriteTarget::ProfileField,
-                scroll: 0,
-                follow_cursor: true,
-                drag: false,
-            });
+            return app.open_write(target);
         }
         _ => {
             let hint = match f.kind {
@@ -991,10 +998,6 @@ pub fn answered(app: &mut App, text: String) -> Result<()> {
             ask(app, f.label, "A full path, file:// URL, or a name in one of your model folders.", raw, Ask::Typed);
             Ok(())
         }
-        Ask::Field if current.is_some_and(|f| f.kind == Kind::Prompt) => {
-            let f = current.context("no field selected")?;
-            save_prompt(app, &f, text)
-        }
         Ask::Field | Ask::Typed if current.is_some_and(|f| f.kind == Kind::Model) => attach_model(app, &text),
         Ask::Field | Ask::Typed => {
             let f = current.context("no field selected")?;
@@ -1035,21 +1038,6 @@ pub fn answered(app: &mut App, text: String) -> Result<()> {
             Ok(())
         }
     }
-}
-
-fn save_prompt(app: &mut App, f: &Field, text: String) -> Result<()> {
-    let text = text.trim_end().to_string();
-    if let Some(file) = prompt_file(app) {
-        std::fs::write(expand(&file), format!("{text}\n")).with_context(|| format!("cannot write {file}"))?;
-        app.say(format!("Saved to {}", view::tilde(&file)));
-        return Ok(());
-    }
-    // A profile that says the same as the shared prompt should go on following it.
-    let own = app.profiles.as_ref().is_some_and(|s| s.name().is_some());
-    let same = own && text == crate::context::shared_prompt(&app.cfg)?.trim_end();
-    set(app, f, (!text.is_empty() && !same).then_some(Value::String(text)))?;
-    app.say("The prompt applies from the next message");
-    Ok(())
 }
 
 fn create_from_file(app: &mut App, name: &str, path: &Path, info: &ModelInfo) -> Result<()> {
@@ -1168,6 +1156,13 @@ pub async fn on_key(app: &mut App, k: KeyEvent) -> Result<()> {
             if let Some(f) = s.current() {
                 return set(app, &f, None);
             }
+        }
+        (KeyCode::Char('e'), name) if s.form && s.current().is_some_and(|f| f.kind == Kind::Prompt) => {
+            let target = match name {
+                Some(n) => super::WriteTarget::ProfileNamed(n),
+                None => super::WriteTarget::Prompt(super::PromptScope::Shared),
+            };
+            app.open_editor = Some(super::Outside::Direct(target));
         }
         (KeyCode::Char('n'), _) => {
             s.ask = Ask::New;
@@ -1326,6 +1321,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
             (_, Some(v)) => show(v),
             (Kind::Switch, None) => "off".into(),
             (Kind::Model, None) => "Choose a file".into(),
+            (Kind::Editor, None) => format!("auto ({})", super::chosen_editor(&app.cfg).map_or_else(|| "none".into(), |e| e.cmd)),
             (Kind::Program, None) => EngineKind::ALL.into_iter().find(|k| Some(&k.name()) == f.key.last()).and_then(|k| engine::engine_binary(&app.cfg, k).ok()).map_or("not installed".into(), |p| format!("found: {}", p.display())),
             (Kind::Slide(..) | Kind::Steps(_), None) => "the engine decides".into(),
             _ => "none".into(),
@@ -1379,7 +1375,9 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
         view::draw_notice(frame, notice, app);
     }
     frame.render_widget(Block::new().style(Style::new().bg(t.surface)), keys);
-    let hints: &[(&str, &str)] = if s.form {
+    let hints: &[(&str, &str)] = if s.form && s.current().is_some_and(|f| f.kind == Kind::Prompt) {
+        &[("Enter", "edit inline"), ("e", "external editor"), ("Backspace", "default"), ("l", "see command"), ("u", "use"), ("Esc", "back")]
+    } else if s.form {
         &[("←→", "change"), ("Enter", "edit"), ("Backspace", "default"), ("l", "see command"), ("u", "use"), ("Esc", "back")]
     } else {
         &[("Enter", "open"), ("n", "new"), ("c", "copy"), ("d", "make default"), ("u", "use"), ("l", "see command"), ("x", "delete or reset"), ("Esc", "close")]

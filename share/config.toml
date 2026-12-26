@@ -6,6 +6,7 @@ send_key = "enter"            # "enter" or "alt+enter"; the other one adds a lin
 copy_on_select = true         # text selected with the mouse goes straight to the clipboard
 images = true                 # inline thumbnails (kitty, sixel or half-blocks)
 bell = true                   # ring the terminal bell on approvals or background replies
+editor = ""                   # external editor command; empty picks a desktop editor or nano
 
 [session]
 default_profile = "qwen4-dealign"

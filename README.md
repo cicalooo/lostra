@@ -68,7 +68,7 @@ personal and internal use only: do not serve it to other people. With 48 GB of R
 | --- | --- |
 | `Enter`, `Alt+Enter` | Send, new line |
 | `Esc` | Stop the reply |
-| `Shift+Tab` | Switch between default and plan mode |
+| `Shift+Tab` | Switch between default, plan and yeet mode |
 | `Ctrl+P` | Edit profiles: model files, context, sampling, prompts |
 | `Ctrl+V` or `Ctrl+Shift+V`, `Ctrl+O`, `/screenshot` | Attach an image, text or file (PDF and video too) |
 | Drag with the mouse | Select and copy text. Double-click takes a word, triple-click a line |
@@ -90,7 +90,7 @@ Closing the terminal unloads the model too. With several windows open, the last 
 | --- | --- | --- |
 | default | `lostra` | Use its open folders, and ask before it changes anything or reaches outside them |
 | plan | `lostra plan`, `Shift+Tab` | Read, search and run read-only commands. It ends with a plan; `/go` carries it out |
-| yeet | `lostra yeet`, `/yeet` | Do anything you can do, without a sandbox and without asking |
+| yeet | `lostra yeet`, `/yeet`, `Shift+Tab` | Do anything you can do, without a sandbox and without asking |
 
 The mode belongs to the window, so a new window is always in default mode. In plan mode an MCP tool always asks, because
 Lostra cannot know what it changes.

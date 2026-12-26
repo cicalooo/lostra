@@ -54,7 +54,7 @@ pub const ACTIONS: &[Action] = &[
     c("copy-selection", "ctrl+shift+c", "", "Copy the selected text", "Drag over text with the mouse to select it, or press v while reading."),
     c("screenshot", "", "", "Attach a screen region", "You draw the region. The picture is not saved to disk."),
     c("search", "ctrl+f", "", "Search every chat", "Finds words in messages and opens the chat there."),
-    c("editor", "ctrl+e", "", "Edit the message in $EDITOR", ""),
+    c("editor", "ctrl+e", "", "Edit the message in an external editor", ""),
     c("stop", "", "", "Stop the reply", "Esc does the same. What was written so far is kept."),
     c("compact", "", "[on|off]", "Summarise older turns to free context", "off leaves this chat alone until you run /compact yourself."),
     c("summary", "", "", "Show what the model remembers of older turns", ""),

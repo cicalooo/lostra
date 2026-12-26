@@ -114,9 +114,9 @@ impl PromptScope {
 #[derive(Clone, PartialEq, Eq)]
 enum WriteTarget {
     Prompt(PromptScope),
+    ProfileNamed(String),
     Notes,
     Template(String),
-    ProfileField,
 }
 
 /// A text of several lines, such as a system prompt or chat notes.
@@ -160,6 +160,7 @@ enum Done {
     Vram(Option<(u64, u64)>),
     Files(Vec<String>),
     PickedFile(Option<PathBuf>),
+    Edited { what: Outside, result: Result<String> },
     Said(Result<String>),
     Reload,
 }
@@ -176,13 +177,20 @@ struct Drag {
     mouse: (u16, u16),
 }
 
-/// What to open in $EDITOR.
+/// What to open in an external editor.
 #[derive(Clone, PartialEq, Eq)]
 enum Outside {
     Message,
     Approval,
-    Write,
     Direct(WriteTarget),
+    DirectWithText(WriteTarget, String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ChosenEditor {
+    pub cmd: String,
+    pub label: String,
+    pub gui: bool,
 }
 
 struct App {
@@ -206,8 +214,6 @@ struct App {
     profile: String,
     ctx: usize,
     mode: Mode,
-    /// Shift+Tab reaches yeet only in a window that has used it.
-    yeeted: bool,
     cwd: PathBuf,
     /// Whether that folder is open to the tools by itself.
     cwd_open: bool,
@@ -302,7 +308,6 @@ impl App {
             reduced: cfg.ui.reduced_motion || std::env::var_os("NO_COLOR").is_some(),
             cwd_open: opens(&cfg, &cwd),
             mode,
-            yeeted: mode == Mode::Yeet,
             cwd,
             profiles: None,
             hint: Default::default(),
@@ -437,49 +442,50 @@ impl App {
         }
     }
     fn load_write_target(&self, target: &WriteTarget) -> Result<(String, String, String)> {
+        let ed = chosen_editor(&self.cfg).map_or_else(|| "editor".into(), |e| e.label);
+        let load_profile = |name: &str| -> Result<(String, String, String)> {
+            let prof = Config::profile(&self.paths, name)?;
+            match prof.system_prompt_file {
+                Some(file) => {
+                    let text = std::fs::read_to_string(crate::config::expand(&file)).unwrap_or_default();
+                    Ok((format!("System prompt · {name} ({})", view::tilde(&file)), format!("Ctrl+S saves file · Tab switches scope · Ctrl+E opens in {ed}"), text))
+                }
+                None => {
+                    let text = match prof.system_prompt {
+                        Some(t) => t,
+                        None => crate::context::shared_prompt(&self.cfg)?,
+                    };
+                    Ok((format!("System prompt · profile {name}"), format!("Ctrl+S saves · Tab switches scope · Ctrl+E opens in {ed} · Empty follows shared"), text))
+                }
+            }
+        };
         match target {
             WriteTarget::Prompt(PromptScope::Chat) => {
                 let text = self.view.as_ref().map_or(String::new(), |v| v.session.system_prompt.clone());
-                Ok(("System prompt · this chat".into(), "Ctrl+S saves · Tab switches scope · Ctrl+E $EDITOR · Empty uses profile prompt".into(), text))
+                Ok(("System prompt · this chat".into(), format!("Ctrl+S saves · Tab switches scope · Ctrl+E opens in {ed} · Empty uses profile prompt"), text))
             }
-            WriteTarget::Prompt(PromptScope::Profile) => {
-                let name = self.profile_name();
-                let prof = Config::profile(&self.paths, &name)?;
-                match prof.system_prompt_file {
-                    Some(file) => {
-                        let text = std::fs::read_to_string(crate::config::expand(&file)).unwrap_or_default();
-                        Ok((format!("System prompt · {name} ({})", view::tilde(&file)), "Ctrl+S saves file · Tab switches scope · Ctrl+E $EDITOR".into(), text))
-                    }
-                    None => {
-                        let text = match prof.system_prompt {
-                            Some(t) => t,
-                            None => crate::context::shared_prompt(&self.cfg)?,
-                        };
-                        Ok((format!("System prompt · profile {name}"), "Ctrl+S saves · Tab switches scope · Ctrl+E $EDITOR · Empty follows shared".into(), text))
-                    }
-                }
-            }
+            WriteTarget::Prompt(PromptScope::Profile) => load_profile(&self.profile_name()),
+            WriteTarget::ProfileNamed(name) => load_profile(name),
             WriteTarget::Prompt(PromptScope::Shared) => match self.cfg.session.system_prompt_file.as_str() {
-                "" => Ok(("System prompt · shared".into(), "Ctrl+S saves · Tab switches scope · Ctrl+E $EDITOR · Esc cancels".into(), self.cfg.session.system_prompt.clone())),
+                "" => Ok(("System prompt · shared".into(), format!("Ctrl+S saves · Tab switches scope · Ctrl+E opens in {ed} · Esc cancels"), self.cfg.session.system_prompt.clone())),
                 file => {
                     let text = std::fs::read_to_string(crate::config::expand(file)).unwrap_or_default();
-                    Ok((format!("System prompt · shared ({})", view::tilde(file)), "Ctrl+S saves file · Tab switches scope · Ctrl+E $EDITOR".into(), text))
+                    Ok((format!("System prompt · shared ({})", view::tilde(file)), format!("Ctrl+S saves file · Tab switches scope · Ctrl+E opens in {ed}"), text))
                 }
             },
             WriteTarget::Prompt(PromptScope::Rules) => {
                 let path = self.paths.config.join("RULES.md");
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
-                Ok((format!("Standing rules · {}", view::tilde(&path.display().to_string())), "Ctrl+S saves RULES.md · Tab switches scope · Ctrl+E $EDITOR · Empty removes".into(), text))
+                Ok((format!("Standing rules · {}", view::tilde(&path.display().to_string())), format!("Ctrl+S saves RULES.md · Tab switches scope · Ctrl+E opens in {ed} · Empty removes"), text))
             }
             WriteTarget::Notes => {
                 let text = self.view.as_ref().map_or(String::new(), |v| v.session.notes.clone());
-                Ok(("Chat notes".into(), "Ctrl+S saves · Ctrl+E opens $EDITOR · Esc cancels".into(), text))
+                Ok(("Chat notes".into(), format!("Ctrl+S saves · Ctrl+E opens in {ed} · Esc cancels"), text))
             }
             WriteTarget::Template(name) => {
                 let text = Config::read_preset(&self.paths, name).unwrap_or_default();
-                Ok((format!("Template · {name}"), "Ctrl+S saves · Ctrl+E opens $EDITOR · Esc cancels".into(), text))
+                Ok((format!("Template · {name}"), format!("Ctrl+S saves · Ctrl+E opens in {ed} · Esc cancels"), text))
             }
-            WriteTarget::ProfileField => Ok(("System prompt".into(), "Ctrl+S saves, Esc cancels, Ctrl+E opens your editor".into(), String::new())),
         }
     }
     fn open_write(&mut self, target: WriteTarget) -> Result<()> {
@@ -497,8 +503,11 @@ impl App {
                 self.client.call("session.update", json!({"session": id, "system_prompt": trimmed})).await?;
                 self.say(if trimmed.is_empty() { "Cleared chat override; using profile prompt" } else { "Chat system prompt saved" });
             }
-            WriteTarget::Prompt(PromptScope::Profile) => {
-                let name = self.profile_name();
+            WriteTarget::Prompt(PromptScope::Profile) | WriteTarget::ProfileNamed(_) => {
+                let name = match target {
+                    WriteTarget::ProfileNamed(n) => n,
+                    _ => self.profile_name(),
+                };
                 let prof = Config::profile(&self.paths, &name)?;
                 if let Some(file) = prof.system_prompt_file {
                     write_private(&crate::config::expand(&file), format!("{trimmed}\n").as_bytes())?;
@@ -544,7 +553,29 @@ impl App {
                 Config::save_preset(&self.paths, &name, &trimmed)?;
                 self.say(format!("Saved template {name}"));
             }
-            WriteTarget::ProfileField => profiles::answered(self, text)?,
+        }
+        if self.profiles.is_some() {
+            profiles::reload(self);
+        }
+        Ok(())
+    }
+    async fn apply_edited(&mut self, what: Outside, edited: Result<String>) -> Result<()> {
+        match (edited, what) {
+            (Err(e), _) => self.fail(e),
+            (Ok(text), Outside::Message) => {
+                self.input.set(text.trim_end().into());
+                self.draft_dirty = Some(Instant::now());
+            }
+            (Ok(text), Outside::Direct(target) | Outside::DirectWithText(target, _)) => {
+                if let Err(e) = self.save_write_target(target, text).await {
+                    self.fail(e);
+                }
+            }
+            (Ok(text), Outside::Approval) => match (serde_json::from_str::<Value>(&text), self.approval()) {
+                (Ok(args @ Value::Object(_)), Some(a)) => self.send("approve", json!({"id": a.id, "allow": true, "args": args}), ""),
+                (_, Some(_)) => self.fail("those arguments are not a JSON object; nothing was run"),
+                _ => {}
+            },
         }
         Ok(())
     }
@@ -637,7 +668,6 @@ impl App {
     }
     fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
-        self.yeeted |= mode == Mode::Yeet;
         if self.busy() {
             self.send("mode", json!({"session": self.session_id(), "scope": self.reach()}), "");
         }
@@ -961,6 +991,7 @@ impl App {
                 }
             }
             Done::PickedFile(path) => profiles::picked_file(self, path)?,
+            Done::Edited { what, result } => self.apply_edited(what, result).await?,
             Done::Said(Ok(text)) => {
                 if !text.is_empty() {
                     self.say(text);
@@ -1313,7 +1344,11 @@ impl App {
                     self.overlay = Overlay::None;
                     return self.save_write_target(kind, text).await;
                 }
-                (KeyCode::Char('e'), KeyModifiers::CONTROL) => self.open_editor = Some(Outside::Write),
+                (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
+                    let (kind, text) = (w.kind.clone(), w.input.take());
+                    self.overlay = Overlay::None;
+                    self.open_editor = Some(Outside::DirectWithText(kind, text));
+                }
                 (KeyCode::Tab | KeyCode::BackTab, _) if matches!(w.kind, WriteTarget::Prompt(_)) => {
                     let WriteTarget::Prompt(scope) = w.kind else { unreachable!() };
                     if w.input.text != w.before && !w.warned {
@@ -1901,19 +1936,166 @@ fn edit(e: &mut Editor, k: KeyEvent) -> bool {
     true
 }
 
-/// Run $EDITOR on some text. The file lives on tmpfs and is removed afterwards.
-fn external_editor(paths: &Paths, text: &str, suffix: &str) -> Result<String> {
-    let path = paths.runtime.join(format!("edit-{}.{suffix}", crate::store::new_id()));
-    write_private(&path, text.as_bytes())?;
-    let set = ["VISUAL", "EDITOR"].iter().filter_map(|v| std::env::var(v).ok()).find(|v| !v.trim().is_empty());
-    let installed = |name: &&str| std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join(name).is_file());
-    let editor = set.or_else(|| ["nvim", "vim", "vi", "nano"].iter().find(|e| installed(e)).map(|e| e.to_string()));
-    let editor = editor.context("no editor was found; set $EDITOR")?;
-    let status = std::process::Command::new("sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(&path).status();
-    let result = std::fs::read_to_string(&path);
-    let _ = std::fs::remove_file(&path);
-    anyhow::ensure!(status?.success(), "{editor} did not finish normally; nothing was changed");
-    Ok(result?)
+pub(super) fn has_bin(name: &str) -> bool {
+    if name.contains('/') {
+        return Path::new(name).is_file();
+    }
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join(name).is_file())
+}
+
+fn is_vi(raw: &str) -> bool {
+    let first = raw.split_whitespace().next().unwrap_or("");
+    let bin = first.rsplit('/').next().unwrap_or(first);
+    matches!(bin, "vi" | "vim" | "nvim")
+}
+
+fn gui_editor_spec(bin: &str) -> Option<&'static str> {
+    match bin {
+        "kate" => Some("kate -b"),
+        "kwrite" => Some("kwrite"),
+        "gnome-text-editor" => Some("gnome-text-editor --standalone"),
+        "gedit" => Some("gedit --standalone"),
+        "mousepad" => Some("mousepad --disable-server"),
+        "xed" => Some("xed --standalone"),
+        "featherpad" => Some("featherpad --standalone"),
+        "code" => Some("code --wait"),
+        "codium" => Some("codium --wait"),
+        "zed" => Some("zed --wait"),
+        "zeditor" => Some("zeditor --wait"),
+        "subl" => Some("subl --wait"),
+        _ => None,
+    }
+}
+
+fn normalize_editor(raw: &str, gui_display: bool) -> ChosenEditor {
+    let trimmed = raw.trim();
+    let first = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    let bin = first.rsplit('/').next().unwrap_or(first);
+    let has_flags = trimmed.split_whitespace().count() > 1;
+    let spec = gui_editor_spec(bin);
+    if !has_flags
+        && let Some(cmd) = spec
+    {
+        return ChosenEditor { cmd: cmd.into(), label: bin.into(), gui: gui_display };
+    }
+    ChosenEditor { cmd: trimmed.into(), label: bin.into(), gui: gui_display && spec.is_some() }
+}
+
+fn desktop_editor_bin(desktop: &str) -> Option<&'static str> {
+    let d = desktop.to_lowercase();
+    for (needle, bin) in [
+        ("kate", "kate"),
+        ("kwrite", "kwrite"),
+        ("texteditor", "gnome-text-editor"),
+        ("gnome-text-editor", "gnome-text-editor"),
+        ("gedit", "gedit"),
+        ("mousepad", "mousepad"),
+        ("xed", "xed"),
+        ("featherpad", "featherpad"),
+        ("codium", "codium"),
+        ("code", "code"),
+        ("zed", "zed"),
+        ("subl", "subl"),
+    ] {
+        if d.contains(needle) {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+fn resolve_editor(
+    cfg_editor: &str,
+    visual: Option<&str>,
+    editor_env: Option<&str>,
+    gui_display: bool,
+    xdg_desktop: Option<&str>,
+    mut exists: impl FnMut(&str) -> bool,
+) -> Option<ChosenEditor> {
+    if !cfg_editor.trim().is_empty() {
+        return Some(normalize_editor(cfg_editor, gui_display));
+    }
+    if let Some(v) = visual.map(str::trim).filter(|v| !v.is_empty() && !is_vi(v)) {
+        return Some(normalize_editor(v, gui_display));
+    }
+    if gui_display {
+        if let Some(bin) = xdg_desktop.and_then(desktop_editor_bin).filter(|b| exists(b)) {
+            return Some(normalize_editor(bin, true));
+        }
+        for bin in ["kate", "kwrite", "gnome-text-editor", "gedit", "mousepad", "xed", "featherpad", "zed", "zeditor", "code", "codium", "subl"] {
+            if exists(bin) {
+                return Some(normalize_editor(bin, true));
+            }
+        }
+    }
+    if let Some(e) = editor_env.map(str::trim).filter(|e| !e.is_empty() && !is_vi(e)) {
+        return Some(normalize_editor(e, gui_display));
+    }
+    for bin in ["nano", "micro"] {
+        if exists(bin) {
+            return Some(normalize_editor(bin, false));
+        }
+    }
+    if let Some(v) = visual.map(str::trim).filter(|v| !v.is_empty()) {
+        return Some(normalize_editor(v, gui_display));
+    }
+    if let Some(e) = editor_env.map(str::trim).filter(|e| !e.is_empty()) {
+        return Some(normalize_editor(e, gui_display));
+    }
+    ["nvim", "vim", "vi"].into_iter().find(|b| exists(b)).map(|b| normalize_editor(b, false))
+}
+
+pub(super) fn chosen_editor(cfg: &Config) -> Option<ChosenEditor> {
+    let gui_display = std::env::var_os("SSH_CONNECTION").is_none()
+        && (std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some());
+    let env_nonempty = |k| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let visual = env_nonempty("VISUAL");
+    let editor_env = env_nonempty("EDITOR");
+    let xdg = if gui_display && cfg.ui.editor.trim().is_empty() {
+        ["text/markdown", "text/plain"].into_iter().find_map(|mime| {
+            let out = std::process::Command::new("xdg-mime")
+                .args(["query", "default", mime])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            (!s.is_empty()).then_some(s)
+        })
+    } else {
+        None
+    };
+    resolve_editor(&cfg.ui.editor, visual.as_deref(), editor_env.as_deref(), gui_display, xdg.as_deref(), has_bin)
+}
+
+fn editor_temp_path(paths: &Paths, what: &Outside) -> PathBuf {
+    let id = crate::store::new_id();
+    let short = &id[..8.min(id.len())];
+    let (prefix, ext) = match what {
+        Outside::Approval => ("approval", "json"),
+        Outside::Message => ("message", "md"),
+        Outside::Direct(t) | Outside::DirectWithText(t, _) => match t {
+            WriteTarget::Prompt(PromptScope::Rules) => ("rules", "md"),
+            WriteTarget::Prompt(_) | WriteTarget::ProfileNamed(_) => ("system-prompt", "md"),
+            WriteTarget::Notes => ("chat-notes", "md"),
+            WriteTarget::Template(_) => ("template", "md"),
+        },
+    };
+    paths.runtime.join(format!("{prefix}-{short}.{ext}"))
+}
+
+fn run_editor_command(cmd: &str, label: &str, path: &Path, gui: bool) -> Result<String> {
+    let mut command = std::process::Command::new("sh");
+    command.arg("-c").arg(format!("{cmd} \"$1\"")).arg("sh").arg(path);
+    if gui {
+        command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    }
+    let status = command.status();
+    let content = std::fs::read_to_string(path);
+    let _ = std::fs::remove_file(path);
+    let status = status?;
+    anyhow::ensure!(status.success(), "{label} did not finish normally; nothing was changed");
+    Ok(content?)
 }
 
 fn enter_screen() -> Result<()> {
@@ -2032,10 +2214,14 @@ pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiv
             app.save_draft().await;
         }
         if let Some(what) = app.open_editor.take() {
-            let text = match (&what, &app.overlay, app.approval()) {
-                (Outside::Approval, _, Some(a)) => Ok(serde_json::to_string_pretty(&a.args)?),
-                (Outside::Write, Overlay::Write(w), _) => Ok(w.input.text.clone()),
-                (Outside::Direct(target), _, _) => app.load_write_target(target).map(|(_, _, t)| t),
+            let Some(chosen) = chosen_editor(&app.cfg) else {
+                app.fail("no editor was found; set ui.editor or install nano");
+                continue;
+            };
+            let text = match (&what, app.approval()) {
+                (Outside::Approval, Some(a)) => Ok(serde_json::to_string_pretty(&a.args)?),
+                (Outside::Direct(target), _) => app.load_write_target(target).map(|(_, _, t)| t),
+                (Outside::DirectWithText(_, t), _) => Ok(t.clone()),
                 _ => Ok(app.input.text.clone()),
             };
             let text = match text {
@@ -2045,34 +2231,26 @@ pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiv
                     continue;
                 }
             };
-            drop(keys);
-            leave_screen();
-            let edited = external_editor(&app.paths, &text, if matches!(what, Outside::Approval) { "json" } else { "md" });
-            enter_screen()?;
-            screen.clear()?;
-            keys = EventStream::new();
-            match (edited, what) {
-                (Err(e), _) => app.fail(e),
-                (Ok(text), Outside::Message) => {
-                    app.input.set(text.trim_end().into());
-                    app.draft_dirty = Some(Instant::now());
-                }
-                (Ok(text), Outside::Write) => {
-                    if let Overlay::Write(w) = &mut app.overlay {
-                        w.input.set(text.trim_end().into());
-                        w.follow_cursor = true;
-                    }
-                }
-                (Ok(text), Outside::Direct(target)) => {
-                    if let Err(e) = app.save_write_target(target, text).await {
-                        app.fail(e);
-                    }
-                }
-                (Ok(text), Outside::Approval) => match (serde_json::from_str::<Value>(&text), app.approval()) {
-                    (Ok(args @ Value::Object(_)), Some(a)) => app.send("approve", json!({"id": a.id, "allow": true, "args": args}), ""),
-                    (_, Some(_)) => app.fail("those arguments are not a JSON object; nothing was run"),
-                    _ => {}
-                },
+            let path = editor_temp_path(&app.paths, &what);
+            if let Err(e) = write_private(&path, text.as_bytes()) {
+                app.fail(e);
+                continue;
+            }
+            if chosen.gui {
+                app.say(format!("Opened in {} — save and close the file there when done", chosen.label));
+                let (done, cmd, label) = (app.done.clone(), chosen.cmd, chosen.label);
+                tokio::task::spawn_blocking(move || {
+                    let result = run_editor_command(&cmd, &label, &path, true);
+                    let _ = done.send(Done::Edited { what, result });
+                });
+            } else {
+                drop(keys);
+                leave_screen();
+                let edited = run_editor_command(&chosen.cmd, &chosen.label, &path, false);
+                enter_screen()?;
+                screen.clear()?;
+                keys = EventStream::new();
+                app.apply_edited(what, edited).await?;
             }
         }
     }
@@ -2132,5 +2310,34 @@ mod tests {
         use markdown::Fill::{Body, Head};
         let want = [("▾ Thought for 3s", Some(Head)), ("  hm", Some(Body)), ("", None), ("Answer", None), ("╭ 1 text  ⧉ copy", Some(Body)), ("│ code", Some(Body)), ("╰", Some(Body)), ("", None)];
         assert_eq!(seen, want.map(|(s, f)| (s.to_string(), f)));
+    }
+
+    #[test]
+    fn editor_prefers_desktop_and_nano_never_default_vi() {
+        let has = |list: &'static [&'static str]| move |name: &str| list.contains(&name);
+        assert_eq!(
+            resolve_editor("", None, Some("vim"), true, Some("org.kde.kate.desktop"), has(&["kate", "nano", "vim"])),
+            Some(ChosenEditor { cmd: "kate -b".into(), label: "kate".into(), gui: true })
+        );
+        assert_eq!(
+            resolve_editor("", None, Some("vim"), false, Some("org.kde.kate.desktop"), has(&["kate", "nano", "vim"])),
+            Some(ChosenEditor { cmd: "nano".into(), label: "nano".into(), gui: false })
+        );
+        assert_eq!(
+            resolve_editor("kate", None, None, true, None, has(&[])),
+            Some(ChosenEditor { cmd: "kate -b".into(), label: "kate".into(), gui: true })
+        );
+        assert_eq!(
+            resolve_editor("kwrite", None, None, true, None, has(&[])),
+            Some(ChosenEditor { cmd: "kwrite".into(), label: "kwrite".into(), gui: true })
+        );
+        assert_eq!(
+            resolve_editor("nano", None, None, true, None, has(&[])),
+            Some(ChosenEditor { cmd: "nano".into(), label: "nano".into(), gui: false })
+        );
+        assert_eq!(
+            resolve_editor("", Some("nvim"), None, false, None, has(&["nvim"])),
+            Some(ChosenEditor { cmd: "nvim".into(), label: "nvim".into(), gui: false })
+        );
     }
 }
