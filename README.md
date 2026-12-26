@@ -109,8 +109,8 @@ Also: `lostra doctor`, `lostra bench`, `lostra models list|pull|verify|rm`, `los
 
 `lostra config default` prints every setting with comments. Put the ones you change in `~/.config/lostra/config.toml`.
 
-- `Ctrl+P` edits profiles and the shared settings, and explains each one. The files below are what it writes.
-- `profiles/NAME.toml` adds a model or overrides a built-in profile (`qwen4-dealign`, `qwen4-dealign-llama`, `qwen36-strata`).
+- `Ctrl+P` edits profiles and settings, and explains each one. `/settings` opens Settings directly. The files below are what it writes.
+- `profiles/NAME.toml` stores a model profile created in `Ctrl+P` (or by hand).
 - `themes/NAME.toml` adds a theme, with Lostra's named colors or a Base16 scheme (`base00` to `base0F`).
 - `keymap.toml` remaps keys by action name under `[global]`, `[transcript]` and `[sidebar]`.
 - `system_prompt` or `system_prompt_file`, in a profile or under `[session]`, replaces the system prompt. A profile wins over

@@ -12,8 +12,6 @@ use std::process::Command;
 use toml::Value as Toml;
 
 const GIB: u64 = 1 << 30;
-const TABLE_Q8: &str = "Qwen4-35B-A3B-ngram-table-Q8_0-ninfer-v3.ninfer";
-const TABLE_BF16: &str = "Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer";
 
 /// (used, total) MiB of the first GPU.
 pub async fn vram() -> Option<(u64, u64)> {
@@ -32,17 +30,6 @@ fn ram_gib() -> u64 {
     let kib: u64 = info.lines().next().and_then(|l| l.split_whitespace().nth(1)?.parse().ok()).unwrap_or(0);
     // Round up: the kernel keeps a little of the installed memory for itself.
     kib.div_ceil(1 << 20)
-}
-
-/// Which n-gram table to use and where to keep it. The experts need about 18 GiB of RAM next to it.
-pub fn placement(ram_gib: u64, has_q8: bool, has_bf16: bool) -> (&'static str, &'static str) {
-    match (has_q8, has_bf16) {
-        (true, _) if ram_gib >= 47 => (TABLE_Q8, "ram"),
-        (_, true) if ram_gib >= 80 => (TABLE_BF16, "ram"),
-        (false, true) => (TABLE_BF16, "disk"),
-        (false, false) if ram_gib >= 47 => (TABLE_Q8, "ram"),
-        _ => (TABLE_Q8, "disk"),
-    }
 }
 
 // Terminal prompts
@@ -226,41 +213,39 @@ pub async fn setup(paths: &Paths, models: Option<PathBuf>, config_only: bool) ->
     }
     let cfg = Config::load(paths)?;
     let ram = ram_gib();
-    let has = |file: &str| cfg.find_model(file).is_ok();
-    let (table, residency) = placement(ram, has(TABLE_Q8), has(TABLE_BF16));
     match vram().await {
         Some((used, total)) => println!("GPU    {total} MiB, {used} MiB in use"),
         None => println!("GPU    none found with nvidia-smi"),
     }
     println!("RAM    {ram} GiB");
-    let table_ram = if residency == "disk" { 0 } else if table == TABLE_Q8 { 20 } else { 38 };
-    println!("Plan   experts in RAM (about 18 GiB), n-gram table on {residency} ({table_ram} GiB of RAM), about 5 to 8 GiB of VRAM plus expert cache");
-    if ram < 18 + table_ram + 6 {
-        println!("       this leaves very little RAM for anything else");
-    }
-    let profile = "profiles/qwen4-dealign.toml";
-    Config::set(paths, profile, &["ngram_table"], Toml::String(table.into()))?;
-    Config::set(paths, profile, &["ngram_residency"], Toml::String(residency.into()))?;
+    let names = Config::profile_names(paths);
     let mut missing = Vec::new();
-    for d in downloads(&Config::profile(paths, "qwen4-dealign")?) {
-        match cfg.find_model(&d.file) {
-            Ok(path) => println!("Model  {}", path.display()),
-            Err(_) => missing.push(d),
+    let active = Config::resolve_profile(paths, &cfg.session.default_profile);
+    if names.is_empty() {
+        println!("Profiles none yet; start lostra and press Ctrl+P to add a model from a file");
+        if config_only {
+            return Ok(());
         }
-    }
-    if config_only {
-        for d in &missing {
-            println!("Missing {}/{}", d.repo, d.file);
+    } else {
+        for d in downloads(&Config::profile(paths, &active)?) {
+            match cfg.find_model(&d.file) {
+                Ok(path) => println!("Model  {}", path.display()),
+                Err(_) => missing.push(d),
+            }
         }
-        return Ok(());
-    }
-    if !missing.is_empty() {
-        println!("The model is under DealignAI's licence: personal and internal use only, no hosting for other people.");
-        println!("To download into {}:", download_dir(&cfg)?.display());
-        missing.iter().for_each(|d| println!("  {}", d.file));
-        if ask_yes("Download now?")? {
+        if config_only {
             for d in &missing {
-                pull(&cfg, d).await?;
+                println!("Missing {}/{}", d.repo, d.file);
+            }
+            return Ok(());
+        }
+        if !missing.is_empty() {
+            println!("To download into {}:", download_dir(&cfg)?.display());
+            missing.iter().for_each(|d| println!("  {}", d.file));
+            if ask_yes("Download now?")? {
+                for d in &missing {
+                    pull(&cfg, d).await?;
+                }
             }
         }
     }
@@ -279,8 +264,16 @@ pub async fn setup(paths: &Paths, models: Option<PathBuf>, config_only: bool) ->
     } else {
         unlock(&client).await?;
     }
-    if missing.is_empty() && ask_yes("Load the model and test the full context now? This takes a few minutes")? {
-        bench(paths, &client, &cfg.session.default_profile, None).await?;
+    if names.is_empty() {
+        println!("Ready. Start with `lostra` and press Ctrl+P to add a model profile.");
+        return Ok(());
+    }
+    if missing.is_empty()
+        && let Ok(p) = Config::profile(paths, &active)
+        && needed(&p).into_iter().all(|f| cfg.find_model(f).is_ok())
+        && ask_yes("Load the model and test the full context now? This takes a few minutes")?
+    {
+        bench(paths, &client, &active, None).await?;
     }
     println!("Ready. Start with `lostra`.");
     Ok(())
@@ -341,7 +334,11 @@ pub async fn doctor(paths: &Paths) -> Result<bool> {
     }
     let ram = ram_gib();
     line(ram >= 47, "RAM", format!("{ram} GiB (48 GiB or more keeps the n-gram table in memory)"), false);
-    for name in Config::profile_names(paths) {
+    let names = Config::profile_names(paths);
+    if names.is_empty() {
+        line(false, "profiles", "none yet; start lostra and press Ctrl+P to add one from a model file".into(), false);
+    }
+    for name in names {
         let main = name == cfg.session.default_profile;
         let check = || -> Result<String> {
             let p = Config::profile(paths, &name)?;
@@ -387,21 +384,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_placement_leaves_room_for_the_experts() {
-        assert_eq!(placement(63, true, true), (TABLE_Q8, "ram"));
-        assert_eq!(placement(63, false, true), (TABLE_BF16, "disk"), "18 + 38 GiB is too tight in 64");
-        assert_eq!(placement(96, false, true), (TABLE_BF16, "ram"));
-        assert_eq!(placement(32, false, false), (TABLE_Q8, "disk"));
-        assert_eq!(placement(63, false, false), (TABLE_Q8, "ram"));
-    }
-
-    #[test]
     fn downloads_follow_chosen_ngram_table() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = crate::config::test_paths(dir.path());
-        let mut prof = Config::profile(&p, "qwen4-dealign").unwrap();
-        prof.ngram_table = Some(TABLE_BF16.into());
-        assert!(downloads(&prof).iter().any(|d| d.file == TABLE_BF16));
-        assert!(!downloads(&prof).iter().any(|d| d.file == TABLE_Q8));
+        let mut prof: Profile = Config::template(crate::config::EngineKind::Ninfer).try_into().unwrap();
+        let q8 = "Qwen4-35B-A3B-ngram-table-Q8_0-ninfer-v3.ninfer";
+        let bf16 = "Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer";
+        prof.download = vec![Download { repo: "example/repo".into(), file: q8.into() }];
+        prof.ngram_table = Some(bf16.into());
+        assert!(downloads(&prof).iter().any(|d| d.file == bf16));
+        assert!(!downloads(&prof).iter().any(|d| d.file == q8));
     }
 }

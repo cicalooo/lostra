@@ -323,13 +323,20 @@ impl Daemon {
                 Ok(Value::Null)
             }
             "sessions" => Ok(json!(lock(&db).sessions()?)),
-            "session.create" => {
-                let cfg = Config::load(&self.paths)?;
-                let profile = p["profile"].as_str().unwrap_or(&cfg.session.default_profile);
-                Config::profile(&self.paths, profile)?;
-                let s = lock(&db).create_session(profile, "high", cfg.session.auto_compact)?;
-                self.changed(s)
+        "session.create" => {
+            let cfg = Config::load(&self.paths)?;
+            let profile = p["profile"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| Config::resolve_profile(&self.paths, &cfg.session.default_profile));
+            if profile.is_empty() {
+                bail!("no model profile yet; press Ctrl+P to add one from a model file");
             }
+            Config::profile(&self.paths, &profile)?;
+            let s = lock(&db).create_session(&profile, "high", cfg.session.auto_compact)?;
+            self.changed(s)
+        }
             "session.get" => {
                 let store = lock(&db);
                 let s = store.session(id)?;
@@ -1150,7 +1157,11 @@ impl Daemon {
         let profile_name = if !id.is_empty() {
             s.profile.clone()
         } else {
-            p["profile"].as_str().filter(|x| !x.is_empty()).unwrap_or(&cfg.session.default_profile).to_string()
+            p["profile"]
+                .as_str()
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| Config::resolve_profile(&self.paths, &cfg.session.default_profile))
         };
         let profile = Config::profile(&self.paths, &profile_name)?;
         let now = scope(p);
@@ -1220,7 +1231,11 @@ impl Daemon {
     /// Fill the window with a synthetic prompt and time the engine. Nothing is stored.
     async fn bench(&self, p: &Value) -> Result<Value> {
         let cfg = Config::load(&self.paths)?;
-        let name = p["profile"].as_str().unwrap_or(&cfg.session.default_profile).to_string();
+        let name = p["profile"]
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| Config::resolve_profile(&self.paths, &cfg.session.default_profile));
         let profile = Config::profile(&self.paths, &name)?;
         let want = p["tokens"].as_u64().unwrap_or(profile.ctx as u64) as usize;
         let _gpu = self.gpu.lock().await;

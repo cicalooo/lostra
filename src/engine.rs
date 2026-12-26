@@ -557,7 +557,16 @@ mod tests {
         std::fs::create_dir_all(&p.config).unwrap();
         std::fs::write(p.config.join("config.toml"), format!("[models]\ndirs = [{:?}]\n", dir.path())).unwrap();
         let cfg = Config::load(&p).unwrap();
-        let prof = Config::profile(&p, "qwen4-dealign").unwrap();
+        let mut prof: Profile = Config::template(EngineKind::Ninfer).try_into().unwrap();
+        prof.model = "model.ninfer".into();
+        prof.ngram_table = Some("ngram-table.ninfer".into());
+        prof.ngram_residency = Some("ram".into());
+        prof.expert_residency = Some("host".into());
+        prof.spec = Some("mtp".into());
+        prof.draft_tokens = Some(6);
+        prof.kv_dtype = Some("rk8v4".into());
+        prof.vision = true;
+        prof.ctx = 131_072;
         let secret = dir.path().join("k");
         assert!(launch_args(&cfg, &prof, 1, "K", &secret).is_err(), "missing model must be reported");
         std::fs::write(dir.path().join(&prof.model), "").unwrap();
@@ -634,9 +643,10 @@ mod tests {
         std::fs::create_dir_all(&p.config).unwrap();
         std::fs::write(p.config.join("config.toml"), "[engines]\nninfer = \"/bin/true\"\n").unwrap();
         let cfg = Config::load(&p).unwrap();
-        let prof = Config::profile(&p, "qwen4-dealign").unwrap();
+        let mut prof: Profile = Config::template(EngineKind::Ninfer).try_into().unwrap();
+        prof.model = "missing.ninfer".into();
         let sup = Supervisor::new(p, |_| ());
-        assert!(sup.ensure(&cfg, "qwen4-dealign", &prof).await.is_err());
+        assert!(sup.ensure(&cfg, "test-model", &prof).await.is_err());
         assert_eq!(sup.failures.lock().unwrap().1, 0);
     }
 }

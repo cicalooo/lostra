@@ -41,6 +41,7 @@ pub const ACTIONS: &[Action] = &[
     c("cd", "", "<folder>", "Work in another folder", "Relative paths and shell commands start there, and the folder is open while this window is."),
     c("model", "", "[profile]", "Switch the model profile", "The next message loads it. This unloads the model that is running now."),
     c("profiles", "ctrl+p", "", "Edit models, context, sampling and prompts", "Every setting is explained where you change it, and saved as you go."),
+    c("settings", "", "[section]", "Open Lostra settings", "Configure UI, chats, security, tools, permissions, web, media, models and engines."),
     c("prompt", "", "[chat|profile|shared|rules|edit|use|clear]", "Edit the system prompt or standing rules", "Opens the prompt editor right away. Tab switches between this chat, the profile, shared settings and RULES.md."),
     c("notes", "", "[edit|clear]", "View or edit this chat's scratchpad", "Notes survive when older turns are summarised. Both you and the model can update them."),
     c("template", "", "[name|new]", "Insert or save a reusable prompt template", "Reads ~/.config/lostra/prompts/NAME.md into the message box, or saves one with /template new NAME."),

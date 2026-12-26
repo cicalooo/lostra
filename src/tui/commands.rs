@@ -80,6 +80,7 @@ impl App {
                 }
             }
             "profiles" => profiles::open(self, None),
+            "settings" => profiles::open_settings(self, arg),
             "prompt" => {
                 let scope_for = |s: &str| match s {
                     "chat" => Some(PromptScope::Chat),
@@ -292,12 +293,12 @@ impl App {
                 self.chips.clear();
                 self.editing = None;
                 (self.focus, self.follow) = (Focus::Input, true);
-                self.profile = self.cfg.session.default_profile.clone();
+                self.profile = Config::resolve_profile(&self.paths, &self.profile);
                 self.forget_live();
                 self.find_query.clear();
                 self.find_hits.clear();
                 self.find_index = 0;
-                self.ctx = Config::profile(&self.paths, &self.profile)?.ctx;
+                self.ctx = Config::profile(&self.paths, &self.profile).map_or(0, |p| p.ctx);
             }
             "sidebar" => {
                 self.sidebar = !self.sidebar;
@@ -336,23 +337,22 @@ impl App {
                 self.attach_call("screenshot".into(), String::new(), json!({"session": id, "name": "screenshot.png", "data": B64.encode(data)}));
             }
             "model" if arg.is_empty() => {
-                let now = self.profile_name();
-                let items = Config::profile_names(&self.paths)
-                    .into_iter()
-                    .map(|n| {
-                        let detail = Config::profile(&self.paths, &n).map_or_else(|e| format!("{e:#}"), |p| format!("{:?}, {}", p.engine, view::tokens(p.ctx)));
-                        Item { label: if n == now { format!("{n}  (current)") } else { n.clone() }, detail, value: n }
-                    })
-                    .collect();
-                self.pick("Model profile", "model", items);
-            }
-            "model" => {
-                self.ctx = Config::profile(&self.paths, arg)?.ctx;
-                self.profile = arg.into();
-                if id.is_some() {
-                    self.send("session.update", json!({"session": id, "profile": arg}), &format!("{arg} answers from the next message"));
+                let names = Config::profile_names(&self.paths);
+                if names.is_empty() {
+                    self.say("No model profiles yet. Press Ctrl+P and n to add one from a model file");
+                } else {
+                    let now = self.profile_name();
+                    let items = names
+                        .into_iter()
+                        .map(|n| {
+                            let detail = Config::profile(&self.paths, &n).map_or_else(|e| format!("{e:#}"), |p| format!("{:?}, {}", p.engine, view::tokens(p.ctx)));
+                            Item { label: if n == now { format!("{n}  (current)") } else { n.clone() }, detail, value: n }
+                        })
+                        .collect();
+                    self.pick("Model profile", "model", items);
                 }
             }
+            "model" => self.select_profile(arg, true)?,
             "think" => {
                 let id = self.ensure_session().await?;
                 let next = match (arg, self.view.as_ref().map(|v| v.session.think.as_str())) {

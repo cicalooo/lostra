@@ -377,7 +377,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = crate::config::test_paths(dir.path());
         let mut cfg = Config::load(&p).unwrap();
-        let mut prof = Config::profile(&p, "qwen4-dealign").unwrap();
+        let mut prof: crate::config::Profile = Config::template(crate::config::EngineKind::Ninfer).try_into().unwrap();
         let file = |name: &str| {
             let path = dir.path().join(name);
             std::fs::write(&path, name).unwrap();

@@ -297,9 +297,13 @@ fn group(s: &Session) -> &'static str {
 impl App {
     fn new(paths: Paths, client: Client, done: mpsc::UnboundedSender<Done>, profile: Option<String>, mode: Mode) -> Result<Self> {
         let cfg = Config::load(&paths)?;
-        let profile = profile.unwrap_or_else(|| cfg.session.default_profile.clone());
+        let profile = profile.unwrap_or_else(|| Config::resolve_profile(&paths, &cfg.session.default_profile));
         // A broken profile can be repaired in the editor, so it must not keep the window from opening.
-        let (ctx, wrong) = Config::profile(&paths, &profile).map_or_else(|e| (0, Some((format!("{e:#}"), true, Instant::now()))), |p| (p.ctx, None));
+        let (ctx, wrong) = if profile.is_empty() {
+            (0, None)
+        } else {
+            Config::profile(&paths, &profile).map_or_else(|e| (0, Some((format!("{e:#}"), true, Instant::now()))), |p| (p.ctx, None))
+        };
         let cwd = std::env::current_dir()?;
         Ok(Self {
             keymap: Keymap::load(&paths)?,
@@ -680,9 +684,27 @@ impl App {
     /// Read the settings again after they were changed here.
     fn reload_config(&mut self) -> Result<()> {
         self.cfg = Config::load(&self.paths)?;
+        self.theme = theme::load(&self.paths, &self.cfg.ui.theme)?;
+        self.theme_name = self.cfg.ui.theme.clone();
+        self.reduced = self.cfg.ui.reduced_motion || std::env::var_os("NO_COLOR").is_some();
         self.cwd_open = opens(&self.cfg, &self.cwd);
-        if let Ok(p) = Config::profile(&self.paths, &self.profile_name()) {
-            self.ctx = p.ctx;
+        self.ctx = Config::profile(&self.paths, &self.profile_name()).map_or(0, |p| p.ctx);
+        Ok(())
+    }
+    pub(super) fn select_profile(&mut self, name: &str, update_open_chat: bool) -> Result<()> {
+        let prof = Config::profile(&self.paths, name)?;
+        Config::set(&self.paths, "config.toml", &["session", "default_profile"], toml::Value::String(name.into()))?;
+        self.cfg.session.default_profile = name.into();
+        self.profile = name.into();
+        self.ctx = prof.ctx;
+        if update_open_chat {
+            if let Some(id) = self.session_id()
+                && !self.busy()
+            {
+                self.send("session.update", json!({"session": id, "profile": name}), &format!("{name} is now active"));
+            } else if self.session_id().is_none() {
+                self.say(format!("{name} is now active"));
+            }
         }
         Ok(())
     }
@@ -741,8 +763,18 @@ impl App {
         if !same {
             self.save_draft().await;
         }
-        let v: SessionView = self.client.get("session.get", json!({"session": id})).await?;
+        let mut v: SessionView = self.client.get("session.get", json!({"session": id})).await?;
         if !same {
+            if !self.profile.is_empty() && Config::profile(&self.paths, &self.profile).is_ok() {
+                if v.session.profile != self.profile
+                    && !v.busy
+                    && self.client.call("session.update", json!({"session": id, "profile": self.profile})).await.is_ok()
+                {
+                    v.session.profile = self.profile.clone();
+                }
+            } else if !v.session.profile.is_empty() && Config::profile(&self.paths, &v.session.profile).is_ok() {
+                self.profile = v.session.profile.clone();
+            }
             self.input.set(v.session.draft.clone());
             self.chips.clear();
             self.editing = None;
@@ -764,7 +796,7 @@ impl App {
         if !v.approvals.is_empty() {
             self.approval_at = Instant::now();
         }
-        if let Ok(p) = Config::profile(&self.paths, &v.session.profile) {
+        if let Ok(p) = Config::profile(&self.paths, &v.session.profile).or_else(|_| Config::profile(&self.paths, &self.profile)) {
             self.ctx = p.ctx;
         }
         self.view = Some(v);
@@ -1483,6 +1515,9 @@ impl App {
                 self.set_theme(&value)?;
                 self.cfg.ui.theme = value.clone();
                 Config::set(&self.paths, "config.toml", &["ui", "theme"], toml::Value::String(value))?;
+                if self.profiles.is_some() {
+                    profiles::reload(self);
+                }
             }
             "model" => Box::pin(self.act("model", &value)).await?,
             "profile" => profiles::answered(self, value)?,

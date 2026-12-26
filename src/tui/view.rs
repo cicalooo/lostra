@@ -796,15 +796,24 @@ fn draw_empty(f: &mut Frame, area: Rect, app: &App) {
     };
     let effort = app.view.as_ref().map_or("high", |v| v.session.think.as_str());
     let row = |a: String, b: String| Line::from(vec![Span::styled(format!("{a:<24}"), Style::new().fg(t.text)), Span::styled(b, muted)]);
+    let profile_row = {
+        let name = app.profile_name();
+        if name.is_empty() {
+            row("No model yet".into(), "press Ctrl+P and n to add a model file".into())
+        } else {
+            row(name, format!("{} context, thinking {effort}", tokens(app.ctx)))
+        }
+    };
     let mut lines = vec![
         Line::styled("What do you need?", Style::new().fg(t.accent).add_modifier(Modifier::BOLD)),
         Line::default(),
-        row(app.profile_name(), format!("{} context, thinking {effort}", tokens(app.ctx))),
+        profile_row,
         row(clip_width(&cwd, 23), folder.into()),
         Line::default(),
         row("/".into(), "every command, explained as you type".into()),
         row("Shift+Tab".into(), "switch between default, plan and yeet mode".into()),
         row("Ctrl+P".into(), "models, sampling and prompts".into()),
+        row("/settings".into(), "every Lostra setting".into()),
     ];
     if let State::Failed { error } = &app.engine {
         lines.extend([Line::default(), Line::styled(clip(error, 500), Style::new().fg(t.error))]);
@@ -1185,7 +1194,15 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     let t = &app.theme;
     f.render_widget(Block::new().style(Style::new().bg(t.surface)), area);
     let muted = Style::new().fg(t.muted);
-    let mut left = vec![Span::raw(" "), Span::styled(app.profile_name(), Style::new().fg(t.accent))];
+    let profile = app.profile_name();
+    let mut left = vec![
+        Span::raw(" "),
+        if profile.is_empty() {
+            Span::styled("no model (Ctrl+P)", Style::new().fg(t.warning))
+        } else {
+            Span::styled(profile, Style::new().fg(t.accent))
+        },
+    ];
     let folder = format!("  {}", clip_width(&tilde(&app.cwd.display().to_string()), 28));
     if let Some(v) = &app.view {
         if v.session.think != "high" {

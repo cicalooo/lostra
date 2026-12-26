@@ -9,7 +9,7 @@ bell = true                   # ring the terminal bell on approvals or backgroun
 editor = ""                   # external editor command; empty picks a desktop editor or nano
 
 [session]
-default_profile = "qwen4-dealign"
+default_profile = ""
 auto_compact = true
 compact_at = [0.60, 0.75, 0.85]
 keep_recent_turns = 12

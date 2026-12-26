@@ -26,7 +26,7 @@ enum Cmd {
     Yeet,
     /// Open the chat in plan mode: it looks at everything and changes nothing
     Plan,
-    /// First run: pick placement, get the model, create the vault
+    /// First run: configure model folders and create the vault
     Setup {
         /// Folder that already holds the model files
         #[arg(long)]
@@ -136,7 +136,11 @@ async fn run() -> Result<()> {
         }
         Cmd::Bench { tokens } => {
             let (client, _events) = open(&paths).await?;
-            let name = cli.profile.unwrap_or(Config::load(&paths)?.session.default_profile);
+            let cfg = Config::load(&paths)?;
+            let name = cli.profile.unwrap_or_else(|| Config::resolve_profile(&paths, &cfg.session.default_profile));
+            if name.is_empty() {
+                bail!("no model profile yet; start lostra and press Ctrl+P to add one from a model file");
+            }
             setup::bench(&paths, &client, &name, tokens).await?;
         }
         Cmd::Sessions => {
@@ -206,7 +210,7 @@ async fn run() -> Result<()> {
 
 async fn models(paths: &Paths, action: &str, name: Option<String>) -> Result<()> {
     let cfg = Config::load(paths)?;
-    let named = || name.clone().context("name a profile, for example `lostra models pull qwen4-dealign`");
+    let named = || name.clone().context("name a profile, for example `lostra models list`");
     match action {
         "list" => {
             for profile in Config::profile_names(paths).into_iter().filter(|p| name.as_ref().is_none_or(|n| n == p)) {

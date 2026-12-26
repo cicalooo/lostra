@@ -45,7 +45,6 @@ package() {
   install -Dm755 -t "$pkgdir/usr/bin" target/release/{lostra,lostrad}
   install -Dm644 -t "$pkgdir/usr/lib/systemd/user" packaging/systemd/lostrad.{socket,service}
   install -Dm644 -t "$pkgdir/usr/share/lostra" share/config.toml
-  install -Dm644 -t "$pkgdir/usr/share/lostra/profiles" share/profiles/*
   install -Dm644 -t "$pkgdir/usr/share/lostra/themes" share/themes/*
   install -Dm644 -t "$pkgdir/usr/share/doc/lostra" README.md
 }

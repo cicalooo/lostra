@@ -5,11 +5,6 @@ use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
 pub const DEFAULT_CONFIG: &str = include_str!("../share/config.toml");
-const PROFILES: [(&str, &str); 3] = [
-    ("qwen4-dealign", include_str!("../share/profiles/qwen4-dealign.toml")),
-    ("qwen4-dealign-llama", include_str!("../share/profiles/qwen4-dealign-llama.toml")),
-    ("qwen36-strata", include_str!("../share/profiles/qwen36-strata.toml")),
-];
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -367,7 +362,7 @@ impl Config {
     }
 
     pub fn profile_names(paths: &Paths) -> Vec<String> {
-        let mut names: Vec<String> = PROFILES.iter().map(|p| p.0.to_string()).collect();
+        let mut names = Vec::new();
         for entry in std::fs::read_dir(paths.config.join("profiles")).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "toml")
@@ -377,12 +372,16 @@ impl Config {
                 names.push(stem.into());
             }
         }
+        names.sort();
         names
     }
 
-    /// The settings a built-in profile ships with.
-    pub fn built_in(name: &str) -> Option<Table> {
-        PROFILES.iter().find(|p| p.0 == name).and_then(|p| p.1.parse().ok())
+    /// Use `preferred` when it exists; otherwise fall back to the first user profile (or empty).
+    pub fn resolve_profile(paths: &Paths, preferred: &str) -> String {
+        if !preferred.is_empty() && Self::profile_table(paths, preferred).is_ok() {
+            return preferred.to_string();
+        }
+        Self::profile_names(paths).into_iter().next().unwrap_or_default()
     }
 
     /// Where a new profile for an engine starts. Dense-safe defaults; attaching a model fills the rest.
@@ -402,23 +401,24 @@ impl Config {
         format!("engine = {:?}\nmodel = \"\"\nreasoning_effort = \"high\"\n{special}{sampling}", engine.name()).parse().expect("valid template")
     }
 
-    /// A profile's settings before they are checked: the built-in ones with the user's file on top.
+    /// A profile's settings before they are checked.
     pub fn profile_table(paths: &Paths, name: &str) -> Result<Table> {
         if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
             bail!("bad profile name {name:?}");
         }
-        let mut table = Self::built_in(name).unwrap_or_default();
-        merge(&mut table, read_table(&paths.config.join(format!("profiles/{name}.toml")))?);
+        let table = read_table(&paths.config.join(format!("profiles/{name}.toml")))?;
         if table.is_empty() {
-            bail!("no profile named {name:?}; known: {}", Self::profile_names(paths).join(", "));
+            let known = Self::profile_names(paths);
+            if known.is_empty() {
+                bail!("no model profiles yet; open /profiles (Ctrl+P) to add one from a model file");
+            }
+            bail!("no profile named {name:?}; known: {}", known.join(", "));
         }
         Ok(table)
     }
 
     pub fn profile(paths: &Paths, name: &str) -> Result<Profile> {
-        let mut table = Self::profile_table(paths, name)?;
-        // An empty text switches off a setting that the built-in profile has.
-        table.retain(|key, value| key == "model" || value.as_str() != Some(""));
+        let table = Self::profile_table(paths, name)?;
         table.try_into().with_context(|| format!("invalid profile {name}"))
     }
 
@@ -507,9 +507,13 @@ mod tests {
         std::fs::write(p.config.join("config.toml"), format!("# mine\n{}", std::fs::read_to_string(p.config.join("config.toml")).unwrap())).unwrap();
         Config::set(&p, "config.toml", &["ui", "theme"], Value::String("ember".into())).unwrap();
         assert!(std::fs::read_to_string(p.config.join("config.toml")).unwrap().starts_with("# mine\n"), "comments survive");
+        let mut tpl = Config::template(EngineKind::Ninfer);
+        tpl.insert("model".into(), Value::String("test.ninfer".into()));
         let measured = Value::try_from(Measured { prompt_tokens: 9, prefill_tps: 1.0, decode_tps: 2.5, vram_peak_mib: 3 }).unwrap();
-        Config::set(&p, "profiles/qwen4-dealign.toml", &["measured"], measured).unwrap();
-        assert_eq!(Config::profile(&p, "qwen4-dealign").unwrap().measured.unwrap().decode_tps, 2.5);
+        std::fs::create_dir_all(p.config.join("profiles")).unwrap();
+        std::fs::write(p.config.join("profiles/test-model.toml"), tpl.to_string()).unwrap();
+        Config::set(&p, "profiles/test-model.toml", &["measured"], measured).unwrap();
+        assert_eq!(Config::profile(&p, "test-model").unwrap().measured.unwrap().decode_tps, 2.5);
         let c = Config::load(&p).unwrap();
         assert_eq!((c.tools.max_rounds, c.permission("shell")), (3, Permission::Deny));
         assert_eq!(c.permission("web_search"), Permission::Allow);
@@ -522,15 +526,19 @@ mod tests {
     fn profiles_load_and_override() {
         let dir = tempfile::tempdir().unwrap();
         let p = test_paths(dir.path());
-        for name in Config::profile_names(&p) {
-            Config::profile(&p, &name).unwrap();
-        }
-        Config::set(&p, "profiles/qwen4-dealign.toml", &["ctx"], Value::Integer(65536)).unwrap();
-        let prof = Config::profile(&p, "qwen4-dealign").unwrap();
-        assert_eq!((prof.ctx, prof.draft_tokens), (65536, Some(6)));
-        Config::edit(&p, "profiles/qwen4-dealign.toml", &[(&["ctx"], None), (&["spec"], Some(Value::String("".into())))]).unwrap();
-        let prof = Config::profile(&p, "qwen4-dealign").unwrap();
-        assert_eq!((prof.ctx, prof.spec), (131_072, None), "removed keys fall back, empty ones switch off");
+        assert!(Config::profile_names(&p).is_empty());
+        assert_eq!(Config::resolve_profile(&p, ""), "");
+        std::fs::create_dir_all(p.config.join("profiles")).unwrap();
+        std::fs::write(p.config.join("profiles/test-model.toml"), Config::template(EngineKind::Ninfer).to_string()).unwrap();
+        assert_eq!(Config::profile_names(&p), ["test-model"]);
+        assert_eq!(Config::resolve_profile(&p, ""), "test-model");
+        assert_eq!(Config::resolve_profile(&p, "missing"), "test-model");
+        Config::set(&p, "profiles/test-model.toml", &["ctx"], Value::Integer(131_072)).unwrap();
+        Config::set(&p, "profiles/test-model.toml", &["spec"], Value::String("mtp".into())).unwrap();
+        let prof = Config::profile(&p, "test-model").unwrap();
+        assert_eq!((prof.ctx, prof.spec.as_deref()), (131_072, Some("mtp")));
+        Config::edit(&p, "profiles/test-model.toml", &[(&["spec"], None)]).unwrap();
+        assert_eq!(Config::profile(&p, "test-model").unwrap().spec, None);
         for kind in EngineKind::ALL {
             let name = format!("new-{}", kind.name());
             std::fs::write(p.config.join(format!("profiles/{name}.toml")), Config::template(kind).to_string()).unwrap();

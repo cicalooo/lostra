@@ -1,5 +1,5 @@
 //! The profile editor: every setting of a model, with what it does. Changes are saved as they are made.
-use super::{App, Editor, Focus, Item, Overlay, Prompt, view};
+use super::{App, Editor, Focus, Item, Overlay, Prompt, theme, view};
 use crate::config::{Config, DEFAULT_CONFIG, EngineKind, Paths, expand, write_private};
 use crate::engine;
 use crate::model::{self, ModelInfo};
@@ -10,10 +10,32 @@ use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
 type Options = &'static [(&'static str, &'static str)];
+
+#[derive(Clone)]
+enum Key {
+    Static(&'static [&'static str]),
+    Owned(Vec<String>),
+}
+
+impl Key {
+    fn parts(&self) -> Vec<&str> {
+        match self {
+            Self::Static(s) => s.to_vec(),
+            Self::Owned(v) => v.iter().map(String::as_str).collect(),
+        }
+    }
+    fn eq_slice(&self, other: &[&str]) -> bool {
+        match self {
+            Self::Static(s) => *s == other,
+            Self::Owned(v) => v.len() == other.len() && v.iter().zip(other).all(|(a, b)| a == b),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -23,6 +45,11 @@ enum Kind {
     /// From, to, step, and where it starts when it was not set.
     Slide(f64, f64, f64, f64),
     Switch,
+    Theme,
+    CompactAt,
+    Unlock,
+    Text,
+    File,
     Model,
     Table,
     Projector,
@@ -35,35 +62,98 @@ enum Kind {
     PromptFile,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Field {
-    section: &'static str,
-    label: &'static str,
-    key: &'static [&'static str],
+    section: Cow<'static, str>,
+    label: Cow<'static, str>,
+    key: Key,
     kind: Kind,
-    about: &'static str,
+    about: Cow<'static, str>,
 }
 
 const fn f(section: &'static str, label: &'static str, key: &'static [&'static str], kind: Kind, about: &'static str) -> Field {
-    Field { section, label, key, kind, about }
+    Field { section: Cow::Borrowed(section), label: Cow::Borrowed(label), key: Key::Static(key), kind, about: Cow::Borrowed(about) }
 }
 
-const SHARED: &[Field] = &[
-    f("Chats", "Default profile", &["session", "default_profile"], Kind::Profile, "New chats start with this profile."),
-    f("Chats", "System prompt", &["session", "system_prompt"], Kind::Prompt, "Every profile without a prompt of its own uses this one. Your RULES.md is added after it."),
-    f("Chats", "Prompt file", &["session", "system_prompt_file"], Kind::PromptFile, "A markdown file used instead of the text above. It is read again for every reply, so you can edit it anywhere."),
-    f("Chats", "Compact by itself", &["session", "auto_compact"], Kind::Switch, "Shortens old turns for the model when the context fills up. You keep the whole chat."),
-    f("Folders", "Model folders", &["models", "dirs"], Kind::Words, "Where model files are looked for, in this order. Separate folders with spaces and put quotes around a name with spaces."),
-    f("Folders", "Open folders", &["tools", "roots"], Kind::Words, "Folders every chat may use. The folder you start Lostra in is added by itself, and the model can ask for others."),
-    f("Engines", "NInfer", &["engines", "ninfer"], Kind::Program, "Path of the program. Empty: the bundled one, then the one in $PATH."),
-    f("Engines", "llama.cpp", &["engines", "llama"], Kind::Program, "Path of llama-server. Empty: the bundled one, then the one in $PATH."),
-    f("Engines", "Strata", &["engines", "strata"], Kind::Program, "Path of the program. Empty: the bundled one, then the one in $PATH."),
-    f("Engines", "Basalt", &["engines", "basalt"], Kind::Program, "Path of the program. Empty: the one in $PATH."),
-    f("This window", "Copy on select", &["ui", "copy_on_select"], Kind::Switch, "Text you select with the mouse goes to the clipboard as soon as you let go."),
-    f("This window", "Bell when waiting", &["ui", "bell"], Kind::Switch, "Rings the terminal bell when a reply finishes in another chat or asks for permission."),
-    f("This window", "Editor", &["ui", "editor"], Kind::Editor, "Program opened by Ctrl+E and /prompt edit. Empty picks your desktop text editor, or nano in a terminal."),
-    f("This window", "Less motion", &["ui", "reduced_motion"], Kind::Switch, "Turns the animations off. Takes effect the next time you start Lostra."),
-    f("This window", "Send with", &["ui", "send_key"], Kind::Choice(&[("enter", "Alt+Enter adds a line"), ("alt+enter", "Enter adds a line")]), "The key that sends a message."),
+const PERM_CHOICES: Options = &[("allow", "runs without asking"), ("ask", "asks before running"), ("deny", "never allowed")];
+const UNLOCK_OPTIONS: Options = &[
+    ("keyring passphrase", "keyring, then passphrase"),
+    ("passphrase", "passphrase only"),
+    ("keyring", "keyring only"),
+];
+const COMPACT_PRESETS: &[[f64; 3]] = &[[0.50, 0.65, 0.80], [0.60, 0.75, 0.85], [0.70, 0.82, 0.92]];
+
+const UI_SETTINGS: &[Field] = &[
+    f("Appearance", "Theme", &["ui", "theme"], Kind::Theme, "Colors for Lostra. Enter opens a list with live preview."),
+    f("Appearance", "Images", &["ui", "images"], Kind::Switch, "Show inline image thumbnails (kitty, sixel or half-blocks)."),
+    f("Appearance", "Less motion", &["ui", "reduced_motion"], Kind::Switch, "Turns animations off."),
+    f("Input", "Send with", &["ui", "send_key"], Kind::Choice(&[("enter", "Alt+Enter adds a line"), ("alt+enter", "Enter adds a line")]), "The key that sends a message."),
+    f("Input", "Copy on select", &["ui", "copy_on_select"], Kind::Switch, "Text you select with the mouse goes to the clipboard as soon as you let go."),
+    f("Input", "Bell when waiting", &["ui", "bell"], Kind::Switch, "Rings the terminal bell when a reply finishes in another chat or asks for permission."),
+    f("Input", "Editor", &["ui", "editor"], Kind::Editor, "Program opened by Ctrl+E and /prompt edit. Empty picks your desktop text editor, or nano in a terminal."),
+];
+
+const CHAT_SETTINGS: &[Field] = &[
+    f("Chats", "Default profile", &["session", "default_profile"], Kind::Profile, "Active model profile for new chats and restarts."),
+    f("Compaction", "Compact by itself", &["session", "auto_compact"], Kind::Switch, "Shortens old turns for the model when the context fills up. You keep the whole chat."),
+    f("Compaction", "Compact at", &["session", "compact_at"], Kind::CompactAt, "Three increasing context fractions where old tool output, summaries and final trimming run."),
+    f("Compaction", "Keep recent turns", &["session", "keep_recent_turns"], Kind::Steps(&[2, 4, 6, 8, 12, 16, 24, 32]), "Recent turns kept untouched during compaction."),
+    f("Prompts", "System prompt", &["session", "system_prompt"], Kind::Prompt, "Every profile without a prompt of its own uses this one. Your RULES.md is added after it."),
+    f("Prompts", "Prompt file", &["session", "system_prompt_file"], Kind::PromptFile, "A markdown file used instead of the text above. It is read again for every reply, so you can edit it anywhere."),
+];
+
+const SECURITY_SETTINGS: &[Field] = &[
+    f("Vault", "Unlock method", &["security", "unlock"], Kind::Unlock, "How Lostra unlocks your encrypted store at startup."),
+    f("Vault", "Idle lock (min)", &["security", "idle_lock_minutes"], Kind::Steps(&[0, 5, 10, 15, 30, 60, 120, 240]), "Minutes of inactivity before Lostra locks itself. 0 turns auto-lock off."),
+    f("Clipboard", "Clear after (sec)", &["security", "clipboard_clear_seconds"], Kind::Steps(&[0, 10, 20, 30, 60, 120, 300]), "Seconds before copied text is cleared from the clipboard. 0 keeps it."),
+];
+
+const TOOL_SETTINGS: &[Field] = &[
+    f("Sandbox & limits", "Open folders", &["tools", "roots"], Kind::Words, "Folders every chat may use. The folder you start Lostra in is added by itself, and the model can ask for others."),
+    f("Sandbox & limits", "Denied paths", &["tools", "deny"], Kind::Words, "File names or globs file tools can never read or write, even inside an open folder."),
+    f("Sandbox & limits", "Max tool rounds", &["tools", "max_rounds"], Kind::Steps(&[5, 10, 15, 25, 40, 60, 100]), "Maximum tool call rounds per turn before Lostra pauses and asks."),
+    f("Sandbox & limits", "Timeout (sec)", &["tools", "timeout_seconds"], Kind::Steps(&[15, 30, 60, 120, 300, 600]), "Maximum seconds a single tool call may run."),
+    f("Tool permissions", "web_search", &["tools", "permissions", "web_search"], Kind::Choice(PERM_CHOICES), "Search the web through SearXNG."),
+    f("Tool permissions", "web_fetch", &["tools", "permissions", "web_fetch"], Kind::Choice(PERM_CHOICES), "Fetch and read a web page."),
+    f("Tool permissions", "web_map", &["tools", "permissions", "web_map"], Kind::Choice(PERM_CHOICES), "List URLs on a site through Firecrawl."),
+    f("Tool permissions", "web_crawl", &["tools", "permissions", "web_crawl"], Kind::Choice(PERM_CHOICES), "Crawl multiple pages through Firecrawl."),
+    f("Tool permissions", "read_file", &["tools", "permissions", "read_file"], Kind::Choice(PERM_CHOICES), "Read files inside open folders."),
+    f("Tool permissions", "list_dir", &["tools", "permissions", "list_dir"], Kind::Choice(PERM_CHOICES), "List folder contents."),
+    f("Tool permissions", "grep", &["tools", "permissions", "grep"], Kind::Choice(PERM_CHOICES), "Search file contents with regex."),
+    f("Tool permissions", "write_file", &["tools", "permissions", "write_file"], Kind::Choice(PERM_CHOICES), "Create or overwrite files."),
+    f("Tool permissions", "edit_file", &["tools", "permissions", "edit_file"], Kind::Choice(PERM_CHOICES), "Replace targeted text in files."),
+    f("Tool permissions", "shell", &["tools", "permissions", "shell"], Kind::Choice(PERM_CHOICES), "Run shell commands inside the sandbox."),
+    f("Tool permissions", "video_frames", &["tools", "permissions", "video_frames"], Kind::Choice(PERM_CHOICES), "Extract frames from attached videos."),
+    f("Tool permissions", "pdf_pages", &["tools", "permissions", "pdf_pages"], Kind::Choice(PERM_CHOICES), "Render pages from attached PDFs."),
+    f("Tool permissions", "session_search", &["tools", "permissions", "session_search"], Kind::Choice(PERM_CHOICES), "Search your saved chat history."),
+    f("Tool permissions", "notes", &["tools", "permissions", "notes"], Kind::Choice(PERM_CHOICES), "Read and update this chat's scratchpad."),
+    f("Tool permissions", "read_result", &["tools", "permissions", "read_result"], Kind::Choice(PERM_CHOICES), "Read stored output from earlier tool calls."),
+];
+
+const WEB_SETTINGS: &[Field] = &[
+    f("Web services", "SearXNG URL", &["web", "searxng_url"], Kind::Text, "Base URL of your SearXNG instance."),
+    f("Web services", "Firecrawl URL", &["web", "firecrawl_url"], Kind::Text, "Base URL of your Firecrawl instance."),
+    f("Web services", "Firecrawl key", &["web", "firecrawl_key_file"], Kind::File, "File containing a bearer token for Firecrawl, if required."),
+    f("Media", "Max video frames", &["media", "max_frames"], Kind::Steps(&[8, 16, 32, 64, 96, 128]), "Maximum frames sampled from an attached video."),
+    f("Media", "Tokens per frame", &["media", "tokens_per_frame"], Kind::Steps(&[250, 500, 1000, 1500, 2000]), "Estimated token budget per extracted video frame."),
+    f("Media", "Whisper model", &["media", "whisper_model"], Kind::File, "Path to a whisper.cpp model to transcribe video audio."),
+];
+
+const ENGINE_SETTINGS: &[Field] = &[
+    f("Model folders", "Model folders", &["models", "dirs"], Kind::Words, "Where model files are looked for, in this order. Separate folders with spaces and put quotes around a name with spaces."),
+    f("Engine binaries", "NInfer", &["engines", "ninfer"], Kind::Program, "Path of the program. Empty: the bundled one, then the one in $PATH."),
+    f("Engine binaries", "llama.cpp", &["engines", "llama"], Kind::Program, "Path of llama-server. Empty: the bundled one, then the one in $PATH."),
+    f("Engine binaries", "Strata", &["engines", "strata"], Kind::Program, "Path of the program. Empty: the bundled one, then the one in $PATH."),
+    f("Engine binaries", "Basalt", &["engines", "basalt"], Kind::Program, "Path of the program. Empty: the one in $PATH."),
+];
+
+const SETTINGS_PAGES: &[(&str, &str, &[Field])] = &[
+    ("interface", "Interface", UI_SETTINGS),
+    ("chats", "Chats & prompts", CHAT_SETTINGS),
+    ("security", "Security", SECURITY_SETTINGS),
+    ("tools", "Tools & access", TOOL_SETTINGS),
+    ("web", "Web & media", WEB_SETTINGS),
+    ("engines", "Models & engines", ENGINE_SETTINGS),
 ];
 
 const CONTEXTS: &[i64] = &[8192, 16384, 32768, 49152, 65536, 98304, 131072, 196608, 262144];
@@ -142,7 +232,7 @@ enum Ask {
 
 #[derive(Default)]
 pub struct State {
-    /// 0 is the shared settings.
+    /// 0..SETTINGS_PAGES.len() are settings pages; higher indices are user profiles.
     index: usize,
     field: usize,
     form: bool,
@@ -152,6 +242,7 @@ pub struct State {
     base: Table,
     ask: Ask,
     list_area: Rect,
+    list_rows: Vec<Option<usize>>,
     form_area: Rect,
     form_rows: Vec<Option<usize>>,
     scroll: usize,
@@ -164,12 +255,27 @@ const CLEAR_FIELD: &str = "\u{0}clear";
 const NEW_FROM_FILE: &str = "\u{0}new_file";
 const BROWSE_DIR_PREFIX: &str = "\u{0}dir:";
 
-fn clear_key(built_in: bool, base: &Table, key: &[&str]) -> Option<Value> {
-    (built_in && get(base, key).is_some()).then(|| Value::String(String::new()))
+fn is_required_key(key: &[&str]) -> bool {
+    matches!(key, ["engine"] | ["model"] | ["ctx"])
+        || key.first() == Some(&"sampling")
+        || matches!(key, ["mcp", _, "command"])
 }
 
-fn is_required_key(key: &[&str]) -> bool {
-    matches!(key, ["engine"] | ["model"] | ["ctx"]) || key.first() == Some(&"sampling")
+fn compact_triple(value: Option<&Value>) -> [f64; 3] {
+    let arr = value.and_then(Value::as_array);
+    let num = |i: usize, def: f64| {
+        arr.and_then(|a| a.get(i))
+            .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
+            .unwrap_or(def)
+    };
+    [num(0, 0.60), num(1, 0.75), num(2, 0.85)]
+}
+
+fn unlock_text(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
 }
 
 fn file_dialog_bin() -> Option<&'static str> {
@@ -395,7 +501,13 @@ pub fn open(app: &mut App, prompt_of: Option<&str>) {
     app.profiles = Some(State::default());
     load(app);
     let Some(s) = &mut app.profiles else { return };
-    s.index = s.names.iter().position(|n| n.0 == name).map_or(0, |i| i + 1);
+    if s.names.is_empty() && prompt_of.is_none() {
+        s.index = 0;
+        load(app);
+        app.say("No profiles yet — press n to add one from a model file");
+        return;
+    }
+    s.index = s.names.iter().position(|n| n.0 == name).map_or(0, |i| SETTINGS_PAGES.len() + i);
     load(app);
     if prompt_of.is_some()
         && let Some(s) = &mut app.profiles
@@ -403,6 +515,21 @@ pub fn open(app: &mut App, prompt_of: Option<&str>) {
         s.form = true;
         s.field = s.fields.iter().position(|f| f.kind == Kind::Prompt).unwrap_or(0);
     }
+}
+
+/// Open Lostra Settings directly, optionally focusing a category by slug or title prefix.
+pub fn open_settings(app: &mut App, section: &str) {
+    let q = section.trim().to_lowercase();
+    let idx = if q.is_empty() {
+        0
+    } else {
+        SETTINGS_PAGES
+            .iter()
+            .position(|(slug, title, _)| *slug == q || slug.starts_with(&q) || title.to_lowercase().starts_with(&q))
+            .unwrap_or(0)
+    };
+    app.profiles = Some(State { index: idx, form: !q.is_empty(), ..State::default() });
+    load(app);
 }
 
 /// Read everything again from the settings files.
@@ -413,17 +540,44 @@ pub fn reload(app: &mut App) {
 fn load(app: &mut App) {
     let Some(s) = &mut app.profiles else { return };
     s.names = Config::profile_names(&app.paths).into_iter().map(|n| (n.clone(), ready(&app.paths, &app.cfg, &n))).collect();
-    s.index = s.index.min(s.names.len());
-    match s.index.checked_sub(1).map(|i| s.names[i].0.clone()) {
+    s.index = s.index.min((SETTINGS_PAGES.len() + s.names.len()).saturating_sub(1));
+    match s.index.checked_sub(SETTINGS_PAGES.len()).and_then(|i| s.names.get(i)).map(|n| n.0.clone()) {
         None => {
             s.values = Table::try_from(&app.cfg).unwrap_or_default();
             s.base = DEFAULT_CONFIG.parse().unwrap_or_default();
-            s.fields = SHARED.to_vec();
+            let mut list = SETTINGS_PAGES[s.index].2.to_vec();
+            if SETTINGS_PAGES[s.index].0 == "engines" {
+                for name in app.cfg.mcp.keys() {
+                    let sec = format!("MCP: {name}");
+                    list.push(Field {
+                        section: Cow::Owned(sec.clone()),
+                        label: Cow::Borrowed("Permission"),
+                        key: Key::Owned(vec!["mcp".into(), name.clone(), "permission".into()]),
+                        kind: Kind::Choice(PERM_CHOICES),
+                        about: Cow::Borrowed("Permission level for tools from this MCP server."),
+                    });
+                    list.push(Field {
+                        section: Cow::Owned(sec.clone()),
+                        label: Cow::Borrowed("Command"),
+                        key: Key::Owned(vec!["mcp".into(), name.clone(), "command".into()]),
+                        kind: Kind::Text,
+                        about: Cow::Borrowed("Program launched over stdio for this MCP server."),
+                    });
+                    list.push(Field {
+                        section: Cow::Owned(sec),
+                        label: Cow::Borrowed("Arguments"),
+                        key: Key::Owned(vec!["mcp".into(), name.clone(), "args".into()]),
+                        kind: Kind::Words,
+                        about: Cow::Borrowed("Command-line arguments passed to this MCP server."),
+                    });
+                }
+            }
+            s.fields = list;
         }
         Some(name) => {
             s.values = Config::profile_table(&app.paths, &name).unwrap_or_default();
             let engine = engine_of(&s.values);
-            s.base = Config::built_in(&name).unwrap_or_else(|| Config::template(engine));
+            s.base = Config::template(engine);
             // What Lostra uses when a profile leaves these out.
             for table in [&mut s.values, &mut s.base] {
                 table.entry("reasoning_effort").or_insert_with(|| "high".into());
@@ -441,24 +595,25 @@ fn engine_of(values: &Table) -> EngineKind {
 }
 
 impl State {
+    fn is_settings(&self) -> bool {
+        self.index < SETTINGS_PAGES.len()
+    }
     fn name(&self) -> Option<&str> {
-        self.index.checked_sub(1).and_then(|i| self.names.get(i)).map(|n| n.0.as_str())
+        self.index.checked_sub(SETTINGS_PAGES.len()).and_then(|i| self.names.get(i)).map(|n| n.0.as_str())
     }
     fn file(&self) -> String {
         self.name().map_or("config.toml".into(), |n| format!("profiles/{n}.toml"))
     }
-    fn built_in(&self) -> bool {
-        self.name().is_none_or(|n| Config::built_in(n).is_some())
-    }
     fn current(&self) -> Option<Field> {
-        self.fields.get(self.field).copied()
+        self.fields.get(self.field).cloned()
     }
     fn value(&self, f: &Field) -> Option<&Value> {
-        // An empty text switches off what the built-in profile sets.
-        get(&self.values, f.key).filter(|v| v.as_str() != Some("") || matches!(f.kind, Kind::Choice(_)))
+        let parts = f.key.parts();
+        get(&self.values, &parts).filter(|v| v.as_str() != Some("") || matches!(f.kind, Kind::Choice(_)))
     }
     fn changed(&self, f: &Field) -> bool {
-        self.value(f) != get(&self.base, f.key).filter(|v| v.as_str() != Some(""))
+        let parts = f.key.parts();
+        self.value(f) != get(&self.base, &parts).filter(|v| v.as_str() != Some(""))
     }
 }
 
@@ -480,6 +635,19 @@ fn save(app: &mut App, changes: &[(&[&str], Option<Value>)]) -> Result<()> {
         return Err(e.context("not saved"));
     }
     app.reload_config()?;
+    if name.is_none()
+        && changes.iter().any(|(k, _)| *k == ["session", "default_profile"])
+        && let Ok(prof) = Config::profile(&app.paths, &app.cfg.session.default_profile)
+    {
+        let chosen = app.cfg.session.default_profile.clone();
+        app.profile = chosen.clone();
+        app.ctx = prof.ctx;
+        if let Some(id) = app.session_id()
+            && !app.busy()
+        {
+            app.send("session.update", serde_json::json!({"session": id, "profile": chosen}), &format!("{chosen} is now active"));
+        }
+    }
     load(app);
     Ok(())
 }
@@ -487,36 +655,34 @@ fn save(app: &mut App, changes: &[(&[&str], Option<Value>)]) -> Result<()> {
 /// Store a value, or go back to the default with None.
 fn set(app: &mut App, f: &Field, value: Option<Value>) -> Result<()> {
     let Some(s) = &app.profiles else { return Ok(()) };
-    let base = get(&s.base, f.key).cloned();
+    let parts = f.key.parts();
+    let base = get(&s.base, &parts).cloned();
     let value = match value {
         Some(v) if v.as_str() == Some("") && base.is_none() => None,
         Some(v) => Some(v),
-        None if s.built_in() => None,
-        None if is_required_key(f.key) => base,
+        None if s.is_settings() => None,
+        None if is_required_key(&parts) => base,
         None => None,
     };
-    if f.key == ["engine"] {
+    if f.key.eq_slice(&["engine"]) {
         let Some(kind) = value.as_ref().and_then(Value::as_str).and_then(|n| EngineKind::ALL.into_iter().find(|k| k.name() == n)) else { return Ok(()) };
         // Another engine reads other files and knows other formats, so those settings start over.
         let template = Config::template(kind);
         let keys = ["model", "ngram_table", "ngram_residency", "expert_residency", "mmproj", "spec", "draft_tokens", "kv_dtype", "extra_args"];
         let keys: Vec<[&str; 1]> = keys.iter().map(|k| [*k]).collect();
         let mut changes: Vec<(&[&str], Option<Value>)> = keys.iter().map(|k| (&k[..], template.get(k[0]).cloned())).collect();
-        changes.push((f.key, value));
+        changes.push((&parts, value));
         return save(app, &changes);
     }
-    save(app, &[(f.key, value)])
+    save(app, &[(&parts, value)])
 }
 
 /// Left and right: the next value of a setting.
 fn step(app: &mut App, up: bool) -> Result<()> {
-    let Some((f, now)) = app.profiles.as_ref().and_then(|s| s.current().map(|f| (f, s.value(&f).cloned()))) else { return Ok(()) };
+    let Some((f, now)) = app.profiles.as_ref().and_then(|s| s.current().map(|f| (f.clone(), s.value(&f).cloned()))) else { return Ok(()) };
     let next = match f.kind {
         Kind::Switch => Value::Boolean(!now.and_then(|v| v.as_bool()).unwrap_or(false)),
         Kind::Choice(options) => {
-            if f.key == ["engine"] && app.profiles.as_ref().is_some_and(State::built_in) {
-                bail!("a built-in profile keeps its engine; press n to make a new one");
-            }
             let now = now.as_ref().and_then(Value::as_str).unwrap_or("");
             let at = options.iter().position(|o| o.0 == now);
             let to = match (at, up) {
@@ -525,6 +691,35 @@ fn step(app: &mut App, up: bool) -> Result<()> {
                 (Some(i), false) => (i + options.len() - 1) % options.len(),
             };
             options[to].0.into()
+        }
+        Kind::Theme => {
+            let names = theme::names(&app.paths);
+            if names.is_empty() {
+                return Ok(());
+            }
+            let at = names.iter().position(|n| Some(n.as_str()) == now.as_ref().and_then(Value::as_str)).unwrap_or(0);
+            let to = if up { at + 1 } else { at + names.len() - 1 } % names.len();
+            names[to].clone().into()
+        }
+        Kind::CompactAt => {
+            let cur = compact_triple(now.as_ref());
+            let at = COMPACT_PRESETS.iter().position(|p| p.iter().zip(cur).all(|(a, b)| (a - b).abs() < 0.001));
+            let to = match (at, up) {
+                (None, _) => 1,
+                (Some(i), true) => (i + 1) % COMPACT_PRESETS.len(),
+                (Some(i), false) => (i + COMPACT_PRESETS.len() - 1) % COMPACT_PRESETS.len(),
+            };
+            Value::Array(COMPACT_PRESETS[to].into_iter().map(Value::Float).collect())
+        }
+        Kind::Unlock => {
+            let cur = unlock_text(now.as_ref());
+            let at = UNLOCK_OPTIONS.iter().position(|o| o.0 == cur);
+            let to = match (at, up) {
+                (None, _) => 0,
+                (Some(i), true) => (i + 1) % UNLOCK_OPTIONS.len(),
+                (Some(i), false) => (i + UNLOCK_OPTIONS.len() - 1) % UNLOCK_OPTIONS.len(),
+            };
+            Value::Array(UNLOCK_OPTIONS[to].0.split_whitespace().map(|w| Value::String(w.into())).collect())
         }
         Kind::Steps(list) => {
             let to = match now.and_then(|v| v.as_integer()) {
@@ -542,6 +737,10 @@ fn step(app: &mut App, up: bool) -> Result<()> {
         }
         Kind::Profile => {
             let names = Config::profile_names(&app.paths);
+            if names.is_empty() {
+                app.say("No profiles yet — press n to add one from a model file");
+                return Ok(());
+            }
             let at = names.iter().position(|n| Some(n.as_str()) == now.as_ref().and_then(Value::as_str)).unwrap_or(0);
             let to = if up { at + 1 } else { at + names.len() - 1 } % names.len();
             names[to].clone().into()
@@ -562,20 +761,37 @@ fn ask(app: &mut App, title: &str, hint: &str, value: String, about: Ask) {
 
 /// Enter: change the value in the way that suits it.
 fn enter(app: &mut App) -> Result<()> {
-    let Some((f, now, engine)) = app.profiles.as_ref().and_then(|s| s.current().map(|f| (f, s.value(&f).map(show), engine_of(&s.values)))) else { return Ok(()) };
+    let Some((f, now, engine)) = app.profiles.as_ref().and_then(|s| s.current().map(|f| (f.clone(), s.value(&f).map(show), engine_of(&s.values)))) else { return Ok(()) };
     let raw = app.profiles.as_ref().and_then(|s| s.value(&f)).and_then(Value::as_str).unwrap_or("").to_string();
     match f.kind {
         Kind::Switch => return step(app, true),
         Kind::Choice(options) => {
-            if f.key == ["engine"] && app.profiles.as_ref().is_some_and(State::built_in) {
-                return step(app, true);
-            }
             let items = options.iter().map(|(v, about)| Item { label: if v.is_empty() { "off" } else { v }.into(), detail: if v.is_empty() { "" } else { about }.to_string(), value: v.to_string() });
-            app.pick(f.label, "profile", items.collect());
+            app.pick(&f.label, "profile", items.collect());
+        }
+        Kind::Theme => {
+            let items = theme::names(&app.paths).into_iter().map(|n| Item { label: n.clone(), detail: String::new(), value: n }).collect();
+            app.pick("Theme", "theme", items);
+            return Ok(());
+        }
+        Kind::Unlock => {
+            let items = UNLOCK_OPTIONS.iter().map(|(v, about)| Item { label: (*v).into(), detail: (*about).into(), value: (*v).into() }).collect();
+            app.pick("Unlock method", "profile", items);
+        }
+        Kind::CompactAt => {
+            let cur = compact_triple(app.profiles.as_ref().and_then(|s| s.value(&f)));
+            let text = format!("{:.2} {:.2} {:.2}", cur[0], cur[1], cur[2]);
+            ask(app, &f.label, "Three increasing fractions between 0 and 1, e.g. 0.60 0.75 0.85. Empty restores default.", text, Ask::Field);
+            return Ok(());
         }
         Kind::Profile => {
-            let items = Config::profile_names(&app.paths).into_iter().map(|n| Item { label: n.clone(), detail: String::new(), value: n });
-            app.pick(f.label, "profile", items.collect());
+            let names = Config::profile_names(&app.paths);
+            if names.is_empty() {
+                app.say("No profiles yet — press n to add one from a model file");
+                return Ok(());
+            }
+            let items = names.into_iter().map(|n| Item { label: n.clone(), detail: String::new(), value: n });
+            app.pick(&f.label, "profile", items.collect());
         }
         Kind::Model | Kind::Table | Kind::Projector => {
             let mut items: Vec<Item> = model_files(&app.cfg, engine, f.kind)
@@ -591,6 +807,18 @@ fn enter(app: &mut App) -> Result<()> {
                 items.push(Item { label: "None (clear)".into(), detail: "remove this file".into(), value: CLEAR_FIELD.into() });
             }
             app.pick(&format!("{} for {}", f.label, engine.name()), "profile", items);
+        }
+        Kind::File => {
+            let mut items = Vec::new();
+            if file_dialog_bin().is_some() {
+                items.push(Item { label: "Open file picker…".into(), detail: "desktop dialog".into(), value: OPEN_DIALOG.into() });
+            }
+            items.push(Item { label: "Browse folders…".into(), detail: "in terminal".into(), value: BROWSE_FOLDERS.into() });
+            items.push(Item { label: "Type or paste a path".into(), detail: "file:// URLs work too".into(), value: TYPE_A_PATH.into() });
+            if !raw.is_empty() {
+                items.push(Item { label: "None (clear)".into(), detail: "remove this file".into(), value: CLEAR_FIELD.into() });
+            }
+            app.pick(&f.label, "profile", items);
         }
         Kind::PromptFile => {
             let mut items = Vec::new();
@@ -646,6 +874,7 @@ fn enter(app: &mut App) -> Result<()> {
             let hint = match f.kind {
                 Kind::Steps(_) => "A whole number, or one with K. Empty goes back to the default.",
                 Kind::Slide(min, max, ..) => &format!("{min} to {max}. Empty goes back to the default."),
+                Kind::Text => "Enter saves. Empty goes back to the default.",
                 Kind::PromptFile => "Path of a markdown file. Empty uses no file.",
                 Kind::Program => "Path of the program. Empty finds it by itself.",
                 _ => "Separate with spaces; quote what contains spaces. Empty goes back to the default.",
@@ -655,7 +884,7 @@ fn enter(app: &mut App) -> Result<()> {
                 Kind::Words | Kind::Slide(..) => now.unwrap_or_default(),
                 _ => raw,
             };
-            ask(app, f.label, hint, text, Ask::Field);
+            ask(app, &f.label, hint, text, Ask::Field);
             return Ok(());
         }
     }
@@ -671,14 +900,22 @@ fn parse(f: &Field, text: &str) -> Result<Option<Value>> {
     if t.is_empty() && !matches!(f.kind, Kind::Choice(_)) {
         return Ok(None);
     }
+    let parts = f.key.parts();
     Ok(Some(match f.kind {
         Kind::Steps(_) => {
             let (number, unit) = t.strip_suffix(['k', 'K']).map_or((t, 1), |n| (n, 1024));
             let n = number.trim().parse::<i64>().ok().and_then(|n| n.checked_mul(unit)).context("that is not a whole number")?;
-            let range = match f.key {
+            let range = match parts.as_slice() {
                 ["ctx"] => 1024..=1_048_576,
                 ["draft_tokens"] => 1..=15,
                 ["image_budget_px"] => 50_000..=20_000_000,
+                ["session", "keep_recent_turns"] => 1..=200,
+                ["security", "idle_lock_minutes"] => 0..=1440,
+                ["security", "clipboard_clear_seconds"] => 0..=3600,
+                ["tools", "max_rounds"] => 1..=500,
+                ["tools", "timeout_seconds"] => 1..=3600,
+                ["media", "max_frames"] => 1..=512,
+                ["media", "tokens_per_frame"] => 64..=10_000,
                 _ => 0..=1000,
             };
             if !range.contains(&n) {
@@ -693,8 +930,35 @@ fn parse(f: &Field, text: &str) -> Result<Option<Value>> {
             }
             Value::Float(x)
         }
+        Kind::CompactAt => {
+            let vals: Vec<f64> = t
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse::<f64>().ok().context("use three numbers like 0.60 0.75 0.85"))
+                .collect::<Result<_>>()?;
+            if vals.len() != 3 || !(0.0 < vals[0] && vals[0] < vals[1] && vals[1] < vals[2] && vals[2] < 1.0) {
+                bail!("compact_at needs three increasing fractions between 0 and 1 (for example 0.60 0.75 0.85)");
+            }
+            Value::Array(vals.into_iter().map(Value::Float).collect())
+        }
+        Kind::Unlock => {
+            let mut methods: Vec<Value> = Vec::new();
+            for w in t.split_whitespace() {
+                if !matches!(w, "keyring" | "passphrase") {
+                    bail!("unlock supports keyring and passphrase");
+                }
+                let v = Value::String(w.into());
+                if !methods.contains(&v) {
+                    methods.push(v);
+                }
+            }
+            if methods.is_empty() {
+                bail!("choose keyring, passphrase, or both");
+            }
+            Value::Array(methods)
+        }
         Kind::Words => {
-            let clean = matches!(f.key, ["models", "dirs"] | ["tools", "roots"]);
+            let clean = matches!(parts.as_slice(), ["models", "dirs"] | ["tools", "roots"]);
             let list = words(t)?.into_iter().map(|w| Value::String(if clean { model::clean_path(&w) } else { w })).collect();
             Value::Array(list)
         }
@@ -703,7 +967,7 @@ fn parse(f: &Field, text: &str) -> Result<Option<Value>> {
             std::fs::read_to_string(expand(&t)).with_context(|| format!("cannot use {t}"))?;
             full_path(&t)?
         }
-        Kind::Program | Kind::Model | Kind::Table | Kind::Projector => {
+        Kind::Program | Kind::Model | Kind::Table | Kind::Projector | Kind::File => {
             let t = model::clean_path(t);
             if t.contains('/') {
                 let path = expand(&t);
@@ -747,12 +1011,12 @@ fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
     }
     let stored = real.as_ref().map_or_else(|| cleaned.clone(), |p| stored_model_path(&app.cfg, p));
     let info = real.as_ref().map(|p| model::inspect(p)).unwrap_or_default();
-    let (cur_engine, built_in, base) = {
+    let (cur_engine, base) = {
         let s = app.profiles.as_ref().context("no profile is open")?;
-        (engine_of(&s.values), s.built_in(), s.base.clone())
+        (engine_of(&s.values), s.base.clone())
     };
-    let engine = match (built_in, info.engine) {
-        (false, Some(det)) if det != cur_engine && !(cur_engine == EngineKind::Strata && det == EngineKind::Llama) => det,
+    let engine = match info.engine {
+        Some(det) if det != cur_engine && !(cur_engine == EngineKind::Strata && det == EngineKind::Llama) => det,
         _ => cur_engine,
     };
     let mut notes: Vec<String> = Vec::new();
@@ -779,7 +1043,7 @@ fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
                 notes.push("experts in RAM".into());
                 Some(Value::String("host".into()))
             } else {
-                clear_key(built_in, &base, &["expert_residency"])
+                None
             };
             let aux = real.as_ref().filter(|_| info.needs_ngram).and_then(|p| model::sibling_aux(p, "ngram", "ninfer"));
             ngram_table_val = match aux {
@@ -791,23 +1055,19 @@ fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
                     if info.needs_ngram {
                         notes.push("pick n-gram table".into());
                     }
-                    clear_key(built_in, &base, &["ngram_table"])
+                    None
                 }
             };
-            ngram_res_val = if info.needs_ngram {
-                get(&base, &["ngram_residency"]).cloned()
-            } else {
-                clear_key(built_in, &base, &["ngram_residency"])
-            };
+            ngram_res_val = if info.needs_ngram { get(&base, &["ngram_residency"]).cloned() } else { None };
             spec_val = match &info.spec {
                 Some(s) => {
                     notes.push(s.clone());
                     Some(Value::String(s.clone()))
                 }
-                None => clear_key(built_in, &base, &["spec"]),
+                None => None,
             };
-            draft_val = clear_key(built_in, &base, &["draft_tokens"]);
-            kv_val = clear_key(built_in, &base, &["kv_dtype"]);
+            draft_val = None;
+            kv_val = None;
             let ctx = info.max_ctx.map_or(65_536, |m| m.clamp(4096, 65_536)) as i64;
             notes.push(format!("{}K ctx", ctx / 1024));
             ctx_val = Some(Value::Integer(ctx));
@@ -825,13 +1085,10 @@ fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
         EngineKind::Llama => {
             let mm = real.as_ref().and_then(|p| model::sibling_aux(p, "mmproj", "gguf"));
             let has_mm = mm.is_some();
-            mmproj_val = match mm {
-                Some(p) => {
-                    notes.push("vision".into());
-                    Some(Value::String(stored_model_path(&app.cfg, &p)))
-                }
-                None => clear_key(built_in, &base, &["mmproj"]),
-            };
+            mmproj_val = mm.map(|p| {
+                notes.push("vision".into());
+                Value::String(stored_model_path(&app.cfg, &p))
+            });
             vision_val = Some(Value::Boolean(has_mm));
             let args: Vec<&str> = if big_moe {
                 notes.push("cpu-moe".into());
@@ -853,13 +1110,10 @@ fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
         EngineKind::Strata => {
             let mm = real.as_ref().and_then(|p| model::sibling_aux(p, "mmproj", "gguf"));
             let has_mm = mm.is_some();
-            mmproj_val = match mm {
-                Some(p) => {
-                    notes.push("vision".into());
-                    Some(Value::String(stored_model_path(&app.cfg, &p)))
-                }
-                None => clear_key(built_in, &base, &["mmproj"]),
-            };
+            mmproj_val = mm.map(|p| {
+                notes.push("vision".into());
+                Value::String(stored_model_path(&app.cfg, &p))
+            });
             vision_val = Some(Value::Boolean(has_mm));
             let ctx = info.max_ctx.map_or(32_768, |m| m.clamp(4096, 32_768)) as i64;
             notes.push(format!("{}K ctx", ctx / 1024));
@@ -880,7 +1134,7 @@ fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
                 notes.push("PLE on disk".into());
                 Some(Value::String("disk".into()))
             } else {
-                clear_key(built_in, &base, &["ngram_residency"])
+                None
             };
             ctx_val = Some(Value::Integer(65_536));
             notes.push("64K ctx".into());
@@ -912,8 +1166,8 @@ pub fn picked_file(app: &mut App, path: Option<PathBuf>) -> Result<()> {
 
 /// Handle a model file path pasted or dragged directly onto the profile editor.
 pub fn drop_file(app: &mut App, path: PathBuf) -> Result<()> {
-    let Some(index) = app.profiles.as_ref().map(|s| s.index) else { return Ok(()) };
-    if index == 0 {
+    let Some(is_settings) = app.profiles.as_ref().map(State::is_settings) else { return Ok(()) };
+    if is_settings {
         let info = model::inspect(&path);
         let suggested = model::suggested_name(&path, &info);
         ask(app, "Name of the new profile", "Letters, digits, dots and dashes.", suggested, Ask::NameFile(path, info));
@@ -928,15 +1182,22 @@ pub fn answered(app: &mut App, text: String) -> Result<()> {
     let Some(s) = &mut app.profiles else { return Ok(()) };
     let about = std::mem::take(&mut s.ask);
     let current = s.current();
-    let (engine, raw, built_in, base) = (engine_of(&s.values), current.as_ref().and_then(|f| s.value(f)).and_then(Value::as_str).unwrap_or("").to_string(), s.built_in(), s.base.clone());
-    let title = current.as_ref().map_or("Choose a model file", |f| f.label);
+    let (engine, raw) = (engine_of(&s.values), current.as_ref().and_then(|f| s.value(f)).and_then(Value::as_str).unwrap_or("").to_string());
+    let title = current.as_ref().map_or("Choose a model file", |f| f.label.as_ref()).to_string();
     match about {
         Ask::Nothing => Ok(()),
         Ask::Field | Ask::NewFile if text == OPEN_DIALOG => {
             let for_new = about == Ask::NewFile;
-            let is_prompt_file = !for_new && current.is_some_and(|f| f.kind == Kind::PromptFile);
-            let exts = if is_prompt_file { &["md", "txt"][..] } else { filter_exts((!for_new).then_some(engine)) };
-            let dir = if is_prompt_file {
+            let is_prompt_file = !for_new && current.as_ref().is_some_and(|f| f.kind == Kind::PromptFile);
+            let is_any_file = !for_new && current.as_ref().is_some_and(|f| f.kind == Kind::File);
+            let exts = if is_prompt_file {
+                &["md", "txt"][..]
+            } else if is_any_file {
+                &[]
+            } else {
+                filter_exts((!for_new).then_some(engine))
+            };
+            let dir = if is_prompt_file || is_any_file {
                 let p = expand(&model::clean_path(&raw));
                 p.parent().filter(|d| !raw.is_empty() && d.is_dir()).map_or_else(|| app.paths.config.clone(), Path::to_path_buf)
             } else {
@@ -945,21 +1206,28 @@ pub fn answered(app: &mut App, text: String) -> Result<()> {
             if let Some(s) = &mut app.profiles {
                 s.ask = about;
             }
-            spawn_file_dialog(app, title, dir, exts);
+            spawn_file_dialog(app, &title, dir, exts);
             app.say("Choose a file in the dialog…");
             Ok(())
         }
         Ask::Field | Ask::NewFile if text == BROWSE_FOLDERS => {
             let for_new = about == Ask::NewFile;
-            let is_prompt_file = !for_new && current.is_some_and(|f| f.kind == Kind::PromptFile);
-            let exts = if is_prompt_file { &["md", "txt"][..] } else { filter_exts((!for_new).then_some(engine)) };
-            let dir = if is_prompt_file {
+            let is_prompt_file = !for_new && current.as_ref().is_some_and(|f| f.kind == Kind::PromptFile);
+            let is_any_file = !for_new && current.as_ref().is_some_and(|f| f.kind == Kind::File);
+            let exts = if is_prompt_file {
+                &["md", "txt"][..]
+            } else if is_any_file {
+                &[]
+            } else {
+                filter_exts((!for_new).then_some(engine))
+            };
+            let dir = if is_prompt_file || is_any_file {
                 let p = expand(&model::clean_path(&raw));
                 p.parent().filter(|d| !raw.is_empty() && d.is_dir()).map_or_else(|| app.paths.config.clone(), Path::to_path_buf)
             } else {
                 start_browse_dir(app, (!for_new).then_some(raw.as_str()))
             };
-            let kind = (!for_new && !is_prompt_file).then(|| current.map(|f| f.kind)).flatten();
+            let kind = (!for_new && !is_prompt_file && !is_any_file).then(|| current.as_ref().map(|f| f.kind)).flatten();
             if let Some(s) = &mut app.profiles {
                 s.ask = about;
             }
@@ -969,9 +1237,16 @@ pub fn answered(app: &mut App, text: String) -> Result<()> {
         Ask::Field | Ask::NewFile if text.starts_with(BROWSE_DIR_PREFIX) => {
             let dir = PathBuf::from(&text[BROWSE_DIR_PREFIX.len()..]);
             let for_new = about == Ask::NewFile;
-            let is_prompt_file = !for_new && current.is_some_and(|f| f.kind == Kind::PromptFile);
-            let exts = if is_prompt_file { &["md", "txt"][..] } else { filter_exts((!for_new).then_some(engine)) };
-            let kind = (!for_new && !is_prompt_file).then(|| current.map(|f| f.kind)).flatten();
+            let is_prompt_file = !for_new && current.as_ref().is_some_and(|f| f.kind == Kind::PromptFile);
+            let is_any_file = !for_new && current.as_ref().is_some_and(|f| f.kind == Kind::File);
+            let exts = if is_prompt_file {
+                &["md", "txt"][..]
+            } else if is_any_file {
+                &[]
+            } else {
+                filter_exts((!for_new).then_some(engine))
+            };
+            let kind = (!for_new && !is_prompt_file && !is_any_file).then(|| current.as_ref().map(|f| f.kind)).flatten();
             if let Some(s) = &mut app.profiles {
                 s.ask = about;
             }
@@ -991,14 +1266,14 @@ pub fn answered(app: &mut App, text: String) -> Result<()> {
         }
         Ask::Field if text == CLEAR_FIELD => {
             let f = current.context("no field selected")?;
-            set(app, &f, clear_key(built_in, &base, f.key))
+            set(app, &f, None)
         }
         Ask::Field if text == TYPE_A_PATH => {
             let f = current.context("no field selected")?;
-            ask(app, f.label, "A full path, file:// URL, or a name in one of your model folders.", raw, Ask::Typed);
+            ask(app, &f.label, "A full path, file:// URL, or a name in one of your model folders.", raw, Ask::Typed);
             Ok(())
         }
-        Ask::Field | Ask::Typed if current.is_some_and(|f| f.kind == Kind::Model) => attach_model(app, &text),
+        Ask::Field | Ask::Typed if current.as_ref().is_some_and(|f| f.kind == Kind::Model) => attach_model(app, &text),
         Ask::Field | Ask::Typed => {
             let f = current.context("no field selected")?;
             let value = parse(&f, &text)?;
@@ -1026,15 +1301,19 @@ pub fn answered(app: &mut App, text: String) -> Result<()> {
         Ask::NameFile(path, info) => create_from_file(app, text.trim(), &path, &info),
         Ask::Delete => {
             let (name, file) = (s.name().unwrap_or("").to_string(), app.paths.config.join(s.file()));
-            let word = if s.built_in() { "reset" } else { "delete" };
-            if text.trim() != word {
+            if text.trim() != "delete" {
                 app.say("Nothing was changed");
                 return Ok(());
             }
             std::fs::remove_file(&file)?;
+            if name == app.cfg.session.default_profile || name == app.profile {
+                let next = Config::profile_names(&app.paths).into_iter().next().unwrap_or_default();
+                Config::set(&app.paths, "config.toml", &["session", "default_profile"], Value::String(next.clone()))?;
+                app.profile = next;
+            }
             app.reload_config()?;
             load(app);
-            app.say(if word == "reset" { format!("{name} is back to its defaults") } else { format!("Deleted {name}") });
+            app.say(format!("Deleted {name}"));
             Ok(())
         }
     }
@@ -1054,11 +1333,16 @@ fn create_from_file(app: &mut App, name: &str, path: &Path, info: &ModelInfo) ->
     write_private(&out_path, toml::to_string(&table)?.as_bytes())?;
     load(app);
     if let Some(s) = &mut app.profiles {
-        s.index = s.names.iter().position(|n| n.0 == name).map_or(0, |i| i + 1);
+        s.index = s.names.iter().position(|n| n.0 == name).map_or(0, |i| SETTINGS_PAGES.len() + i);
         (s.form, s.scroll) = (true, 0);
     }
     load(app);
-    attach_model(app, &path.display().to_string())
+    attach_model(app, &path.display().to_string())?;
+    if app.cfg.session.default_profile.is_empty() || Config::profile_table(&app.paths, &app.cfg.session.default_profile).is_err() {
+        app.select_profile(name, true)?;
+        load(app);
+    }
+    Ok(())
 }
 
 fn create(app: &mut App, name: &str, from: &str) -> Result<()> {
@@ -1081,12 +1365,16 @@ fn create(app: &mut App, name: &str, from: &str) -> Result<()> {
     write_private(&path, toml::to_string(&table)?.as_bytes())?;
     load(app);
     if let Some(s) = &mut app.profiles {
-        s.index = s.names.iter().position(|n| n.0 == name).map_or(0, |i| i + 1);
+        s.index = s.names.iter().position(|n| n.0 == name).map_or(0, |i| SETTINGS_PAGES.len() + i);
         (s.form, s.scroll) = (true, 0);
     }
     load(app);
     if let Some(s) = &mut app.profiles {
         s.field = s.fields.iter().position(|f| f.kind == Kind::Model).unwrap_or(0);
+    }
+    if app.cfg.session.default_profile.is_empty() || Config::profile_table(&app.paths, &app.cfg.session.default_profile).is_err() {
+        app.select_profile(name, true)?;
+        load(app);
     }
     app.say(format!("Created {name}. Pick its model file next"));
     Ok(())
@@ -1122,7 +1410,7 @@ fn launch_text(app: &App, name: &str) -> String {
 pub async fn on_key(app: &mut App, k: KeyEvent) -> Result<()> {
     let Some(s) = &mut app.profiles else { return Ok(()) };
     let name = s.name().map(str::to_string);
-    let rows = if s.form { s.fields.len() } else { s.names.len() + 1 };
+    let rows = if s.form { s.fields.len() } else { SETTINGS_PAGES.len() + s.names.len() };
     let at = if s.form { s.field } else { s.index };
     let to = match k.code {
         KeyCode::Down | KeyCode::Char('j') => Some((at + 1) % rows.max(1)),
@@ -1169,8 +1457,10 @@ pub async fn on_key(app: &mut App, k: KeyEvent) -> Result<()> {
             let default = app.cfg.session.default_profile.clone();
             let mut items = vec![
                 Item { label: "From a model file…".into(), detail: "auto-detect engine & settings".into(), value: NEW_FROM_FILE.into() },
-                Item { label: format!("Like {default}"), detail: "all of its settings".into(), value: default },
             ];
+            if !default.is_empty() && Config::profile_table(&app.paths, &default).is_ok() {
+                items.push(Item { label: format!("Like {default}"), detail: "all of its settings".into(), value: default });
+            }
             let about = ["for .ninfer files", "llama.cpp, for .gguf files", "for .gguf files", "for .basalt packs"];
             items.extend(EngineKind::ALL.iter().zip(about).map(|(k, about)| Item { label: format!("New {}", k.name()), detail: about.into(), value: k.name().into() }));
             app.pick("New profile", "profile", items);
@@ -1180,37 +1470,17 @@ pub async fn on_key(app: &mut App, k: KeyEvent) -> Result<()> {
             return answered(app, name);
         }
         (KeyCode::Char('d'), Some(name)) => {
-            Config::set(&app.paths, "config.toml", &["session", "default_profile"], name.clone().into())?;
-            if app.view.is_none() {
-                app.profile = name.clone();
-            }
-            app.reload_config()?;
+            app.select_profile(&name, true)?;
             load(app);
-            app.say(format!("New chats start with {name}"));
         }
         (KeyCode::Char('u'), Some(name)) => {
             app.profiles = None;
             app.focus = Focus::Input;
             Box::pin(app.act("model", &name)).await?;
-            if app.view.is_none() {
-                app.say(format!("{name} answers in this new chat"));
-            }
         }
         (KeyCode::Char('l'), Some(name)) => app.overlay = Overlay::Text { title: format!("How {name} starts"), text: launch_text(app, &name), scroll: 0 },
         (KeyCode::Char('x'), Some(name)) => {
-            if !app.paths.config.join(s.file()).exists() {
-                bail!("{name} is built in and has no changes to take back");
-            }
-            let built_in = s.built_in();
-            if !built_in && name == app.cfg.session.default_profile {
-                bail!("{name} is the default profile; make another one the default first");
-            }
-            let (title, hint) = if built_in {
-                (format!("Reset {name}?"), "Takes back every change you made to it. Type reset to confirm.")
-            } else {
-                (format!("Delete {name}?"), "Chats that use it will need another profile. The model file stays. Type delete to confirm.")
-            };
-            ask(app, &title, hint, String::new(), Ask::Delete);
+            ask(app, &format!("Delete {name}?"), "The model file stays. Type delete to confirm.", String::new(), Ask::Delete);
         }
         (KeyCode::Char('c' | 'd' | 'u' | 'l' | 'x'), None) => app.say("Choose a profile on the left first"),
         _ => {}
@@ -1236,9 +1506,8 @@ pub fn on_mouse(app: &mut App, m: MouseEvent) -> Result<()> {
         }
         MouseEventKind::Down(MouseButton::Left) if s.list_area.contains(at) => {
             let row = (m.row - s.list_area.y) as usize;
-            let row = if row == 0 { Some(0) } else { row.checked_sub(1).filter(|r| (1..=s.names.len()).contains(r)) };
-            if let Some(row) = row {
-                (s.index, s.form, s.field, s.scroll) = (row, false, 0, 0);
+            if let Some(Some(idx)) = s.list_rows.get(row).copied() {
+                (s.index, s.form, s.field, s.scroll) = (idx, false, 0, 0);
                 load(app);
             }
         }
@@ -1268,9 +1537,23 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
         (true, false) => Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
         _ => Style::new().fg(t.text),
     };
-    let mut lines = vec![Line::styled(format!("{:<width$}", "Shared settings"), mark(s.index == 0, !s.form)), Line::default()];
+    let mut lines = vec![Line::styled("Settings", Style::new().fg(t.muted).add_modifier(Modifier::BOLD))];
+    s.list_rows = vec![None];
+    for (i, (_, title, _)) in SETTINGS_PAGES.iter().enumerate() {
+        lines.push(Line::styled(format!("{:<width$}", format!("  {title}")), mark(s.index == i, !s.form)));
+        s.list_rows.push(Some(i));
+    }
+    lines.push(Line::default());
+    s.list_rows.push(None);
+    lines.push(Line::styled("Profiles", Style::new().fg(t.muted).add_modifier(Modifier::BOLD)));
+    s.list_rows.push(None);
+    if s.names.is_empty() {
+        lines.push(Line::styled("  none — press n to add", muted));
+        s.list_rows.push(None);
+    }
     for (i, (name, state)) in s.names.iter().enumerate() {
-        let on = s.index == i + 1;
+        let idx = SETTINGS_PAGES.len() + i;
+        let on = s.index == idx;
         let style = mark(on, !s.form);
         let star = if *name == app.cfg.session.default_profile { "default " } else { "" };
         let (note, color) = match state {
@@ -1278,9 +1561,10 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
             Err(e) => (e.clone(), t.warning),
         };
         let side = format!("{star}{note}");
-        let label = view::clip_width(name, width.saturating_sub(side.len() + 1));
-        let pad = width.saturating_sub(label.chars().count() + side.len());
-        lines.push(Line::from(vec![Span::styled(format!("{label}{}", " ".repeat(pad)), style), Span::styled(side, if on && !s.form { style } else { Style::new().fg(color) })]));
+        let label = view::clip_width(name, width.saturating_sub(side.len() + 3));
+        let pad = width.saturating_sub(label.chars().count() + side.len() + 2);
+        lines.push(Line::from(vec![Span::styled(format!("  {label}{}", " ".repeat(pad)), style), Span::styled(side, if on && !s.form { style } else { Style::new().fg(color) })]));
+        s.list_rows.push(Some(idx));
     }
     frame.render_widget(Paragraph::new(lines), list);
 
@@ -1292,12 +1576,12 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     let mut rows: Vec<(Line, Option<usize>)> = Vec::new();
     let mut section = "";
     for (i, f) in s.fields.iter().enumerate() {
-        if f.section != section {
+        if f.section.as_ref() != section {
             if !section.is_empty() {
                 rows.push((Line::default(), None));
             }
-            section = f.section;
-            rows.push((Line::styled(section, Style::new().fg(t.accent).add_modifier(Modifier::BOLD)), None));
+            section = f.section.as_ref();
+            rows.push((Line::styled(section.to_string(), Style::new().fg(t.accent).add_modifier(Modifier::BOLD)), None));
         }
         let on = s.form && i == s.field;
         let value = s.value(f);
@@ -1313,6 +1597,19 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
                     None => now.into(),
                 }
             }
+            (Kind::CompactAt, Some(_)) => {
+                let [a, b, c] = compact_triple(value);
+                format!("{:.0}% / {:.0}% / {:.0}%", a * 100.0, b * 100.0, c * 100.0)
+            }
+            (Kind::Unlock, Some(_)) => {
+                let cur = unlock_text(value);
+                UNLOCK_OPTIONS.iter().find(|o| o.0 == cur).map_or(cur, |(v, about)| format!("{v}  {about}"))
+            }
+            (Kind::Steps(_), Some(Value::Integer(0)))
+                if f.key.eq_slice(&["security", "idle_lock_minutes"]) || f.key.eq_slice(&["security", "clipboard_clear_seconds"]) =>
+            {
+                "off (0)".into()
+            }
             (Kind::Prompt, v) => match (prompt_file_of(&s), v.and_then(Value::as_str)) {
                 (Some(_), _) => "in the file below".into(),
                 (_, Some(text)) => text.lines().next().unwrap_or("").into(),
@@ -1321,13 +1618,14 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
             (_, Some(v)) => show(v),
             (Kind::Switch, None) => "off".into(),
             (Kind::Model, None) => "Choose a file".into(),
+            (Kind::Profile, None) => if s.names.is_empty() { "none yet".into() } else { "none".into() },
             (Kind::Editor, None) => format!("auto ({})", super::chosen_editor(&app.cfg).map_or_else(|| "none".into(), |e| e.cmd)),
-            (Kind::Program, None) => EngineKind::ALL.into_iter().find(|k| Some(&k.name()) == f.key.last()).and_then(|k| engine::engine_binary(&app.cfg, k).ok()).map_or("not installed".into(), |p| format!("found: {}", p.display())),
+            (Kind::Program, None) => EngineKind::ALL.into_iter().find(|k| f.key.parts().last().copied() == Some(k.name())).and_then(|k| engine::engine_binary(&app.cfg, k).ok()).map_or("not installed".into(), |p| format!("found: {}", p.display())),
             (Kind::Slide(..) | Kind::Steps(_), None) => "the engine decides".into(),
             _ => "none".into(),
         };
-        // A profile of your own has nothing to differ from.
-        let changed = s.built_in() && s.changed(f);
+        let is_mcp = f.key.parts().first().copied() == Some("mcp");
+        let changed = s.is_settings() && !is_mcp && s.changed(f);
         let style = if on { Style::new().bg(t.surface).fg(t.text).add_modifier(Modifier::BOLD) } else { Style::new().fg(t.text) };
         let color = match (value.is_some(), f.kind) {
             (false, Kind::Model) => t.warning,
@@ -1338,7 +1636,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
         let shown = view::clip_width(&shown, room.saturating_sub(note.len()));
         let mut line = Line::from(vec![
             Span::styled(if on { "▌ " } else { "  " }, Style::new().fg(t.accent)),
-            Span::styled(format!("{:<label$}", f.label), if on { style } else { muted }),
+            Span::styled(format!("{:<label$}", f.label.as_ref()), if on { style } else { muted }),
             Span::styled(shown, style.fg(color)),
             Span::styled(note, Style::new().fg(t.warning)),
         ]);
@@ -1361,13 +1659,17 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(Line::styled("┄ more below ┄", muted).right_aligned(), Rect { y: form.bottom(), height: 1, ..form });
     }
     if let Some(f) = s.current() {
-        let default = get(&s.base, f.key).filter(|v| v.as_str() != Some(""));
-        let mut text = vec![Line::raw(f.about)];
-        match default {
-            _ if f.kind == Kind::Prompt => {}
-            Some(d) if s.changed(&f) => text.push(Line::styled(format!("Default: {}. Backspace goes back to it.", view::clip_width(&show(d), 70)), muted)),
-            None if s.changed(&f) => text.push(Line::styled("Not set by default. Backspace clears it.", muted)),
-            _ => {}
+        let parts = f.key.parts();
+        let is_mcp = parts.first().copied() == Some("mcp");
+        let default = get(&s.base, &parts).filter(|v| v.as_str() != Some(""));
+        let mut text = vec![Line::raw(f.about.to_string())];
+        if s.is_settings() && !is_mcp {
+            match default {
+                _ if f.kind == Kind::Prompt => {}
+                Some(d) if s.changed(&f) => text.push(Line::styled(format!("Default: {}. Backspace goes back to it.", view::clip_width(&show(d), 70)), muted)),
+                None if s.changed(&f) => text.push(Line::styled("Not set by default. Backspace clears it.", muted)),
+                _ => {}
+            }
         }
         frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), Rect { y: about.y + 1, height: about.height.saturating_sub(1), ..about });
     }
@@ -1376,11 +1678,21 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     frame.render_widget(Block::new().style(Style::new().bg(t.surface)), keys);
     let hints: &[(&str, &str)] = if s.form && s.current().is_some_and(|f| f.kind == Kind::Prompt) {
-        &[("Enter", "edit inline"), ("e", "external editor"), ("Backspace", "default"), ("l", "see command"), ("u", "use"), ("Esc", "back")]
+        if s.is_settings() {
+            &[("Enter", "edit inline"), ("e", "external editor"), ("Backspace", "default"), ("Esc", "back")]
+        } else {
+            &[("Enter", "edit inline"), ("e", "external editor"), ("Backspace", "default"), ("l", "see command"), ("u", "use"), ("Esc", "back")]
+        }
     } else if s.form {
-        &[("←→", "change"), ("Enter", "edit"), ("Backspace", "default"), ("l", "see command"), ("u", "use"), ("Esc", "back")]
+        if s.is_settings() {
+            &[("←→", "change"), ("Enter", "edit"), ("Backspace", "default"), ("Esc", "back")]
+        } else {
+            &[("←→", "change"), ("Enter", "edit"), ("Backspace", "default"), ("l", "see command"), ("u", "use"), ("Esc", "back")]
+        }
+    } else if s.is_settings() {
+        &[("Enter", "open"), ("n", "new profile"), ("Esc", "close")]
     } else {
-        &[("Enter", "open"), ("n", "new"), ("c", "copy"), ("d", "make default"), ("u", "use"), ("l", "see command"), ("x", "delete or reset"), ("Esc", "close")]
+        &[("Enter", "open"), ("n", "new"), ("c", "copy"), ("d", "make default"), ("u", "use"), ("l", "see command"), ("x", "delete"), ("Esc", "close")]
     };
     let hints = hints.iter().flat_map(|(k, what)| [Span::styled(format!(" {k}"), Style::new().fg(t.accent)), Span::styled(format!(" {what} "), muted)]);
     frame.render_widget(Line::from(hints.collect::<Vec<_>>()), keys);
@@ -1404,7 +1716,7 @@ mod tests {
         assert!(words("'open").is_err());
 
         let all = fields(EngineKind::Ninfer);
-        let field = |label: &str| all.iter().find(|f| f.label == label).copied().unwrap();
+        let field = |label: &str| all.iter().find(|f| f.label.as_ref() == label).cloned().unwrap();
         assert_eq!(parse(&field("Context"), "96K").unwrap(), Some(Value::Integer(98_304)));
         assert_eq!(parse(&field("Temperature"), "0,65").unwrap(), Some(Value::Float(0.65)));
         assert_eq!(parse(&field("Temperature"), " ").unwrap(), None);
@@ -1419,16 +1731,79 @@ mod tests {
             let template = Config::template(kind);
             let shown = fields(kind);
             for key in template.keys().filter(|k| *k != "sampling") {
-                assert!(shown.iter().any(|f| f.key == [key.as_str()]), "{} sets {key}, which the editor does not show", kind.name());
+                assert!(shown.iter().any(|f| f.key.eq_slice(&[key.as_str()])), "{} sets {key}, which the editor does not show", kind.name());
             }
             for f in &shown {
-                if let (Kind::Choice(options), Some(v)) = (f.kind, get(&template, f.key).and_then(Value::as_str)) {
+                let parts = f.key.parts();
+                if let (Kind::Choice(options), Some(v)) = (f.kind, get(&template, &parts).and_then(Value::as_str)) {
                     assert!(options.iter().any(|o| o.0 == v), "{v} is not a choice for {}", f.label);
                 }
             }
         }
-        let has = |k, label: &str| fields(k).iter().any(|f| f.label == label);
+        let has = |k, label: &str| fields(k).iter().any(|f| f.label.as_ref() == label);
         assert!(has(EngineKind::Ninfer, "Experts") && !has(EngineKind::Basalt, "Experts") && has(EngineKind::Llama, "Vision file"));
+    }
+
+    #[test]
+    fn settings_cover_every_default_config_key() {
+        fn collect(table: &Table, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+            for (k, v) in table {
+                prefix.push(k.clone());
+                if let Value::Table(sub) = v {
+                    collect(sub, prefix, out);
+                } else {
+                    out.push(prefix.clone());
+                }
+                prefix.pop();
+            }
+        }
+        let base: Table = DEFAULT_CONFIG.parse().unwrap();
+        let mut leaves = Vec::new();
+        collect(&base, &mut Vec::new(), &mut leaves);
+        let covered: Vec<Vec<String>> = SETTINGS_PAGES
+            .iter()
+            .flat_map(|(_, _, fs)| fs.iter().map(|f| f.key.parts().into_iter().map(str::to_string).collect()))
+            .collect();
+        for key in leaves {
+            assert!(covered.contains(&key), "missing setting in SETTINGS_PAGES: {}", key.join("."));
+        }
+    }
+
+    #[test]
+    fn settings_parse_compact_at_and_unlock() {
+        let compact = CHAT_SETTINGS.iter().find(|f| f.key.eq_slice(&["session", "compact_at"])).unwrap();
+        assert!(parse(compact, "0.50 0.70 0.90").unwrap().is_some());
+        assert!(parse(compact, "0.80 0.70 0.90").is_err());
+        assert!(parse(compact, "0 0.5 1").is_err());
+        assert!(parse(compact, "0.5 0.7").is_err());
+        let unlock = SECURITY_SETTINGS.iter().find(|f| f.key.eq_slice(&["security", "unlock"])).unwrap();
+        assert_eq!(parse(unlock, "keyring passphrase").unwrap(), Some(Value::Array(vec!["keyring".into(), "passphrase".into()])));
+        assert_eq!(parse(unlock, "passphrase").unwrap(), Some(Value::Array(vec!["passphrase".into()])));
+        assert!(parse(unlock, "bogus").is_err());
+    }
+
+    #[test]
+    fn model_choice_persists_across_restart_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = crate::config::test_paths(dir.path());
+        std::fs::create_dir_all(p.config.join("profiles")).unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(p.config.join(format!("profiles/{name}.toml")), Config::template(EngineKind::Ninfer).to_string()).unwrap();
+        }
+        let (done, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(p.clone(), crate::client::Client::dummy(), done.clone(), None, crate::config::Mode::Default).unwrap();
+        app.select_profile("b", false).unwrap();
+        assert_eq!(Config::load(&p).unwrap().session.default_profile, "b");
+        let app2 = App::new(p.clone(), crate::client::Client::dummy(), done, None, crate::config::Mode::Default).unwrap();
+        assert_eq!(app2.profile_name(), "b");
+
+        open(&mut app, Some("b"));
+        if let Some(s) = &mut app.profiles {
+            s.ask = Ask::Delete;
+        }
+        answered(&mut app, "delete".into()).unwrap();
+        assert_eq!(Config::load(&p).unwrap().session.default_profile, "a");
+        assert_eq!(app.profile, "a");
     }
 
     #[test]
@@ -1470,7 +1845,7 @@ mod tests {
             f.write_all(json.as_bytes()).unwrap();
         }
         let all = fields(EngineKind::Ninfer);
-        let model_field = all.iter().find(|f| f.label == "Model file").copied().unwrap();
+        let model_field = all.iter().find(|f| f.label.as_ref() == "Model file").cloned().unwrap();
         let url = format!("file://{}", dense_ninfer.display());
         assert_eq!(parse(&model_field, &url).unwrap(), Some(Value::String(dense_ninfer.display().to_string())));
 
@@ -1480,11 +1855,12 @@ mod tests {
         open(&mut app, None);
         let info = model::inspect(&dense_ninfer);
         create_from_file(&mut app, "glimmer", &dense_ninfer, &info).unwrap();
+        assert_eq!(Config::load(&p).unwrap().session.default_profile, "glimmer");
         let prof = Config::profile(&p, "glimmer").unwrap();
         assert_eq!((prof.engine, prof.vision, prof.spec.as_deref(), prof.ngram_table, prof.ngram_residency, prof.expert_residency, prof.ctx), (EngineKind::Ninfer, true, Some("dflash2"), None, None, None, 65_536));
 
         // Clearing optional field on custom profile removes it rather than restoring defaults.
-        let kv_field = all.iter().find(|f| f.label == "Context cache").copied().unwrap();
+        let kv_field = all.iter().find(|f| f.label.as_ref() == "Context cache").cloned().unwrap();
         set(&mut app, &kv_field, None).unwrap();
         assert!(Config::profile(&p, "glimmer").unwrap().kv_dtype.is_none());
 

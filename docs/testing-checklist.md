@@ -50,7 +50,7 @@ Each item says what should happen. `nvidia-smi` in a second terminal shows the V
 
 ## Profile editor (Ctrl+P)
 
-- [ ] `qwen4-dealign` shows the settings that `lostra setup` chose and says "ready".
+- [ ] Press `n`, pick "From a model file…", choose a model file, and confirm the profile shows "ready" and becomes the default.
 - [ ] Change a sampling value with the arrow keys, then `Backspace`: it goes back to the default.
 - [ ] Edit the system prompt, save with `Ctrl+S`, and ask the model something that shows it follows the new prompt.
 - [ ] Point "Prompt file" at a markdown file, change that file in another editor, and the next reply follows it.
