@@ -1,26 +1,19 @@
 # Lostra
 
-An encrypted terminal chat for local LLMs on Arch Linux, written in Rust. It runs the model on your own GPU, searches and
-reads the web without API keys, works with files through a sandbox, and keeps every chat encrypted on disk.
+An encrypted terminal chat for local LLMs on Arch Linux. It manages your local inference engine, works with files in a sandbox, searches the web without API keys, and keeps every chat encrypted on disk.
 
-- **Four engines.** Lostra starts, watches and unloads [NInfer-all](https://github.com/iamwavecut/ninfer-all),
-  [llama.cpp](https://github.com/ggml-org/llama.cpp), [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) or
-  [Basalt](https://github.com/jesdga95/basalt). Closing the last window frees the memory.
-- **Three modes.** Ask before every change, plan without changing anything, or full access.
-- **A chat you can read.** Thinking and tool calls sit in cards that fold, apart from the answer. Select text with the
-  mouse to copy it, and edit, regenerate or branch any message.
-- **Profiles in the app.** Pick model files, context, sampling and system prompt with `Ctrl+P`.
-- **Files and the web.** Images, PDFs, video, search, page reading, shell commands and MCP servers.
-- **Long chats.** Older turns are summarised for the model when the context fills up. You keep all of them.
-- **Six themes**, and your own from a few colors or a Base16 scheme.
-
-## What you need
-
-- Arch Linux on x86_64. Other distributions are untested.
-- An NVIDIA GPU. The default model needs 24 GB of VRAM and about 18 GiB of free RAM; smaller models need less.
-- At least one engine, from the packages below or already in your `$PATH`.
+- **Four engines.** Starts, monitors, and unloads [NInfer-all](https://github.com/iamwavecut/ninfer-all), [llama.cpp](https://github.com/ggml-org/llama.cpp), [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata), and [Basalt](https://github.com/jesdga95/basalt). Closing the last window frees GPU memory.
+- **Auto-configured profiles.** Point Lostra at a `.ninfer`, `.gguf`, or `.basalt` file and it detects the engine, dense/MoE layout, vision support, speculative decoding, and context size automatically. Your active model choice persists across restarts and chat switches.
+- **Full Settings page.** Configure appearance, chats, compaction, prompts, security, tool permissions, web/media services, engines, and MCP servers directly in the app (`/settings` or `Ctrl+P`).
+- **Three modes.** `default` (ask before changes), `plan` (read-only planning), and `yeet` (full access).
+- **Rich chat workflow.** Foldable thinking and tool cards, branching and side-by-side model comparison, file-edit undo, in-chat and cross-chat search, `@file` mentions, reusable prompt templates, and mouse selection/copying in both the transcript and message box.
+- **Files, web, media, and MCP.** Images, PDFs, video frames (plus optional Whisper transcripts), local web search/scraping, sandboxed shell commands, and stdio MCP servers.
+- **Long chats.** Automatic compaction summarises older turns when context fills up while keeping full history on disk.
+- **Themes.** Six built-in themes plus custom TOML or Base16 schemes, previewed live.
 
 ## Install
+
+Requires Arch Linux (`x86_64`), a GPU, `bubblewrap` (for the shell sandbox), and at least one supported engine (`ninfer`, `llama-server`, `strata`, or `basalt`).
 
 ```sh
 git clone https://github.com/cicalooo/lostra
@@ -28,140 +21,102 @@ cd lostra/packaging/aur/lostra
 makepkg -si
 ```
 
-The other folders in `packaging/aur/` are optional and build the same way. They are not in the AUR.
+Optional packages live in `packaging/aur/` and build the same way:
 
-| Package | Brings |
+| Package | Provides |
 | --- | --- |
-| `lostra-ninfer-cuda` | NInfer-all 2026-12-18.13, the engine of the default profile |
-| `lostra-llama-cuda` | llama-server, for GGUF models |
-| `lostra-unbiasedstrata` | UnbiasedStrata |
-| `lostra-search` | SearXNG on 127.0.0.1:8888 |
-| `lostra-firecrawl` | Firecrawl Local on 127.0.0.1:3002 |
-| `lostra-meta` | Nothing itself: it depends on all of the above, so build it last |
+| `lostra-ninfer-cuda` | NInfer-all engine (`.ninfer` models) |
+| `lostra-llama-cuda` | `llama-server` (`.gguf` models) |
+| `lostra-unbiasedstrata` | UnbiasedStrata engine (`.gguf` models) |
+| `lostra-search` | SearXNG on `127.0.0.1:8888` |
+| `lostra-firecrawl` | Firecrawl Local on `127.0.0.1:3002` |
+| `lostra-meta` | Meta package depending on all of the above |
 
-Lostra uses the engines from these packages first and looks in `$PATH` if they are not installed. The engine packages are
-built for the RTX 30 series: for another card, change `86` in their `PKGBUILD` to its compute capability. Basalt has no
-package here and is used from `$PATH`. It has only been tested in its scripted mode, not yet with a real model.
+Engine packages are built for RTX 30 series (`sm_86`); for another GPU, update `86` in the package `PKGBUILD`. Lostra checks these packages first, then `$PATH`. Basalt is loaded from `$PATH` (tested in scripted mode only).
 
-To build without a package, run `cargo build --release` and put `lostra` and `lostrad` from `target/release` in your
-`$PATH`. You also need `bubblewrap` for the shell tool.
+To build from source without a package, run `cargo build --release` and install `target/release/{lostra,lostrad}` onto your `$PATH`. `cargo test` runs against a scripted engine and needs no GPU.
 
-## First run
+## Quick start
 
 ```sh
-lostra setup                       # or: lostra setup --models /folder/with/the/model/files
-systemctl --user enable --now lostra-searxng lostra-firecrawl   # if you installed them
+lostra setup                                                      # or: --models /path/to/models
+systemctl --user enable --now lostra-searxng lostra-firecrawl     # optional web tools
 lostra
 ```
 
-Setup looks at your GPU and RAM, decides where the model's parts go, downloads what is missing with checksums, and creates
-the vault. It prints a recovery code once. Without the passphrase and that code, your chats cannot be recovered.
+`lostra setup` saves model folders and creates the encrypted vault, printing a recovery code once. Without your passphrase and that code, stored chats cannot be recovered.
 
-The default model is WaveCut's NInfer-all pack of DealignAI's Qwen4-35B-A3B. It has no refusals, and its licence covers
-personal and internal use only: do not serve it to other people. With 48 GB of RAM its Q8_0 n-gram table fits too.
+To add your first model profile, start `lostra`, press `Ctrl+P`, press `n`, and pick **From a model file…** (or paste/drag a file path directly onto the editor — desktop file pickers via `kdialog`/`zenity`, an in-terminal folder browser, and `file://` URLs are supported). The first profile becomes your default automatically.
 
 ## Use
 
-`F1` lists every key. Type `/` to see every command with an explanation, or press `Ctrl+K` to search them. The basics:
+Press `F1` for all keys, type `/` for command hints, or press `Ctrl+K` to search commands.
 
-| Key | Does |
+### Keys
+
+| Key | Action |
 | --- | --- |
-| `Enter`, `Alt+Enter` | Send, new line |
-| `Esc` | Stop the reply |
-| `Shift+Tab` | Switch between default, plan and yeet mode |
-| `Ctrl+P` | Edit profiles: model files, context, sampling, prompts |
-| `Ctrl+V` or `Ctrl+Shift+V`, `Ctrl+O`, `/screenshot` | Attach an image, text or file (PDF and video too) |
-| Drag with the mouse | Select and copy text. Double-click takes a word, triple-click a line |
-| `Ctrl+Shift+C` | Copy what is selected |
-| Click, or `t` while reading | Open or close thinking and tool calls |
-| `Tab` | Move between the message box, the chat and the chat list |
-| `e`, `r`, `[`, `]`, `B` | While reading: edit, regenerate, switch versions, show the tree |
-| `y`, or a number then `y` | While reading: copy the message, or that code block |
-| `Ctrl+C` | Close Lostra and unload the model |
-| `Ctrl+Q` | Close the window, keep the model and a running reply |
-| `Ctrl+L` twice | Lock |
-
-Closing the terminal unloads the model too. With several windows open, the last one to close does it. Some terminals send
-`Ctrl+Shift+C` as `Ctrl+C`; in those, `Ctrl+C` copies while text is selected.
+| `Enter`, `Alt+Enter` | Send message, insert new line (configurable via `ui.send_key`) |
+| `Esc` | Stop current reply |
+| `Shift+Tab` | Cycle `default`, `plan`, and `yeet` mode |
+| `Ctrl+P` | Open Profiles and Settings |
+| `Ctrl+K` | Command palette |
+| `Ctrl+F`, `Ctrl+G` | Search all chats, find in current chat |
+| `Ctrl+E` | Edit message in an external editor (desktop editor or `nano` by default) |
+| `Ctrl+O`, `Ctrl+V` / `Ctrl+Shift+V`, `/screenshot` | Attach file, paste text/image/path, capture screen region |
+| Mouse drag, `Ctrl+Shift+C` | Select and copy text in transcript or message box |
+| `Tab` | Switch focus between message box, chat, and sidebar |
+| `t`, `e`, `r`, `R`, `[` / `]`, `B`, `y`, `u` | In chat: fold cards, edit, regenerate, compare profile, switch branch, tree, copy, undo tool edit |
+| `Ctrl+C`, `Ctrl+Q` | Quit and unload model, or detach and keep model/reply running |
+| `Ctrl+L` twice | Lock immediately |
 
 ### Modes
 
-| Mode | Start with | The model can |
+| Mode | Start with | Access |
 | --- | --- | --- |
-| default | `lostra` | Use its open folders, and ask before it changes anything or reaches outside them |
-| plan | `lostra plan`, `Shift+Tab` | Read, search and run read-only commands. It ends with a plan; `/go` carries it out |
-| yeet | `lostra yeet`, `/yeet`, `Shift+Tab` | Do anything you can do, without a sandbox and without asking |
+| `default` | `lostra` | Reads inside open folders; asks before writes, shell changes, or leaving open folders |
+| `plan` | `lostra plan`, `Shift+Tab` | Read-only exploration and planning; `/go` carries out the plan (MCP tools still ask) |
+| `yeet` | `lostra yeet`, `/yeet`, `Shift+Tab` | Full access with no sandbox or prompts, except tools explicitly set to `deny` |
 
-The mode belongs to the window, so a new window is always in default mode. In plan mode an MCP tool always asks, because
-Lostra cannot know what it changes.
+The folder where you start `lostra` is open for that window (unless it is `$HOME` or above). Use `/allow FOLDER` (append `always` to persist) or `/cd FOLDER` to adjust access.
 
-The folder you start Lostra in is open to the tools, unless it is your home folder or above it. When the model needs
-another folder, a card asks: `y` allows it once, `a` opens the folder for this chat. `/allow FOLDER` opens one beforehand,
-`/allow FOLDER always` adds it for every chat, and `/cd FOLDER` moves the window there.
+### Notable commands
 
-From scripts: `lostra ask "question"`, `lostra ask -c "follow-up"`, `lostra ask -f photo.png "what is this"`. Calls that
-need permission are refused when there is no terminal to ask in.
+- `/settings [interface|chats|security|tools|web|engines]` — jump straight to a Settings category.
+- `/model [profile]` — switch model; persists across restarts and chat switches.
+- `/prompt`, `/notes`, `/template` — edit chat/profile/shared prompts or `RULES.md` (inline or external editor), scratchpad notes, and reusable templates.
+- `/context` — inspect token usage across prompts, rules, tools, summaries, images, and messages.
+- `/compare [profile]`, `/undo`, `/find [words]` — generate a sibling reply with another model, revert the last `write_file`/`edit_file` change, or search inside the chat.
+- `/compact [on|off]`, `/summary` — manage or view history compaction.
+- `/export <file>`, `/import <file>` — export/import chats (`.age` encrypted, or readable `.md`/`.json`).
+- Type `@` in the message box to fuzzy-attach project files. `.lostra.md` and `AGENTS.md` in open folders are loaded as project rules automatically.
 
-Also: `lostra doctor`, `lostra bench`, `lostra models list|pull|verify|rm`, `lostra sessions`, `lostra export`,
-`lostra import`, `lostra config show|check|default`, `lostra passwd`, `lostra keyring`, `lostra lock`, `lostra stop`.
+### CLI
 
-## Settings
+- `lostra ask [-c] [-f FILE] [--think high|low|off] "prompt"` — one-shot query (reads stdin too; denies actions requiring approval when non-interactive).
+- `lostra doctor`, `lostra bench [--tokens N]`, `lostra models list|pull|verify|rm [profile]`
+- `lostra sessions`, `lostra export <id> <path> [--plain] [--branch]`, `lostra import <path>`
+- `lostra config show|check|default`, `lostra passwd`, `lostra keyring`, `lostra lock`, `lostra stop`
 
-`lostra config default` prints every setting with comments. Put the ones you change in `~/.config/lostra/config.toml`.
+## Settings & files
 
-- `Ctrl+P` edits profiles and settings, and explains each one. `/settings` opens Settings directly. The files below are what it writes.
-- `profiles/NAME.toml` stores a model profile created in `Ctrl+P` (or by hand).
-- `themes/NAME.toml` adds a theme, with Lostra's named colors or a Base16 scheme (`base00` to `base0F`).
-- `keymap.toml` remaps keys by action name under `[global]`, `[transcript]` and `[sidebar]`.
-- `system_prompt` or `system_prompt_file`, in a profile or under `[session]`, replaces the system prompt. A profile wins over
-  the shared one, and a file over a text.
-- `RULES.md` is added to the system prompt.
-- `[mcp.NAME]` starts an MCP server over stdio and offers its tools to the model.
+Use `/settings` or `Ctrl+P` to edit every setting with inline explanations; theme and reduced-motion changes apply live. `lostra config default` prints all defaults with comments.
 
-## Safety
+Files under `~/.config/lostra/`:
 
-The model will try whatever it is asked, so the limits are in Lostra:
+- `config.toml` — settings overrides (`[ui]`, `[session]`, `[security]`, `[tools]`, `[tools.permissions]`, `[web]`, `[media]`, `[models]`, `[engines]`, `[mcp.NAME]`).
+- `profiles/NAME.toml` — model profiles created via `Ctrl+P` or by hand.
+- `prompts/NAME.md` — reusable prompt templates.
+- `themes/NAME.toml` — custom themes (Lostra roles or Base16 `base00`–`base0F`).
+- `keymap.toml` — key overrides under `[global]`, `[transcript]`, and `[sidebar]`.
+- `RULES.md` — standing instructions appended to the system prompt.
 
-- File tools stay inside the open folders (`tools.roots`, the folder you started in, and those you allowed), never follow
-  links out of them, and refuse names in `tools.deny` (`.env`, keys).
-- Writing, editing and shell commands ask first and show the exact change or command.
-- Shell commands run in bubblewrap. They see only the open folders and have no network unless the request says so.
-- Yeet mode drops all of the above except tools you set to `"deny"`. It never becomes root: `sudo` does not work in it.
-- Web tools refuse addresses on your machine and local network.
+## Security & encryption
 
-Reading files and fetching pages are allowed without asking. A web page with hidden instructions could therefore make the
-model send text from your roots to another site. Set `read_file` or `web_fetch` to `"ask"` if your roots hold anything private.
-
-## Encryption
-
-A random master key encrypts the database (SQLCipher) and each media file (XChaCha20-Poly1305). The key is stored only
-wrapped, by your passphrase and recovery code through Argon2id, and by the desktop keyring if you choose that. Only `lostrad`
-holds it, in locked memory, and drops it after 30 idle minutes.
-
-This protects a stolen disk, backups and other users on the machine. It does not protect against root or malware while
-Lostra is unlocked, or hide what the terminal and clipboard show. `lostra doctor` warns about unencrypted swap.
-
-## Development
-
-`lostra` draws and sends requests over a Unix socket. `lostrad` holds the keys, writes the store, runs the tools and starts
-the engine, so a long reply continues after `Ctrl+Q`.
-
-| File | Job |
-| --- | --- |
-| `daemon.rs` | Requests, turns, approvals, compaction |
-| `context.rs` | What the model sees |
-| `engine.rs` | Starting engines, streaming replies |
-| `store.rs`, `vault.rs` | Encrypted storage |
-| `tools.rs`, `web.rs`, `media.rs`, `mcp.rs` | Tools and attachments |
-| `tui/` | The interface |
-
-`cargo test` runs everything against a scripted engine; it needs no GPU and no model. What it cannot cover is in
-[docs/testing-checklist.md](docs/testing-checklist.md).
+- **Sandboxing.** File tools stay within open folders, never follow symlinks outside them, and block `tools.deny` globs (`.env`, private keys). Shell commands run in `bubblewrap` with no network unless requested. Web tools block localhost and private LAN addresses.
+- **Prompt-injection note.** `read_file` and `web_fetch` default to `allow`; set them to `ask` in `/settings tools` if your open folders contain sensitive data. `yeet` mode disables sandboxing (though `sudo` is still blocked and `deny` rules still apply).
+- **Encryption.** Chats are stored in SQLCipher and attachments in XChaCha20-Poly1305 under a random master key wrapped by your passphrase/recovery code (Argon2id) and optionally the desktop keyring. Only `lostrad` holds the key in locked memory and auto-locks after `security.idle_lock_minutes` (default 30). Run `lostra doctor` to check for unencrypted swap.
 
 ## Licence
 
 Apache-2.0. SearXNG and Firecrawl Local are AGPL-3.0 and run as separate programs.
-
-## Previous version
-
-Lostra 1 was a coding agent for Basalt, written in Go. Version 2 does not read its sessions or settings.
