@@ -1,6 +1,6 @@
 //! Markdown to wrapped, styled terminal rows.
 use super::theme::Theme;
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::sync::OnceLock;
@@ -24,6 +24,8 @@ pub struct Row {
     /// Columns at the start that are drawing, not text. `DRAWN` means all of them.
     pub skip: u16,
     pub card: Option<Card>,
+    /// Index into `Doc::links` if this row holds a link.
+    pub link: Option<usize>,
 }
 
 /// The background a row is drawn on, and the color of its left edge.
@@ -55,6 +57,7 @@ impl From<Line<'static>> for Row {
 pub struct Doc {
     pub rows: Vec<Row>,
     pub codes: Vec<String>,
+    pub links: Vec<String>,
 }
 
 fn clean(s: &str) -> String {
@@ -270,11 +273,23 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut marker: Option<String> = None;
     let mut quotes = 0usize;
+    let mut alerts: Vec<Option<(Color, &'static str)>> = Vec::new();
+    let mut alert_head = false;
     let mut code: Option<(String, String)> = None;
     let mut table: Option<Vec<Vec<String>>> = None;
     let mut link = String::new();
+    let mut in_link = 0usize;
+    let mut row_link: Option<usize> = None;
 
-    fn flush(doc: &mut Doc, spans: &mut Vec<Span<'static>>, marker: &mut Option<String>, quotes: usize, depth: usize, width: usize, muted: Color) {
+    fn flush(
+        doc: &mut Doc,
+        spans: &mut Vec<Span<'static>>,
+        marker: &mut Option<String>,
+        width: usize,
+        ctx: (usize, usize, Color, usize),
+        row_link: &mut Option<usize>,
+    ) {
+        let (quotes, depth, bar_color, in_link) = ctx;
         if spans.is_empty() && marker.is_none() {
             return;
         }
@@ -283,7 +298,12 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
         let bullet = marker.take();
         let first = format!("{bar}{pad}{}", bullet.clone().unwrap_or_else(|| if depth > 0 { "  ".into() } else { String::new() }));
         let rest = format!("{bar}{pad}{}", if depth > 0 { " ".repeat(bullet.map_or(2, |b| b.width())) } else { String::new() });
-        doc.rows.extend(wrap(spans, width, &first, &rest, Style::new().fg(muted), bar.width()));
+        let link_idx = if in_link > 0 { *row_link } else { row_link.take() };
+        let mut rows = wrap(spans, width, &first, &rest, Style::new().fg(bar_color), bar.width());
+        if link_idx.is_some() {
+            rows.iter_mut().for_each(|r| r.link = link_idx);
+        }
+        doc.rows.extend(rows);
         spans.clear();
     }
     let gap = |doc: &mut Doc| {
@@ -293,24 +313,56 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
     };
 
     let text = mend(text);
-    for event in Parser::new_ext(&text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS) {
+    for event in Parser::new_ext(&text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_GFM) {
         let top = *style.last().unwrap_or(&base);
+        let bar_color = alerts.iter().rev().flatten().next().map_or(t.muted, |a| a.0);
+        let fctx = (quotes, lists.len(), bar_color, in_link);
         match event {
             Event::Start(tag) => match tag {
-                Tag::Paragraph if lists.is_empty() => gap(&mut doc),
+                Tag::Paragraph if lists.is_empty() => {
+                    if !std::mem::take(&mut alert_head) {
+                        gap(&mut doc);
+                    }
+                }
+                Tag::Paragraph => alert_head = false,
                 Tag::Heading { level, .. } => {
+                    alert_head = false;
                     gap(&mut doc);
                     let extra = if level <= HeadingLevel::H2 { Modifier::BOLD | Modifier::UNDERLINED } else { Modifier::BOLD };
                     style.push(top.fg(t.accent).add_modifier(extra));
                 }
-                Tag::BlockQuote(_) => quotes += 1,
+                Tag::BlockQuote(kind) => {
+                    let alert = kind.map(|k| match k {
+                        BlockQuoteKind::Note => (t.tool, "Note"),
+                        BlockQuoteKind::Tip => (t.code[1], "Tip"),
+                        BlockQuoteKind::Important => (t.accent, "Important"),
+                        BlockQuoteKind::Warning => (t.warning, "Warning"),
+                        BlockQuoteKind::Caution => (t.error, "Caution"),
+                    });
+                    if let Some((color, title)) = alert {
+                        gap(&mut doc);
+                        let bar = "▎ ".repeat(quotes + 1);
+                        let skip = bar.width() as u16;
+                        doc.rows.push(Row {
+                            line: Line::from(vec![
+                                Span::styled(bar, Style::new().fg(color)),
+                                Span::styled(title, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+                            ]),
+                            skip,
+                            ..Default::default()
+                        });
+                        alert_head = true;
+                    }
+                    alerts.push(alert);
+                    quotes += 1;
+                }
                 Tag::CodeBlock(kind) => {
-                    flush(&mut doc, &mut spans, &mut marker, quotes, lists.len(), width, t.muted);
+                    flush(&mut doc, &mut spans, &mut marker, width, fctx, &mut row_link);
                     let lang = if let CodeBlockKind::Fenced(l) = kind { l.split([' ', ',']).next().unwrap_or("").to_string() } else { String::new() };
                     code = Some((lang, String::new()));
                 }
                 Tag::List(start) => {
-                    flush(&mut doc, &mut spans, &mut marker, quotes, lists.len(), width, t.muted);
+                    flush(&mut doc, &mut spans, &mut marker, width, fctx, &mut row_link);
                     if lists.is_empty() {
                         gap(&mut doc);
                     }
@@ -330,6 +382,14 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
                 Tag::Strikethrough => style.push(top.add_modifier(Modifier::CROSSED_OUT)),
                 Tag::Link { dest_url, .. } => {
                     link = dest_url.to_string();
+                    in_link += 1;
+                    if link.starts_with("http://") || link.starts_with("https://") {
+                        row_link.get_or_insert_with(|| {
+                            let idx = doc.links.len();
+                            doc.links.push(link.clone());
+                            idx
+                        });
+                    }
                     style.push(top.fg(t.tool).add_modifier(Modifier::UNDERLINED));
                 }
                 Tag::Table(_) => {
@@ -344,12 +404,19 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
                 _ => {}
             },
             Event::End(tag) => match tag {
-                TagEnd::Paragraph | TagEnd::Item => flush(&mut doc, &mut spans, &mut marker, quotes, lists.len(), width, t.muted),
+                TagEnd::Paragraph | TagEnd::Item => {
+                    flush(&mut doc, &mut spans, &mut marker, width, fctx, &mut row_link);
+                }
                 TagEnd::Heading(_) => {
-                    flush(&mut doc, &mut spans, &mut marker, quotes, lists.len(), width, t.muted);
+                    flush(&mut doc, &mut spans, &mut marker, width, fctx, &mut row_link);
                     style.pop();
                 }
-                TagEnd::BlockQuote(_) => quotes = quotes.saturating_sub(1),
+                TagEnd::BlockQuote(_) => {
+                    flush(&mut doc, &mut spans, &mut marker, width, fctx, &mut row_link);
+                    alert_head = false;
+                    alerts.pop();
+                    quotes = quotes.saturating_sub(1);
+                }
                 TagEnd::CodeBlock => {
                     if let Some((lang, body)) = code.take() {
                         code_rows(&mut doc, &lang, &body, width, t, &"  ".repeat(lists.len()), highlight);
@@ -363,6 +430,7 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
                 }
                 TagEnd::Link => {
                     style.pop();
+                    in_link = in_link.saturating_sub(1);
                     let shown: String = spans.iter().map(|s| s.content.as_ref()).collect();
                     if !link.is_empty() && !shown.ends_with(&link) {
                         spans.push(Span::styled(format!(" ({link})"), Style::new().fg(t.muted)));
@@ -396,7 +464,8 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
             _ => {}
         }
     }
-    flush(&mut doc, &mut spans, &mut marker, quotes, lists.len(), width, t.muted);
+    let bar_color = alerts.iter().rev().flatten().next().map_or(t.muted, |a| a.0);
+    flush(&mut doc, &mut spans, &mut marker, width, (quotes, lists.len(), bar_color, in_link), &mut row_link);
     doc
 }
 
@@ -434,5 +503,14 @@ mod tests {
             assert_eq!(doc.codes, ["fn main() { println!(\"hello, a rather long line of code\"); }"]);
             assert_eq!(doc.rows.iter().filter(|r| r.code == Some(0)).count(), 1);
         }
+    }
+
+    #[test]
+    fn gfm_alerts_and_links_are_rendered() {
+        let doc = render("> [!WARNING]\n> watch out\n\nSee [docs](https://example.com/a).", 80, &theme(), false);
+        assert_eq!(doc.rows[0].line.to_string(), "▎ Warning");
+        assert!(doc.rows[1].line.to_string().contains("watch out"));
+        assert_eq!(doc.links, ["https://example.com/a"]);
+        assert!(doc.rows.iter().any(|r| r.link == Some(0)));
     }
 }

@@ -198,6 +198,10 @@ fn arg<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
     args[name].as_str().with_context(|| format!("missing argument {name:?}"))
 }
 
+pub fn target_path(cfg: &Config, _name: &str, args: &Value) -> Result<PathBuf> {
+    resolve(cfg, arg(args, "path")?)
+}
+
 fn refuse_stub(text: &str) -> Result<()> {
     if text.contains(CUT) {
         bail!("that text contains a \"{CUT}\" placeholder, which stands for content Lostra removed from your view. Read the original again and use the real text.");

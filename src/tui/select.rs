@@ -65,6 +65,14 @@ pub(super) fn text_between(rows: &view::Rows, (r0, c0): (usize, usize), (r1, c1)
     out.trim_end().to_string()
 }
 
+pub(super) fn url_in_text(s: &str) -> Option<String> {
+    let start = s.find("https://").or_else(|| s.find("http://"))?;
+    let tail = &s[start..];
+    let raw = tail.split(|c: char| c.is_whitespace() || "\"'<>".contains(c)).next()?;
+    let trimmed = raw.trim_end_matches(|c: char| ".,;:!?)]".contains(c));
+    (trimmed.starts_with("http://") || trimmed.starts_with("https://")).then(|| trimmed.to_string())
+}
+
 /// The word, path or address under the mouse.
 pub(super) fn word_at(rows: &view::Rows, (row, column): (usize, usize)) -> Option<Range> {
     use unicode_width::UnicodeWidthChar;
@@ -187,5 +195,7 @@ mod tests {
         let q2 = m(Some(&a), Role::User, "q2");
         let labels: Vec<String> = tree_items(&[q, a, b, q2], &HashSet::new()).into_iter().map(|i| i.label).collect();
         assert_eq!(labels, ["○ q", "  ○ a", "  ○ q2", "  ○ b"]);
+        assert_eq!(url_in_text("see (https://example.com/a?b=1)."), Some("https://example.com/a?b=1".into()));
+        assert_eq!(url_in_text("no link here"), None);
     }
 }

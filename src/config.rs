@@ -96,6 +96,8 @@ pub struct Ui {
     pub send_key: String,
     pub images: bool,
     pub copy_on_select: bool,
+    #[serde(default)]
+    pub bell: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -437,6 +439,51 @@ impl Config {
     pub fn permission(&self, tool: &str) -> Permission {
         self.tools.permissions.get(tool).copied().unwrap_or(Permission::Ask)
     }
+
+    pub fn prompt_presets(paths: &Paths) -> Vec<(String, PathBuf)> {
+        let mut out: Vec<(String, PathBuf)> = std::fs::read_dir(paths.config.join("prompts"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let ext = p.extension()?.to_str()?;
+                if !matches!(ext, "md" | "txt") || !p.is_file() {
+                    return None;
+                }
+                let stem = p.file_stem()?.to_str()?.to_string();
+                (!stem.starts_with('.')).then_some((stem, p))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    pub fn read_preset(paths: &Paths, name: &str) -> Result<String> {
+        if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) || name.contains("..") {
+            bail!("bad template name {name:?}");
+        }
+        let dir = paths.config.join("prompts");
+        for ext in ["md", "txt"] {
+            let p = dir.join(format!("{name}.{ext}"));
+            if p.is_file() {
+                return std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()));
+            }
+        }
+        bail!("no template named {name:?}")
+    }
+
+    pub fn save_preset(paths: &Paths, name: &str, text: &str) -> Result<PathBuf> {
+        if name.is_empty() || name.starts_with('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)) {
+            bail!("use letters, digits, dots and dashes for the template name");
+        }
+        let dir = paths.config.join("prompts");
+        private_dir(&dir)?;
+        let path = dir.join(format!("{name}.md"));
+        let body = if text.is_empty() || text.ends_with('\n') { text.to_string() } else { format!("{text}\n") };
+        write_private(&path, body.as_bytes())?;
+        Ok(path)
+    }
 }
 
 #[cfg(test)]
@@ -511,5 +558,23 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
         assert_eq!(std::fs::read_to_string(&target2).unwrap(), "safe");
         assert_eq!(std::fs::metadata(&target2).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn prompt_presets_save_list_read_and_reject_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = test_paths(dir.path());
+        assert!(Config::prompt_presets(&p).is_empty());
+        let saved = Config::save_preset(&p, "reviewer", "Be terse.").unwrap();
+        assert!(saved.ends_with("prompts/reviewer.md"));
+        assert_eq!(Config::read_preset(&p, "reviewer").unwrap(), "Be terse.\n");
+        std::fs::write(p.config.join("prompts/alpha.txt"), "Alpha").unwrap();
+        let names: Vec<String> = Config::prompt_presets(&p).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["alpha", "reviewer"]);
+        assert_eq!(Config::read_preset(&p, "alpha").unwrap(), "Alpha");
+        for bad in ["", "../x", "a/b", ".hidden", "a\\b"] {
+            assert!(Config::read_preset(&p, bad).is_err(), "read {bad:?}");
+            assert!(Config::save_preset(&p, bad, "x").is_err(), "save {bad:?}");
+        }
     }
 }

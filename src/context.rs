@@ -277,21 +277,62 @@ pub fn shared_prompt(cfg: &Config) -> anyhow::Result<String> {
     }
 }
 
+/// The prompt the user chose and where it came from: chat override, profile file, profile text, shared file, then shared text.
+pub fn active_prompt(cfg: &Config, profile: &crate::config::Profile, session_prompt: &str) -> anyhow::Result<(String, String)> {
+    if !session_prompt.trim().is_empty() {
+        return Ok((session_prompt.to_string(), "chat override".into()));
+    }
+    match (&profile.system_prompt_file, &profile.system_prompt) {
+        (Some(file), _) => Ok((prompt_file(file)?, format!("profile file {file}"))),
+        (None, Some(text)) => Ok((text.clone(), "profile prompt".into())),
+        (None, None) if !cfg.session.system_prompt_file.is_empty() => {
+            let file = &cfg.session.system_prompt_file;
+            Ok((prompt_file(file)?, format!("shared file {file}")))
+        }
+        (None, None) => Ok((cfg.session.system_prompt.clone(), "shared prompt".into())),
+    }
+}
+
 /// The prompt the user chose: the profile's file, its text, the shared file, then the shared text.
 pub fn base_prompt(cfg: &Config, profile: &crate::config::Profile) -> anyhow::Result<String> {
-    match (&profile.system_prompt_file, &profile.system_prompt) {
-        (Some(file), _) => prompt_file(file),
-        (None, Some(text)) => Ok(text.clone()),
-        (None, None) => shared_prompt(cfg),
+    active_prompt(cfg, profile, "").map(|p| p.0)
+}
+
+/// Project instruction files (`AGENTS.md`, `.lostra.md`) inside `cwd`, only when `cwd` is permitted by `scoped_cfg`.
+pub fn project_rules(scoped_cfg: &Config, cwd: Option<&std::path::Path>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(dir) = cwd.and_then(|d| d.canonicalize().ok()) else { return out };
+    for name in ["AGENTS.md", ".lostra.md"] {
+        let candidate = dir.join(name);
+        if let Ok(real) = crate::tools::resolve(scoped_cfg, &candidate.display().to_string())
+            && std::fs::metadata(&real).is_ok_and(|m| m.is_file() && m.len() <= 32_768)
+            && let Ok(text) = std::fs::read_to_string(&real)
+            && !text.trim().is_empty()
+        {
+            out.push((name.to_string(), text));
+        }
     }
+    out
 }
 
 /// `cfg` is already scoped, so its roots are the open folders. The chosen prompt comes first and the mode last:
 /// switching the mode keeps most of the engine's cached prompt.
-pub fn system_prompt(cfg: &Config, paths: &crate::config::Paths, profile: &crate::config::Profile, mode: Mode) -> anyhow::Result<String> {
-    let mut system = base_prompt(cfg, profile)?;
-    if let Ok(rules) = std::fs::read_to_string(paths.config.join("RULES.md")) {
+pub fn system_prompt(
+    cfg: &Config,
+    paths: &crate::config::Paths,
+    profile: &crate::config::Profile,
+    session_prompt: &str,
+    cwd: Option<&std::path::Path>,
+    mode: Mode,
+) -> anyhow::Result<String> {
+    let mut system = active_prompt(cfg, profile, session_prompt)?.0;
+    if let Ok(rules) = std::fs::read_to_string(paths.config.join("RULES.md"))
+        && !rules.trim().is_empty()
+    {
         system.push_str(&format!("\n\n# The user's standing rules\n{rules}"));
+    }
+    for (name, rules) in project_rules(cfg, cwd) {
+        system.push_str(&format!("\n\n# Project instructions ({name})\n{rules}"));
     }
     if let Some(start) = cfg.tools.roots.first() {
         system.push_str(&format!("\n\n# Files\nRelative paths start in {start}."));
@@ -349,8 +390,24 @@ mod tests {
         assert_eq!(base_prompt(&cfg, &prof).unwrap(), "own text");
         prof.system_prompt_file = Some(file("own file"));
         assert_eq!(base_prompt(&cfg, &prof).unwrap(), "own file");
-        let plan = system_prompt(&cfg, &p, &prof, Mode::Plan).unwrap();
-        assert!(plan.contains("~/Projects") && plan.contains("plan mode") && !system_prompt(&cfg, &p, &prof, Mode::Default).unwrap().contains("plan mode"));
+        let (chat_text, source) = active_prompt(&cfg, &prof, "chat override text").unwrap();
+        assert_eq!((chat_text.as_str(), source.as_str()), ("chat override text", "chat override"));
+        let plan = system_prompt(&cfg, &p, &prof, "", None, Mode::Plan).unwrap();
+        assert!(plan.contains("~/Projects") && plan.contains("plan mode") && !system_prompt(&cfg, &p, &prof, "", None, Mode::Default).unwrap().contains("plan mode"));
+        let open_dir = dir.path().join("open");
+        let closed_dir = dir.path().join("closed");
+        std::fs::create_dir_all(&open_dir).unwrap();
+        std::fs::create_dir_all(&closed_dir).unwrap();
+        std::fs::write(open_dir.join("AGENTS.md"), "OPEN_RULE").unwrap();
+        std::fs::write(closed_dir.join("AGENTS.md"), "CLOSED_RULE").unwrap();
+        std::os::unix::fs::symlink(closed_dir.join("AGENTS.md"), open_dir.join(".lostra.md")).unwrap();
+        cfg.tools.roots = vec![open_dir.display().to_string()];
+        let loaded = project_rules(&cfg, Some(&open_dir));
+        assert_eq!(loaded.len(), 1, "outside symlink must be refused");
+        assert_eq!((loaded[0].0.as_str(), loaded[0].1.as_str()), ("AGENTS.md", "OPEN_RULE"));
+        assert!(project_rules(&cfg, Some(&closed_dir)).is_empty(), "unopened dir must be refused");
+        let full = system_prompt(&cfg, &p, &prof, "", Some(&open_dir), Mode::Default).unwrap();
+        assert!(full.contains("Project instructions (AGENTS.md)") && full.contains("OPEN_RULE"));
         prof.system_prompt_file = Some("/nonexistent/x.md".into());
         assert!(base_prompt(&cfg, &prof).is_err(), "a missing file is reported, not skipped");
     }

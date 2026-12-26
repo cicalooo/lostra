@@ -42,6 +42,12 @@ struct Clients {
     unload: bool,
 }
 
+struct FileUndo {
+    path: PathBuf,
+    before: Option<(Vec<u8>, std::fs::Permissions)>,
+    call_id: String,
+}
+
 pub struct Daemon {
     paths: Paths,
     open: Mutex<Option<(Key, Db)>>,
@@ -54,6 +60,7 @@ pub struct Daemon {
     always: Mutex<HashSet<(String, String)>>,
     /// Folders the user opened for one chat.
     opened: Mutex<HashMap<String, Vec<PathBuf>>>,
+    undos: Mutex<HashMap<String, Vec<FileUndo>>>,
     clients: Mutex<Clients>,
     background: Mutex<CancellationToken>,
     mcp: OnceCell<Arc<Mcp>>,
@@ -106,6 +113,7 @@ pub async fn serve(paths: Paths) -> Result<()> {
         approvals: Mutex::default(),
         always: Mutex::default(),
         opened: Mutex::default(),
+        undos: Mutex::default(),
         clients: Mutex::default(),
         background: Mutex::default(),
         mcp: OnceCell::new(),
@@ -219,6 +227,7 @@ impl Daemon {
         lock(&self.approvals).clear();
         lock(&self.always).clear();
         lock(&self.opened).clear();
+        lock(&self.undos).clear();
         // Running tasks drop their own handle to the store as they stop.
         if lock(&self.open).take().is_some() {
             self.emit(Event::Locked);
@@ -355,6 +364,8 @@ impl Daemon {
                     set(&mut s.title, title);
                     set(&mut s.profile, profile);
                     set(&mut s.think, think);
+                    set(&mut s.notes, p["notes"].as_str());
+                    set(&mut s.system_prompt, p["system_prompt"].as_str());
                     s.tags = tags.unwrap_or(std::mem::take(&mut s.tags));
                     s.pinned = p["pinned"].as_bool().unwrap_or(s.pinned);
                     s.archived = p["archived"].as_bool().unwrap_or(s.archived);
@@ -369,6 +380,7 @@ impl Daemon {
             "session.delete" => {
                 self.idle_session(id)?;
                 lock(&self.background).cancel();
+                lock(&self.undos).remove(id);
                 lock(&db).delete_session(id)?;
                 self.emit(Event::Deleted { session: id.into() });
                 Ok(Value::Null)
@@ -417,20 +429,32 @@ impl Daemon {
                 self.idle_session(id)?;
                 let m = {
                     let store = lock(&db);
+                    let is_edit = p["edit"].as_str().is_some();
                     let parent = match p["edit"].as_str() {
                         Some(old) => store.message(old)?.parent,
                         None => store.session(id)?.leaf,
                     };
                     let m = Message::new(id, parent, Role::User, parts);
                     store.add_message(&m)?;
-                    self.changed(store.update_session(id, |s| s.draft.clear())?)?;
+                    self.changed(store.update_session(id, |s| {
+                        s.draft.clear();
+                        if !is_edit && s.title == "New chat"
+                            && let Some(t) = quick_title(&m.parts)
+                        {
+                            s.title = t;
+                        }
+                    })?)?;
                     m
                 };
                 self.emit(Event::Message { session: id.into(), data: m });
-                self.start_turn(db, id, scope(p))
+                self.start_turn(db, id, scope(p), None)
             }
             "regenerate" => {
                 self.idle_session(id)?;
+                let prof = p["profile"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+                if let Some(ref name) = prof {
+                    Config::profile(&self.paths, name)?;
+                }
                 {
                     let store = lock(&db);
                     let mut m = store.message(text_param(p, "message")?)?;
@@ -439,8 +463,39 @@ impl Daemon {
                     }
                     self.changed(store.update_session(id, |s| s.leaf = Some(m.id))?)?;
                 }
-                self.start_turn(db, id, scope(p))
+                self.start_turn(db, id, scope(p), prof)
             }
+            "undo" => {
+                self.idle_session(id)?;
+                let entry = {
+                    let mut map = lock(&self.undos);
+                    let list = map.get_mut(id).context("there is no file edit to undo in this chat")?;
+                    match p["call_id"].as_str().filter(|s| !s.is_empty()) {
+                        Some(cid) => {
+                            let idx = list.iter().rposition(|u| u.call_id == cid).context("no recorded snapshot for that edit")?;
+                            list.remove(idx)
+                        }
+                        None => list.pop().context("there is no file edit to undo in this chat")?,
+                    }
+                };
+                match entry.before {
+                    Some((bytes, perms)) => {
+                        if let Some(parent) = entry.path.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        write_private(&entry.path, &bytes)?;
+                        std::fs::set_permissions(&entry.path, perms)?;
+                        Ok(json!({"path": entry.path, "action": "restored"}))
+                    }
+                    None => {
+                        if entry.path.exists() {
+                            std::fs::remove_file(&entry.path)?;
+                        }
+                        Ok(json!({"path": entry.path, "action": "removed"}))
+                    }
+                }
+            }
+            "context" => self.context_breakdown(&db, id, p).await,
             // Takes effect at the next tool call of a running reply.
             "mode" => {
                 if let Some(t) = lock(&self.turns).get(id) {
@@ -605,12 +660,12 @@ impl Daemon {
         self.emit(Event::TurnEnd { session: id.into(), error });
     }
 
-    fn start_turn(self: &Arc<Self>, db: Db, id: &str, scope: Scope) -> Result<Value> {
+    fn start_turn(self: &Arc<Self>, db: Db, id: &str, scope: Scope, profile_override: Option<String>) -> Result<Value> {
         let cancel = self.claim(id, scope)?;
         let (this, id) = (self.clone(), id.to_string());
         tokio::spawn(async move {
             let result = tokio::select! {
-                r = this.turn(&db, &id) => r,
+                r = this.turn(&db, &id, profile_override) => r,
                 _ = cancel.cancelled() => Err(anyhow!("stopped")),
             };
             // Keep what was already written when a reply is stopped or the engine fails.
@@ -648,18 +703,21 @@ impl Daemon {
         Ok(m)
     }
 
-    async fn turn(&self, db: &Db, id: &str) -> Result<()> {
+    async fn turn(&self, db: &Db, id: &str, profile_override: Option<String>) -> Result<()> {
         let cfg = Config::load(&self.paths)?;
-        let name = lock(db).session(id)?.profile;
-        let profile = Config::profile(&self.paths, &name)?;
         let mcp = self.mcp(&cfg).await;
         let (partial, scope) = lock(&self.turns).get(id).map(|t| (t.partial.clone(), t.scope.clone())).context("stopped")?;
         let mut rounds = 0;
         loop {
-            // Each round again: the user can switch the mode while the model works.
+            // Each round again: the user can switch the mode or edit the chat prompt while the model works.
+            let sess = lock(db).session(id)?;
+            let name = profile_override.clone().unwrap_or_else(|| sess.profile.clone());
+            let profile = Config::profile(&self.paths, &name)?;
             let now = lock(&scope).clone();
             let specs = tools::specs(&cfg, profile.vision, &mcp, now.mode);
-            let system = context::system_prompt(&tools::scoped(&cfg, &now, &[]), &self.paths, &profile, now.mode)?;
+            let opened = lock(&self.opened).get(id).cloned().unwrap_or_default();
+            let scoped = tools::scoped(&cfg, &now, &opened);
+            let system = context::system_prompt(&scoped, &self.paths, &profile, &sess.system_prompt, now.cwd.as_deref(), now.mode)?;
             let reply = {
                 let _gpu = self.gpu.lock().await;
                 let mut retried = false;
@@ -799,7 +857,7 @@ impl Daemon {
                 continue;
             }
             let out = match &parsed[i] {
-                Ok(args) => self.run_one(ctx, &calls[i].name, args).await?,
+                Ok(args) => self.run_one(ctx, &calls[i].id, &calls[i].name, args).await?,
                 Err(e) => failed(e.clone()),
             };
             self.save_result(db, &ctx.session, &calls[i], out)?;
@@ -822,7 +880,7 @@ impl Daemon {
         }
     }
 
-    async fn run_one(&self, ctx: &tools::Ctx, tool: &str, args: &Value) -> Result<tools::Output> {
+    async fn run_one(&self, ctx: &tools::Ctx, call_id: &str, tool: &str, args: &Value) -> Result<tools::Output> {
         let mut args = args.clone();
         let mut note = String::new();
         let mut ctx = ctx.clone();
@@ -857,7 +915,33 @@ impl Daemon {
                 }
             }
         }
+        let snapshot = if matches!(tool, "write_file" | "edit_file") {
+            tools::target_path(&ctx.cfg, tool, &args).ok().and_then(|path| {
+                if !path.exists() {
+                    Some((path, None))
+                } else {
+                    let meta = std::fs::metadata(&path).ok()?;
+                    (meta.is_file() && meta.len() <= 4 << 20).then(|| {
+                        let bytes = std::fs::read(&path).ok()?;
+                        Some((path, Some((bytes, meta.permissions()))))
+                    })?
+                }
+            })
+        } else {
+            None
+        };
         let mut out = tools::run(&ctx, tool, &args).await;
+        if out.ok
+            && let Some((path, before)) = snapshot
+        {
+            let mut map = lock(&self.undos);
+            let list = map.entry(ctx.session.clone()).or_default();
+            list.push(FileUndo { path, before, call_id: call_id.to_string() });
+            if list.len() > 32 {
+                let extra = list.len() - 32;
+                list.drain(..extra);
+            }
+        }
         out.text.insert_str(0, &note);
         Ok(out)
     }
@@ -1022,13 +1106,16 @@ impl Daemon {
         let profile = Config::profile(&self.paths, &s.profile)?;
         let _gpu = self.gpu.lock().await;
         let Some(client) = self.engine.current().await else { return Ok(()) };
-        if s.title == "New chat" {
+        let auto = path.first().and_then(|m| quick_title(&m.parts));
+        let should_title = s.title == "New chat" || (auto.is_some() && auto.as_deref() == Some(s.title.as_str()));
+        if should_title {
+            let before = s.title.clone();
             let talk: String = path.iter().filter(|m| m.role != Role::Tool).take(4).map(|m| context::clip(&m.text(), 1500) + "\n\n").collect();
             let messages = vec![json!({"role": "user", "content": format!("{talk}\n---\nWrite a title of at most six words for this chat. Reply with the title only.")})];
             let reply = client.chat(context::request(&profile, "off", messages, 40), |_| ()).await?;
             let title: String = reply.text.trim().lines().next().unwrap_or("").trim_matches(['"', '*', '#', ' ', '.']).chars().take(60).collect();
             if !title.is_empty() {
-                let s = lock(db).update_session(id, |s| if s.title == "New chat" { s.title = title })?;
+                let s = lock(db).update_session(id, |s| if s.title == before { s.title = title })?;
                 self.changed(s)?;
             }
         }
@@ -1051,6 +1138,83 @@ impl Daemon {
             self.write_summary(db, id, "draft", &profile, &client, &path, &a, keep, fixed).await?;
         }
         Ok(())
+    }
+
+    async fn context_breakdown(&self, db: &Db, id: &str, p: &Value) -> Result<Value> {
+        let cfg = Config::load(&self.paths)?;
+        let (path, a, s) = if id.is_empty() {
+            (vec![], Active::default(), Session::default())
+        } else {
+            self.view(db, id)?
+        };
+        let profile_name = if !id.is_empty() {
+            s.profile.clone()
+        } else {
+            p["profile"].as_str().filter(|x| !x.is_empty()).unwrap_or(&cfg.session.default_profile).to_string()
+        };
+        let profile = Config::profile(&self.paths, &profile_name)?;
+        let now = scope(p);
+        let opened = if id.is_empty() { vec![] } else { lock(&self.opened).get(id).cloned().unwrap_or_default() };
+        let scoped = tools::scoped(&cfg, &now, &opened);
+        let (base_text, prompt_source) = context::active_prompt(&scoped, &profile, &s.system_prompt)?;
+        let base_tokens = context::rough_tokens(&base_text);
+        let global_rules = std::fs::read_to_string(self.paths.config.join("RULES.md")).ok().filter(|t| !t.trim().is_empty());
+        let has_global_rules = global_rules.is_some();
+        let rules_global_tokens = global_rules.as_deref().map_or(0, context::rough_tokens);
+        let proj_rules = context::project_rules(&scoped, now.cwd.as_deref());
+        let project_files: Vec<String> = proj_rules.iter().map(|(n, _)| n.clone()).collect();
+        let rules_project_tokens: usize = proj_rules.iter().map(|(_, t)| context::rough_tokens(t)).sum();
+        let mcp = self.mcp(&cfg).await;
+        let specs = tools::specs(&cfg, profile.vision, &mcp, now.mode);
+        let tools_tokens = context::rough_tokens(&json!(specs).to_string());
+        let system = context::system_prompt(&scoped, &self.paths, &profile, &s.system_prompt, now.cwd.as_deref(), now.mode)?;
+        let system_tokens = context::rough_tokens(&system);
+        let fixed = system_tokens + tools_tokens;
+        let start = a.summary.as_ref().map_or(0, |s| s.0);
+        let summary_tokens = a.summary.as_ref().map_or(0, |s| context::rough_tokens(&s.1));
+        let summary_turns = path[..start].iter().filter(|m| m.role == Role::User).count();
+        let pinned_tokens: usize = path[..start].iter().filter(|m| m.pinned).map(|m| context::rough_tokens(&m.text())).sum();
+        let notes_tokens = context::rough_tokens(&s.notes);
+        let (mut image_tokens, mut turn_tokens) = (0usize, 0usize);
+        for (i, m) in path.iter().enumerate().skip(start) {
+            let cut = i < a.cut;
+            let full = if m.tokens > 0 { m.tokens } else { context::rough_tokens(&context::billable_text(m)) + context::images_cost(m) } + 8;
+            let imgs = m.parts.iter().filter(|p| matches!(p, Part::Image { .. })).count();
+            if cut {
+                turn_tokens += match m.role {
+                    Role::Tool => full.min(40 * (1 + imgs) + 8),
+                    _ => (full - context::images_cost(m).min(full)) + imgs * 40,
+                };
+            } else {
+                let ic = if profile.vision { context::images_cost(m) } else { 0 };
+                image_tokens += ic;
+                turn_tokens += full.saturating_sub(ic);
+            }
+        }
+        let used = fixed + summary_tokens + pinned_tokens + if a.summary.is_some() { notes_tokens } else { 0 } + image_tokens + turn_tokens;
+        Ok(json!({
+            "profile": profile_name,
+            "ctx": profile.ctx,
+            "used": used,
+            "base_tokens": base_tokens,
+            "prompt_source": prompt_source,
+            "rules_global_tokens": rules_global_tokens,
+            "has_global_rules": has_global_rules,
+            "rules_project_tokens": rules_project_tokens,
+            "project_files": project_files,
+            "system_overhead_tokens": system_tokens.saturating_sub(base_tokens + rules_global_tokens + rules_project_tokens),
+            "tools_tokens": tools_tokens,
+            "tools_count": specs.len(),
+            "summary_tokens": summary_tokens,
+            "summary_turns": summary_turns,
+            "pinned_tokens": pinned_tokens,
+            "notes_tokens": notes_tokens,
+            "image_tokens": image_tokens,
+            "turn_tokens": turn_tokens,
+            "messages_active": path.len().saturating_sub(start),
+            "messages_cut": a.cut.saturating_sub(start),
+            "compact_at": cfg.session.compact_at,
+        }))
     }
 
     /// Fill the window with a synthetic prompt and time the engine. Nothing is stored.
@@ -1084,6 +1248,31 @@ impl Daemon {
         let vram = *lock(&peak);
         Ok(json!({"prompt_tokens": reply.prompt_tokens, "prefill_tps": reply.prompt_tokens as f64 / reply.prefill_secs.max(0.001),
             "decode_tps": reply.tps(), "vram_peak_mib": vram}))
+    }
+}
+
+fn quick_title(parts: &[Part]) -> Option<String> {
+    let raw = parts
+        .iter()
+        .find_map(|p| match p {
+            Part::Text { text } => text.lines().map(str::trim).find(|l| !l.is_empty()),
+            _ => None,
+        })
+        .or_else(|| {
+            parts.iter().find_map(|p| match p {
+                Part::Document { name, .. } | Part::Image { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+        })?;
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || "#*>-`\"'".contains(c));
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() > 48 {
+        Some(format!("{}…", collapsed.chars().take(47).collect::<String>()))
+    } else {
+        Some(collapsed)
     }
 }
 

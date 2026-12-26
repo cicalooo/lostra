@@ -352,6 +352,56 @@ async fn detaching_last_window_keeps_model_after_another_window_closed() {
     (r.client, r.events) = (Some(client), events);
     let state = r.call("status", json!({})).await;
     assert_eq!((state["engine"]["state"].as_str(), processes()), (Some("ready"), 1));
-    r.call("cancel", json!({"session": id})).await;
-    r.turn_end(true).await;
+    r.cancel_ok(&id).await;
+}
+
+impl Rig {
+    async fn cancel_ok(&mut self, id: &str) {
+        self.call("cancel", json!({"session": id})).await;
+        self.turn_end(true).await;
+    }
+}
+
+#[tokio::test]
+async fn undo_compare_prompt_notes_and_context() {
+    let mut r = rig(32_768).await;
+    let id = r.session().await;
+    std::fs::write(
+        r.paths.config.join("profiles/fake2.toml"),
+        "engine = \"ninfer\"\nmodel = \"fake.ninfer\"\nctx = 16384\nvision = true\n[sampling.thinking]\ntemperature = 1.0\n[sampling.direct]\ntemperature = 0.7\n",
+    )
+    .unwrap();
+    r.call("session.update", json!({"session": id, "system_prompt": "CHAT_SYS", "notes": "MY_NOTE"})).await;
+    let calls = json!([
+        {"name": "write_file", "args": {"path": "u.txt", "content": "v1"}},
+        {"name": "edit_file", "args": {"path": "u.txt", "old_string": "v1", "new_string": "v2"}},
+    ]);
+    r.call("send", json!({"session": id, "text": format!("TOOL {calls}")})).await;
+    assert_eq!(r.turn_end(true).await.0, None);
+    let target = r.dir.path().join("root/u.txt");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2");
+    assert_eq!(r.call("undo", json!({"session": id})).await["action"], "restored");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "v1");
+    assert_eq!(r.call("undo", json!({"session": id})).await["action"], "removed");
+    assert!(!target.exists());
+    assert!(r.client().call("undo", json!({"session": id})).await.is_err());
+
+    r.say(&id, "compare me").await;
+    let v = r.call("session.get", json!({"session": id})).await;
+    let first_reply = v["messages"].as_array().unwrap().last().unwrap()["id"].clone();
+    r.call("regenerate", json!({"session": id, "message": first_reply, "profile": "fake2"})).await;
+    assert_eq!(r.turn_end(true).await.0, None);
+    let v = r.call("session.get", json!({"session": id})).await;
+    assert_eq!(v["session"]["profile"], "fake");
+    assert_eq!(v["session"]["system_prompt"], "CHAT_SYS");
+    assert_eq!(v["session"]["notes"], "MY_NOTE");
+    let last = v["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["model"], "fake2");
+    assert_eq!(v["siblings"][last["id"].as_str().unwrap()], json!([2, 2]));
+
+    let ctx = r.call("context", json!({"session": id})).await;
+    assert_eq!(ctx["prompt_source"], "chat override");
+    assert_eq!(ctx["ctx"], 32_768);
+    assert!(ctx["tools_count"].as_u64().unwrap() > 0);
+    assert!(ctx["used"].as_u64().unwrap() > 0);
 }

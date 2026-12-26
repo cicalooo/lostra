@@ -66,6 +66,7 @@ struct Chip {
     label: String,
     tokens: usize,
     parts: Vec<Part>,
+    path: Option<PathBuf>,
 }
 
 struct Item {
@@ -93,7 +94,32 @@ struct Prompt {
     input: Editor,
 }
 
-/// A text of several lines, such as a system prompt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptScope {
+    Chat,
+    Profile,
+    Shared,
+    Rules,
+}
+
+impl PromptScope {
+    const ALL: [Self; 4] = [Self::Chat, Self::Profile, Self::Shared, Self::Rules];
+    fn next(self, back: bool) -> Self {
+        let i = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        let to = if back { (i + Self::ALL.len() - 1) % Self::ALL.len() } else { (i + 1) % Self::ALL.len() };
+        Self::ALL[to]
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum WriteTarget {
+    Prompt(PromptScope),
+    Notes,
+    Template(String),
+    ProfileField,
+}
+
+/// A text of several lines, such as a system prompt or chat notes.
 struct Write {
     title: String,
     hint: String,
@@ -101,6 +127,10 @@ struct Write {
     width: usize,
     before: String,
     warned: bool,
+    kind: WriteTarget,
+    scroll: usize,
+    follow_cursor: bool,
+    drag: bool,
 }
 
 enum Overlay {
@@ -118,6 +148,7 @@ struct Areas {
     transcript: Rect,
     input: Rect,
     input_field: Rect,
+    write_body: Rect,
 }
 
 /// Answers from work that runs beside the event loop.
@@ -146,11 +177,12 @@ struct Drag {
 }
 
 /// What to open in $EDITOR.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Outside {
     Message,
     Approval,
     Write,
+    Direct(WriteTarget),
 }
 
 struct App {
@@ -181,9 +213,10 @@ struct App {
     cwd_open: bool,
     profiles: Option<profiles::State>,
     hint: Rc<hints::Hints>,
-    hint_for: String,
+    hint_for: (String, usize),
     hint_closed: bool,
     hint_index: Option<usize>,
+    workspace_files: Option<(PathBuf, Instant, Vec<String>)>,
     input: Editor,
     input_width: usize,
     input_scroll: usize,
@@ -237,6 +270,9 @@ struct App {
     open_editor: Option<Outside>,
     /// The chat to go back to after unlocking.
     resume: Option<String>,
+    find_query: String,
+    find_hits: Vec<(usize, usize, usize)>,
+    find_index: usize,
     quit: bool,
     detach: bool,
 }
@@ -270,9 +306,10 @@ impl App {
             cwd,
             profiles: None,
             hint: Default::default(),
-            hint_for: String::new(),
+            hint_for: (String::new(), 0),
             hint_closed: false,
             hint_index: None,
+            workspace_files: None,
             paths, cfg, client, done, profile, ctx,
             gate: None,
             focus: Focus::Input,
@@ -332,6 +369,9 @@ impl App {
             last_key: (None, Instant::now()),
             open_editor: None,
             resume: None,
+            find_query: String::new(),
+            find_hits: vec![],
+            find_index: 0,
             quit: false,
             detach: false,
         })
@@ -369,6 +409,9 @@ impl App {
         self.notice = Some((format!("{e:#}"), true, Instant::now()));
     }
     fn has_selection(&self) -> bool {
+        if let Overlay::Write(w) = &self.overlay {
+            return w.input.selection().is_some();
+        }
         self.select.is_some() || self.input.selection().is_some()
     }
     fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
@@ -376,11 +419,211 @@ impl App {
         Some((a.min(b), a.max(b)))
     }
     fn clear_selection(&mut self) {
+        if let Overlay::Write(w) = &mut self.overlay {
+            w.input.clear_selection();
+            w.drag = false;
+            return;
+        }
         self.select = None;
         self.drag = None;
         self.input.clear_selection();
         self.input_drag = false;
         self.scroll_by(0);
+    }
+    fn ring_bell(&self) {
+        if self.cfg.ui.bell {
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), b"\x07");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+    }
+    fn load_write_target(&self, target: &WriteTarget) -> Result<(String, String, String)> {
+        match target {
+            WriteTarget::Prompt(PromptScope::Chat) => {
+                let text = self.view.as_ref().map_or(String::new(), |v| v.session.system_prompt.clone());
+                Ok(("System prompt · this chat".into(), "Ctrl+S saves · Tab switches scope · Ctrl+E $EDITOR · Empty uses profile prompt".into(), text))
+            }
+            WriteTarget::Prompt(PromptScope::Profile) => {
+                let name = self.profile_name();
+                let prof = Config::profile(&self.paths, &name)?;
+                match prof.system_prompt_file {
+                    Some(file) => {
+                        let text = std::fs::read_to_string(crate::config::expand(&file)).unwrap_or_default();
+                        Ok((format!("System prompt · {name} ({})", view::tilde(&file)), "Ctrl+S saves file · Tab switches scope · Ctrl+E $EDITOR".into(), text))
+                    }
+                    None => {
+                        let text = match prof.system_prompt {
+                            Some(t) => t,
+                            None => crate::context::shared_prompt(&self.cfg)?,
+                        };
+                        Ok((format!("System prompt · profile {name}"), "Ctrl+S saves · Tab switches scope · Ctrl+E $EDITOR · Empty follows shared".into(), text))
+                    }
+                }
+            }
+            WriteTarget::Prompt(PromptScope::Shared) => match self.cfg.session.system_prompt_file.as_str() {
+                "" => Ok(("System prompt · shared".into(), "Ctrl+S saves · Tab switches scope · Ctrl+E $EDITOR · Esc cancels".into(), self.cfg.session.system_prompt.clone())),
+                file => {
+                    let text = std::fs::read_to_string(crate::config::expand(file)).unwrap_or_default();
+                    Ok((format!("System prompt · shared ({})", view::tilde(file)), "Ctrl+S saves file · Tab switches scope · Ctrl+E $EDITOR".into(), text))
+                }
+            },
+            WriteTarget::Prompt(PromptScope::Rules) => {
+                let path = self.paths.config.join("RULES.md");
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                Ok((format!("Standing rules · {}", view::tilde(&path.display().to_string())), "Ctrl+S saves RULES.md · Tab switches scope · Ctrl+E $EDITOR · Empty removes".into(), text))
+            }
+            WriteTarget::Notes => {
+                let text = self.view.as_ref().map_or(String::new(), |v| v.session.notes.clone());
+                Ok(("Chat notes".into(), "Ctrl+S saves · Ctrl+E opens $EDITOR · Esc cancels".into(), text))
+            }
+            WriteTarget::Template(name) => {
+                let text = Config::read_preset(&self.paths, name).unwrap_or_default();
+                Ok((format!("Template · {name}"), "Ctrl+S saves · Ctrl+E opens $EDITOR · Esc cancels".into(), text))
+            }
+            WriteTarget::ProfileField => Ok(("System prompt".into(), "Ctrl+S saves, Esc cancels, Ctrl+E opens your editor".into(), String::new())),
+        }
+    }
+    fn open_write(&mut self, target: WriteTarget) -> Result<()> {
+        let (title, hint, text) = self.load_write_target(&target)?;
+        let mut input = Editor::default();
+        input.set(text.clone());
+        self.overlay = Overlay::Write(Write { title, hint, input, width: 80, before: text, warned: false, kind: target, scroll: 0, follow_cursor: true, drag: false });
+        Ok(())
+    }
+    async fn save_write_target(&mut self, target: WriteTarget, text: String) -> Result<()> {
+        let trimmed = text.trim_end().to_string();
+        match target {
+            WriteTarget::Prompt(PromptScope::Chat) => {
+                let id = self.ensure_session().await?;
+                self.client.call("session.update", json!({"session": id, "system_prompt": trimmed})).await?;
+                self.say(if trimmed.is_empty() { "Cleared chat override; using profile prompt" } else { "Chat system prompt saved" });
+            }
+            WriteTarget::Prompt(PromptScope::Profile) => {
+                let name = self.profile_name();
+                let prof = Config::profile(&self.paths, &name)?;
+                if let Some(file) = prof.system_prompt_file {
+                    write_private(&crate::config::expand(&file), format!("{trimmed}\n").as_bytes())?;
+                    self.say(format!("Saved to {}", view::tilde(&file)));
+                } else {
+                    let same = trimmed == crate::context::shared_prompt(&self.cfg)?.trim_end();
+                    let val = (!trimmed.is_empty() && !same).then_some(toml::Value::String(trimmed));
+                    Config::edit(&self.paths, &format!("profiles/{name}.toml"), &[(&["system_prompt"], val)])?;
+                    self.reload_config()?;
+                    self.say(format!("Saved prompt for {name}"));
+                }
+            }
+            WriteTarget::Prompt(PromptScope::Shared) => {
+                if !self.cfg.session.system_prompt_file.is_empty() {
+                    let file = self.cfg.session.system_prompt_file.clone();
+                    write_private(&crate::config::expand(&file), format!("{trimmed}\n").as_bytes())?;
+                    self.say(format!("Saved to {}", view::tilde(&file)));
+                } else {
+                    Config::set(&self.paths, "config.toml", &["session", "system_prompt"], toml::Value::String(trimmed))?;
+                    self.reload_config()?;
+                    self.say("Shared system prompt saved");
+                }
+            }
+            WriteTarget::Prompt(PromptScope::Rules) => {
+                let path = self.paths.config.join("RULES.md");
+                if trimmed.is_empty() {
+                    if path.exists() {
+                        std::fs::remove_file(&path)?;
+                    }
+                    self.say("Removed RULES.md");
+                } else {
+                    crate::config::private_dir(&self.paths.config)?;
+                    write_private(&path, format!("{trimmed}\n").as_bytes())?;
+                    self.say("Saved RULES.md");
+                }
+            }
+            WriteTarget::Notes => {
+                let id = self.ensure_session().await?;
+                self.client.call("session.update", json!({"session": id, "notes": trimmed})).await?;
+                self.say("Chat notes saved");
+            }
+            WriteTarget::Template(name) => {
+                Config::save_preset(&self.paths, &name, &trimmed)?;
+                self.say(format!("Saved template {name}"));
+            }
+            WriteTarget::ProfileField => profiles::answered(self, text)?,
+        }
+        Ok(())
+    }
+    fn update_find(&mut self, jump: Option<(usize, bool)>) {
+        use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+        self.find_hits.clear();
+        let needle = self.find_query.to_lowercase();
+        if needle.is_empty() {
+            self.find_index = 0;
+            return;
+        }
+        for r in 0..self.rows.total {
+            let Some(row) = self.rows.row(r) else { continue };
+            if row.skip == markdown::DRAWN {
+                continue;
+            }
+            let text: String = row.line.spans.iter().flat_map(|s| s.content.chars()).collect();
+            let lower = text.to_lowercase();
+            let mut from = 0;
+            while let Some(pos) = lower[from..].find(&needle) {
+                let start_b = from + pos;
+                let end_b = start_b + needle.len();
+                let mut col = 0usize;
+                for (bi, ch) in text.char_indices() {
+                    if bi >= start_b {
+                        break;
+                    }
+                    col += ch.width().unwrap_or(0);
+                }
+                let span_w = text.get(start_b..end_b).map_or(needle.width(), UnicodeWidthStr::width);
+                if col + span_w > row.skip as usize {
+                    self.find_hits.push((r, col.max(row.skip as usize), col + span_w));
+                }
+                from = start_b + needle.len().max(1);
+                if from >= lower.len() || !lower.is_char_boundary(from) {
+                    break;
+                }
+            }
+        }
+        if self.find_hits.is_empty() {
+            self.find_index = 0;
+            return;
+        }
+        if let Some((cur, forward)) = jump {
+            self.find_index = if forward {
+                self.find_hits.iter().position(|h| h.0 >= cur).unwrap_or(0)
+            } else {
+                self.find_hits.iter().rposition(|h| h.0 <= cur).unwrap_or(self.find_hits.len() - 1)
+            };
+        } else {
+            self.find_index = self.find_index.min(self.find_hits.len() - 1);
+        }
+    }
+    async fn accept_mention(&mut self, forward_enter: bool) -> Result<bool> {
+        let Some(hints) = self.hints() else { return Ok(false) };
+        if !hints.at_mention {
+            return Ok(false);
+        }
+        let Some(m) = hints.list.get(self.hint_index.unwrap_or(0)).and_then(|h| h.mention.clone()) else {
+            return Ok(forward_enter);
+        };
+        if m.is_dir {
+            let rep = format!("@{}", m.path);
+            self.input.text.replace_range(m.from..m.to, &rep);
+            self.input.cursor = m.from + rep.len();
+            self.hint_for = (String::new(), 0);
+        } else {
+            let tail = &self.input.text[m.to..];
+            let rep = if tail.starts_with(' ') { m.path.clone() } else { format!("{} ", m.path) };
+            self.input.text.replace_range(m.from..m.to, &rep);
+            self.input.cursor = m.from + rep.len();
+            self.draft_dirty = Some(Instant::now());
+            let target = std::path::absolute(crate::config::expand(&m.path)).ok();
+            let already = target.as_ref().is_some_and(|p| self.chips.iter().any(|c| c.path.as_ref() == Some(p)));
+            if !already {
+                self.attach(&crate::config::expand(&m.path), "").await?;
+            }
+        }
+        Ok(true)
     }
     fn think_secs(&self) -> f32 {
         self.think_since.map_or(0.0, |s| self.answer_since.unwrap_or_else(Instant::now).duration_since(s).as_secs_f32())
@@ -476,6 +719,9 @@ impl App {
             self.folds.clear();
             self.forget_live();
             self.images.clear();
+            self.find_query.clear();
+            self.find_hits.clear();
+            self.find_index = 0;
             self.follow = true;
         }
         self.cache.clear();
@@ -610,6 +856,7 @@ impl App {
                 }
             }
             Event::Approval { data } => {
+                self.ring_bell();
                 if mine(&data.session) {
                     (self.approval_at, self.approval_scroll) = (Instant::now(), 0);
                     if let Some(v) = &mut self.view
@@ -636,6 +883,11 @@ impl App {
             }
             Event::TurnEnd { session, error } => {
                 self.busy_sessions.remove(&session);
+                let bg = !mine(&session);
+                let long = self.think_since.or(self.answer_since).is_some_and(|t| t.elapsed() >= Duration::from_secs(15));
+                if bg || long {
+                    self.ring_bell();
+                }
                 if mine(&session) {
                     self.open(&session, None).await?;
                     self.compacting = false;
@@ -676,7 +928,12 @@ impl App {
                         input: Editor::default(),
                     });
                 } else {
-                    let chip = Chip { label, tokens: v["tokens"].as_u64().unwrap_or(0) as usize, parts: serde_json::from_value(v["parts"].clone())? };
+                    let chip = Chip {
+                        label,
+                        tokens: v["tokens"].as_u64().unwrap_or(0) as usize,
+                        parts: serde_json::from_value(v["parts"].clone())?,
+                        path: (!path.is_empty()).then(|| PathBuf::from(&path)),
+                    };
                     self.say(format!("{} attached, about {} tokens", chip.label, view::tokens(chip.tokens)));
                     self.chips.push(chip);
                 }
@@ -770,7 +1027,7 @@ impl App {
             return self.act(name, "").await;
         }
         if key.0 == KeyCode::Tab {
-            if self.focus == Focus::Input && self.complete() {
+            if self.focus == Focus::Input && (self.accept_mention(false).await? || self.complete()) {
                 return Ok(());
             }
             self.focus = match self.focus {
@@ -876,7 +1133,7 @@ impl App {
                 self.input.insert("\n");
                 return Ok(());
             }
-            if self.take_hint() {
+            if self.accept_mention(true).await? || self.take_hint() {
                 return Ok(());
             }
             return self.submit().await;
@@ -1052,25 +1309,55 @@ impl App {
         if let Overlay::Write(w) = &mut self.overlay {
             match combo(&k) {
                 (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
-                    let text = w.input.take();
+                    let (text, kind) = (w.input.take(), w.kind.clone());
                     self.overlay = Overlay::None;
-                    return profiles::answered(self, text);
+                    return self.save_write_target(kind, text).await;
                 }
                 (KeyCode::Char('e'), KeyModifiers::CONTROL) => self.open_editor = Some(Outside::Write),
+                (KeyCode::Tab | KeyCode::BackTab, _) if matches!(w.kind, WriteTarget::Prompt(_)) => {
+                    let WriteTarget::Prompt(scope) = w.kind else { unreachable!() };
+                    if w.input.text != w.before && !w.warned {
+                        w.warned = true;
+                        w.hint = "Unsaved changes here — Ctrl+S saves, or Tab again discards and switches".into();
+                        return Ok(());
+                    }
+                    let next = scope.next(k.code == KeyCode::BackTab);
+                    let (title, hint, text) = self.load_write_target(&WriteTarget::Prompt(next))?;
+                    if let Overlay::Write(w) = &mut self.overlay {
+                        w.kind = WriteTarget::Prompt(next);
+                        w.title = title;
+                        w.hint = hint;
+                        w.before = text.clone();
+                        w.input.set(text);
+                        w.scroll = 0;
+                        w.follow_cursor = true;
+                        w.warned = false;
+                    }
+                }
                 (KeyCode::Esc, _) if w.input.text != w.before && !w.warned => {
                     w.warned = true;
                     w.hint = "Not saved yet. Esc again throws your changes away, Ctrl+S saves them".into();
                 }
                 (KeyCode::Esc, _) => self.overlay = Overlay::None,
-                (KeyCode::Enter, _) => w.input.insert("\n"),
+                (KeyCode::Enter, _) => {
+                    w.input.insert("\n");
+                    w.follow_cursor = true;
+                    w.warned = false;
+                }
                 (code @ (KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown), _) => {
                     let down = matches!(code, KeyCode::Down | KeyCode::PageDown);
                     let rows = if matches!(code, KeyCode::PageUp | KeyCode::PageDown) { 15 } else { 1 };
                     (0..rows).for_each(|_| {
                         w.input.vertical(w.width, down, k.modifiers.contains(KeyModifiers::SHIFT));
                     });
+                    w.follow_cursor = true;
                 }
-                _ => drop(edit(&mut w.input, k)),
+                _ => {
+                    if edit(&mut w.input, k) {
+                        w.follow_cursor = true;
+                        w.warned = false;
+                    }
+                }
             }
             return Ok(());
         }
@@ -1164,6 +1451,22 @@ impl App {
             }
             "model" => Box::pin(self.act("model", &value)).await?,
             "profile" => profiles::answered(self, value)?,
+            "prompt-preset" => {
+                let text = Config::read_preset(&self.paths, &value)?;
+                self.save_write_target(WriteTarget::Prompt(PromptScope::Chat), text).await?;
+            }
+            "template" => {
+                if value == "\u{0}new" {
+                    self.prompt("New template name", "Letters, digits, dots and dashes.", "template-new", "", "", false);
+                } else {
+                    let text = Config::read_preset(&self.paths, &value)?;
+                    self.input.insert(text.trim_end());
+                    self.draft_dirty = Some(Instant::now());
+                    self.focus = Focus::Input;
+                    self.say(format!("Inserted template {value}"));
+                }
+            }
+            "compare" => Box::pin(self.act("compare", &value)).await?,
             "file" => self.attach(Path::new(&value), "").await?,
             "search" => {
                 if let Some((session, message)) = value.split_once(' ') {
@@ -1189,6 +1492,24 @@ impl App {
         let id = self.session_id();
         match kind {
             "profile" => profiles::answered(self, text)?,
+            "find" if text.trim().is_empty() => {
+                self.find_query.clear();
+                self.find_hits.clear();
+                self.find_index = 0;
+                self.say("Cleared search highlights");
+            }
+            "find" => Box::pin(self.act("find", &text)).await?,
+            "template-new" => {
+                let name = text.trim();
+                if !name.is_empty() {
+                    if !self.input.text.trim().is_empty() {
+                        Config::save_preset(&self.paths, name, &self.input.text)?;
+                        self.say(format!("Saved template {name}"));
+                    } else {
+                        self.open_write(WriteTarget::Template(name.to_string()))?;
+                    }
+                }
+            }
             "pages" if !text.trim().is_empty() => self.attach(Path::new(about), &text).await?,
             "rename" if !text.trim().is_empty() => self.send("session.update", json!({"session": id, "title": text.trim()}), ""),
             "delete" if text.trim() == "delete" => self.send("session.delete", json!({"session": id}), "Deleted"),
@@ -1249,7 +1570,7 @@ impl App {
         if text.chars().count() > 2000 {
             let label = format!("pasted text, {} lines", text.lines().count());
             let tokens = crate::context::rough_tokens(&text);
-            self.chips.push(Chip { label, tokens, parts: vec![Part::Document { name: "pasted text".into(), text }] });
+            self.chips.push(Chip { label, tokens, parts: vec![Part::Document { name: "pasted text".into(), text }], path: None });
         } else {
             self.input.insert(&text);
             self.draft_dirty = Some(Instant::now());
@@ -1274,6 +1595,9 @@ impl App {
 
     /// The selected text as it was written: wrapped lines joined again, rails and frames left out.
     fn selected_text(&self) -> Option<String> {
+        if let Overlay::Write(w) = &self.overlay {
+            return w.input.selected().map(str::to_string);
+        }
         self.input.selected().map(str::to_string).or_else(|| self.selection_range().map(|(a, b)| text_between(&self.rows, a, b)))
     }
 
@@ -1335,7 +1659,65 @@ impl App {
     }
 
     async fn on_mouse(&mut self, m: event::MouseEvent) -> Result<()> {
-        if self.gate.is_some() || !matches!(self.overlay, Overlay::None) {
+        if self.gate.is_some() {
+            return Ok(());
+        }
+        if let Overlay::Write(w) = &mut self.overlay {
+            let area = self.areas.write_body;
+            let at = Position::new(m.column, m.row);
+            match m.kind {
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    let total = w.input.lines(w.width).len();
+                    let max = total.saturating_sub(area.height.max(1) as usize);
+                    w.follow_cursor = false;
+                    w.scroll = if m.kind == MouseEventKind::ScrollUp { w.scroll.saturating_sub(3) } else { (w.scroll + 3).min(max) };
+                }
+                MouseEventKind::Down(MouseButton::Left) if area.contains(at) => {
+                    let r = w.scroll + (m.row - area.y) as usize;
+                    let c = (m.column - area.x) as usize;
+                    let pos = w.input.offset_at(w.width, r, c);
+                    let again = self.click.1 == (m.column, m.row) && self.click.2.elapsed() < Duration::from_millis(400);
+                    self.click = (if again { self.click.0 % 3 + 1 } else { 1 }, (m.column, m.row), Instant::now());
+                    match self.click.0 {
+                        2 => match w.input.word_range(pos) {
+                            Some((a, b)) => (w.input.anchor, w.input.cursor) = (Some(a), b),
+                            None => (w.input.anchor, w.input.cursor) = (Some(pos), pos),
+                        },
+                        3 => {
+                            let (a, b) = w.input.line_range(pos);
+                            (w.input.anchor, w.input.cursor) = (Some(a), b);
+                        }
+                        _ => (w.input.anchor, w.input.cursor) = (Some(pos), pos),
+                    }
+                    w.drag = true;
+                    w.follow_cursor = true;
+                }
+                MouseEventKind::Drag(MouseButton::Left) if w.drag => {
+                    let r = if m.row < area.y {
+                        w.scroll.saturating_sub(1)
+                    } else if m.row >= area.bottom() {
+                        w.scroll + area.height as usize
+                    } else {
+                        w.scroll + (m.row - area.y) as usize
+                    };
+                    let c = m.column.saturating_sub(area.x) as usize;
+                    w.input.cursor = w.input.offset_at(w.width, r, c);
+                }
+                MouseEventKind::Up(MouseButton::Left) if w.drag => {
+                    w.drag = false;
+                    if let Some(text) = w.input.selected().map(str::to_string) {
+                        if self.cfg.ui.copy_on_select {
+                            self.copy(text, "selection");
+                        }
+                    } else {
+                        w.input.clear_selection();
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if !matches!(self.overlay, Overlay::None) {
             return Ok(());
         }
         if self.profiles.is_some() {
@@ -1436,8 +1818,11 @@ impl App {
                     }
                     return Ok(());
                 }
-                // A plain click: open a section, copy a code block, or put the cursor there.
+                // Ctrl+Click opens a link if one is on the clicked row.
                 let row = d.anchor.0;
+                if m.modifiers.contains(KeyModifiers::CONTROL) && self.open_link_at(row) {
+                    return Ok(());
+                }
                 let found = self.rows.locate(row).map(|(b, i)| {
                     let r = &b.doc.rows[i];
                     (r.fold.as_ref().is_some_and(|f| f.1), r.code.and_then(|c| b.doc.codes.get(c)).cloned())
@@ -1647,14 +2032,22 @@ pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiv
             app.save_draft().await;
         }
         if let Some(what) = app.open_editor.take() {
-            let text = match (what, &app.overlay, app.approval()) {
-                (Outside::Approval, _, Some(a)) => serde_json::to_string_pretty(&a.args)?,
-                (Outside::Write, Overlay::Write(w), _) => w.input.text.clone(),
-                _ => app.input.text.clone(),
+            let text = match (&what, &app.overlay, app.approval()) {
+                (Outside::Approval, _, Some(a)) => Ok(serde_json::to_string_pretty(&a.args)?),
+                (Outside::Write, Overlay::Write(w), _) => Ok(w.input.text.clone()),
+                (Outside::Direct(target), _, _) => app.load_write_target(target).map(|(_, _, t)| t),
+                _ => Ok(app.input.text.clone()),
+            };
+            let text = match text {
+                Ok(t) => t,
+                Err(e) => {
+                    app.fail(e);
+                    continue;
+                }
             };
             drop(keys);
             leave_screen();
-            let edited = external_editor(&app.paths, &text, if what == Outside::Approval { "json" } else { "md" });
+            let edited = external_editor(&app.paths, &text, if matches!(what, Outside::Approval) { "json" } else { "md" });
             enter_screen()?;
             screen.clear()?;
             keys = EventStream::new();
@@ -1667,6 +2060,12 @@ pub async fn run(paths: Paths, client: Client, mut events: mpsc::UnboundedReceiv
                 (Ok(text), Outside::Write) => {
                     if let Overlay::Write(w) = &mut app.overlay {
                         w.input.set(text.trim_end().into());
+                        w.follow_cursor = true;
+                    }
+                }
+                (Ok(text), Outside::Direct(target)) => {
+                    if let Err(e) = app.save_write_target(target, text).await {
+                        app.fail(e);
                     }
                 }
                 (Ok(text), Outside::Approval) => match (serde_json::from_str::<Value>(&text), app.approval()) {
@@ -1708,7 +2107,7 @@ mod tests {
         let result = |ok, text: &str| m(Role::Tool, vec![Part::ToolResult { id: "1".into(), name: "shell".into(), text: text.into(), ok, handle: None }]);
         let args = HashMap::from([("1", r#"{"command":"ls -l"}"#)]);
         let draw = |m: &Message, open: bool, answered: &HashSet<&str>| {
-            let look = view::Look { t: &t, width: 60, sibling: None, open: &|_, _| open, args: &args, answered, show_thinking: false, tight: false, busy: false };
+            let look = view::Look { t: &t, width: 60, sibling: None, open: &|_, _| open, args: &args, answered, show_thinking: false, tight: false, busy: false, session_profile: "" };
             view::message_block(m, &look).rows.iter().map(|r| r.line.to_string()).collect::<Vec<_>>().join("\n")
         };
         let (none, one) = (HashSet::new(), HashSet::from(["1"]));
@@ -1727,7 +2126,7 @@ mod tests {
         let t = dusk();
         let m = Message::new("s", None, Role::Assistant, vec![Part::Reasoning { text: "hm".into(), secs: 3.0 }, Part::Text { text: "Answer\n\n```\ncode\n```".into() }]);
         let (args, answered) = Default::default();
-        let look = view::Look { t: &t, width: 40, sibling: None, open: &|_, _| true, args: &args, answered: &answered, show_thinking: false, tight: false, busy: false };
+        let look = view::Look { t: &t, width: 40, sibling: None, open: &|_, _| true, args: &args, answered: &answered, show_thinking: false, tight: false, busy: false, session_profile: "" };
         let rows = view::message_block(&m, &look).rows;
         let seen: Vec<(String, Option<markdown::Fill>)> = rows.iter().map(|r| (r.line.to_string(), r.card.map(|c| c.fill))).collect();
         use markdown::Fill::{Body, Head};

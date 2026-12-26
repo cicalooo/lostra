@@ -110,6 +110,7 @@ pub struct Look<'a> {
     /// This message ends in thinking or tools and the next one goes on with them: they share one card.
     pub tight: bool,
     pub busy: bool,
+    pub session_profile: &'a str,
 }
 
 struct Section<'a> {
@@ -130,11 +131,17 @@ fn part_ways(doc: &mut Doc, to_card: bool) {
     }
 }
 
+/// A text with a list of spans at the right end of the row.
+fn justify_spans(spans: &mut Vec<Span<'static>>, mut right: Vec<Span<'static>>, width: usize) {
+    let used: usize = spans.iter().map(|s| s.content.width()).sum();
+    let rused: usize = right.iter().map(|s| s.content.width()).sum();
+    spans.push(Span::raw(" ".repeat(width.saturating_sub(used + rused))));
+    spans.append(&mut right);
+}
+
 /// A text with another one at the right end of the row.
 fn justify(spans: &mut Vec<Span<'static>>, right: Span<'static>, width: usize) {
-    let used: usize = spans.iter().map(|s| s.content.width()).sum();
-    spans.push(Span::raw(" ".repeat(width.saturating_sub(used + right.content.width()))));
-    spans.push(right);
+    justify_spans(spans, vec![right], width);
 }
 
 impl Section<'_> {
@@ -151,14 +158,128 @@ impl Section<'_> {
     }
 }
 
+fn changed_spans(line: &str, other: &str, base: Color, bg: Color) -> Vec<Span<'static>> {
+    let mut pre = 0usize;
+    for (a, b) in line.chars().zip(other.chars()) {
+        if a != b {
+            break;
+        }
+        pre += a.len_utf8();
+    }
+    let mut suf = 0usize;
+    for (a, b) in line[pre..].chars().rev().zip(other[pre..].chars().rev()) {
+        if a != b {
+            break;
+        }
+        suf += a.len_utf8();
+    }
+    let end = line.len().saturating_sub(suf);
+    let plain = Style::new().fg(base);
+    if (pre == 0 && suf == 0) || pre >= end {
+        return vec![Span::styled(line.to_string(), plain)];
+    }
+    let mark = Style::new().fg(base).bg(mix(bg, base, 0.30)).add_modifier(Modifier::BOLD);
+    let mut out = Vec::with_capacity(3);
+    if pre > 0 {
+        out.push(Span::styled(line[..pre].to_string(), plain));
+    }
+    out.push(Span::styled(line[pre..end].to_string(), mark));
+    if end < line.len() {
+        out.push(Span::styled(line[end..].to_string(), plain));
+    }
+    out
+}
+
+pub fn diff_lines(text: &str, t: &Theme) -> Vec<(String, usize, Vec<Span<'static>>)> {
+    let raw: Vec<String> = text.lines().map(|l| l.replace('\t', "    ")).collect();
+    let mut out = Vec::new();
+    let (mut old_ln, mut new_ln) = (0usize, 0usize);
+    let mut i = 0;
+    while i < raw.len() {
+        let l = &raw[i];
+        if let Some(rest) = l.strip_prefix("@@ line ") {
+            let num = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            (old_ln, new_ln) = (num, num);
+            out.push(("  ".into(), 2, vec![Span::styled(l.clone(), Style::new().fg(t.muted))]));
+            i += 1;
+            continue;
+        }
+        if l.starts_with('-') {
+            let rem_start = i;
+            while i < raw.len() && raw[i].starts_with('-') {
+                i += 1;
+            }
+            let add_start = i;
+            while i < raw.len() && raw[i].starts_with('+') {
+                i += 1;
+            }
+            let rem = &raw[rem_start..add_start];
+            let add = &raw[add_start..i];
+            for (idx, line) in rem.iter().enumerate() {
+                let body = &line[1..];
+                let (gutter, skip, shown) = if old_ln > 0 {
+                    let g = format!("  {old_ln:>4} - ");
+                    let n = g.len();
+                    old_ln += 1;
+                    (g, n, body)
+                } else {
+                    ("  ".into(), 2, line.as_str())
+                };
+                let spans = match add.get(idx).filter(|_| old_ln > 0) {
+                    Some(other) => changed_spans(shown, &other[1..], t.error, t.background),
+                    None => vec![Span::styled(shown.to_string(), Style::new().fg(t.error))],
+                };
+                out.push((gutter, skip, spans));
+            }
+            for (idx, line) in add.iter().enumerate() {
+                let body = &line[1..];
+                let (gutter, skip, shown) = if new_ln > 0 {
+                    let g = format!("  {new_ln:>4} + ");
+                    let n = g.len();
+                    new_ln += 1;
+                    (g, n, body)
+                } else {
+                    ("  ".into(), 2, line.as_str())
+                };
+                let spans = match rem.get(idx).filter(|_| new_ln > 0) {
+                    Some(other) => changed_spans(shown, &other[1..], t.code[1], t.background),
+                    None => vec![Span::styled(shown.to_string(), Style::new().fg(t.code[1]))],
+                };
+                out.push((gutter, skip, spans));
+            }
+            continue;
+        }
+        if let Some(body) = l.strip_prefix('+').filter(|_| new_ln > 0) {
+            let g = format!("  {new_ln:>4} + ");
+            let n = g.len();
+            new_ln += 1;
+            out.push((g, n, vec![Span::styled(body.to_string(), Style::new().fg(t.code[1]))]));
+        } else if let Some(body) = l.strip_prefix(' ').filter(|_| new_ln > 0) {
+            let g = format!("  {new_ln:>4}   ");
+            let n = g.len();
+            old_ln += 1;
+            new_ln += 1;
+            out.push((g, n, vec![Span::styled(body.to_string(), Style::new().fg(t.text))]));
+        } else {
+            let color = match l.chars().next() {
+                Some('+') => t.code[1],
+                Some('-') => t.error,
+                Some('@') => t.muted,
+                _ => t.text,
+            };
+            out.push(("  ".into(), 2, vec![Span::styled(l.clone(), Style::new().fg(color))]));
+        }
+        i += 1;
+    }
+    out
+}
+
 fn diff_rows(text: &str, width: usize, t: &Theme) -> Vec<Row> {
-    let color = |l: &str| match l.chars().next() {
-        Some('+') => t.code[1],
-        Some('-') => t.error,
-        Some('@') => t.muted,
-        _ => t.text,
-    };
-    text.lines().flat_map(|l| markdown::plain(&l.replace('\t', "    "), width, Style::new().fg(color(l)), "  ", Style::new())).collect()
+    let muted = Style::new().fg(t.muted);
+    diff_lines(text, t)
+        .into_iter()
+        .flat_map(|(gutter, skip, spans)| markdown::wrap(&spans, width, &gutter, &" ".repeat(skip), muted, skip))
+        .collect()
 }
 
 pub fn message_block(m: &Message, look: &Look) -> Doc {
@@ -193,9 +314,14 @@ pub fn message_block(m: &Message, look: &Look) -> Doc {
                 part_ways(&mut doc, false);
                 let mut body = markdown::render(text, width, t, true);
                 let known = doc.codes.len();
-                body.rows.iter_mut().for_each(|r| r.code = r.code.map(|c| c + known));
+                let known_links = doc.links.len();
+                body.rows.iter_mut().for_each(|r| {
+                    r.code = r.code.map(|c| c + known);
+                    r.link = r.link.map(|l| l + known_links);
+                });
                 doc.rows.append(&mut body.rows);
                 doc.codes.append(&mut body.codes);
+                doc.links.append(&mut body.links);
             }
             Part::Document { name, text } => {
                 let mut s = Section { open: (look.open)(i, false), key, edge: t.tool, doc: &mut doc };
@@ -263,9 +389,19 @@ pub fn message_block(m: &Message, look: &Look) -> Doc {
             }
         }
     }
-    if let Some(s) = m.stats.as_ref().filter(|s| m.role == Role::Assistant && !calls && s.output_tokens > 0) {
-        // At the right, so it does not read as the last line of the answer.
-        justify(&mut about, Span::styled(format!("{:.0} tok/s  {}", s.tps, seconds(s.secs)), muted), width);
+    if m.role == Role::Assistant && !calls {
+        let mut right = Vec::new();
+        if !m.model.is_empty() {
+            let distinct = (!look.session_profile.is_empty() && m.model != look.session_profile) || look.sibling.is_some();
+            right.push(Span::styled(m.model.clone(), if distinct { Style::new().fg(t.accent) } else { muted }));
+        }
+        if let Some(s) = m.stats.as_ref().filter(|s| s.output_tokens > 0) {
+            let sep = if right.is_empty() { "" } else { "  " };
+            right.push(Span::styled(format!("{sep}{} tok  {:.0} tok/s  {}", tokens(s.output_tokens as usize), s.tps, seconds(s.secs)), muted));
+        }
+        if !right.is_empty() {
+            justify_spans(&mut about, right, width);
+        }
     }
     if !about.is_empty() {
         doc.rows.push(Row { line: Line::from(about), skip: DRAWN, ..Default::default() });
@@ -454,7 +590,7 @@ pub fn layout(app: &mut App, width: usize) {
             let next = shapes[i + 1..].iter().flatten().next().map(|s| s.0).or(live);
             let tight = shapes[i].is_some_and(|s| s.1) && next == Some(true);
             let (args, answered) = &near[i];
-            let look = Look { t: &app.theme, width, sibling, open: &open, args, answered, show_thinking: app.show_thinking, tight, busy };
+            let look = Look { t: &app.theme, width, sibling, open: &open, args, answered, show_thinking: app.show_thinking, tight, busy, session_profile: &v.session.profile };
             let block = if let Some((key, since, opening)) = anim {
                 let mut doc = message_block(m, &look);
                 let share = ease(since.elapsed(), FOLD_TIME);
@@ -586,6 +722,21 @@ fn draw_gate(f: &mut Frame, area: Rect, gate: &super::Gate, t: &Theme) {
     }
 }
 
+fn age_short(updated: i64) -> String {
+    let diff = crate::store::now().saturating_sub(updated);
+    if diff < 60 {
+        "now".into()
+    } else if diff < 3600 {
+        format!("{}m", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h", diff / 3600)
+    } else if diff < 30 * 86_400 {
+        format!("{}d", diff / 86_400)
+    } else {
+        format!("{}mo", diff / (30 * 86_400))
+    }
+}
+
 fn draw_sidebar(f: &mut Frame, area: Rect, app: &mut App) {
     let t = app.theme;
     let focused = app.focus == Focus::Sidebar;
@@ -607,14 +758,26 @@ fn draw_sidebar(f: &mut Frame, area: Rect, app: &mut App) {
         let open = app.view.as_ref().is_some_and(|v| v.session.id == s.id);
         let busy = app.busy_sessions.contains(&s.id);
         let mark = if busy { SPINNER[app.frame % 8] } else if open { "▌" } else { " " };
+        let selected = focused && i == app.side_index;
         let mut style = Style::new().fg(if open { t.accent } else { t.text });
-        if focused && i == app.side_index {
+        let mut meta_style = Style::new().fg(t.muted);
+        if selected {
             style = style.bg(t.accent).fg(t.background);
+            meta_style = style;
             selected_row = lines.len();
         }
-        let text = clip_width(&s.title, width.saturating_sub(2));
-        let pad = " ".repeat(width.saturating_sub(text.width() + 2));
-        lines.push((Line::styled(format!("{mark} {text}{pad}"), style), Some(i)));
+        let age = age_short(s.updated);
+        let meta = match s.tags.first() {
+            Some(tag) if width >= 24 => format!("#{} {age}", clip_width(tag, 7)),
+            _ => age,
+        };
+        let room = width.saturating_sub(meta.width() + 3);
+        let text = clip_width(&s.title, room);
+        let pad = " ".repeat(width.saturating_sub(text.width() + meta.width() + 2));
+        lines.push((
+            Line::from(vec![Span::styled(format!("{mark} {text}{pad}"), style), Span::styled(meta, meta_style)]),
+            Some(i),
+        ));
     }
     let skip = (selected_row + 2).saturating_sub(inner.height as usize);
     app.areas.side_rows = lines.iter().skip(skip).take(inner.height as usize).map(|l| l.1).collect();
@@ -654,7 +817,11 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
     let t = app.theme;
     let inner = area.inner(Margin::new(2, 0));
     app.areas.transcript = inner;
+    let prev_total = app.rows.total;
     layout(app, inner.width as usize);
+    if !app.find_query.is_empty() && app.rows.total != prev_total {
+        app.update_find(None);
+    }
     let height = inner.height as usize;
     let max = app.rows.total.saturating_sub(height);
     if app.follow {
@@ -698,8 +865,24 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
                 let span = Rect { x, width: (inner.x + to).min(inner.right()).saturating_sub(x), ..rect };
                 f.buffer_mut().set_style(span, chosen);
             }
-        } else if focused && at == app.cursor {
-            f.buffer_mut().set_style(Rect { x: area.x, width: area.width, ..rect }, Style::new().bg(here));
+        } else {
+            if focused && at == app.cursor {
+                f.buffer_mut().set_style(Rect { x: area.x, width: area.width, ..rect }, Style::new().bg(here));
+            }
+            if !app.find_hits.is_empty() {
+                for (hi, &(hr, c0, c1)) in app.find_hits.iter().enumerate() {
+                    if hr == at {
+                        let x = (inner.x + c0 as u16).min(inner.right());
+                        let w = (inner.x + c1 as u16).min(inner.right()).saturating_sub(x);
+                        let st = if hi == app.find_index {
+                            Style::new().bg(t.warning).fg(t.background).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().bg(mix(t.background, t.warning, 0.35))
+                        };
+                        f.buffer_mut().set_style(Rect { x, width: w, ..rect }, st);
+                    }
+                }
+            }
         }
     }
     for (rect, blob) in images {
@@ -767,9 +950,23 @@ pub fn phase(app: &App) -> (Phase, String) {
     } else if !app.tool.is_empty() {
         (Phase::Tool, app.tool.clone())
     } else if !app.partial.1.is_empty() {
-        (Phase::Writing, "Writing".into())
+        let tok = crate::context::rough_tokens(&app.partial.1).max(1);
+        let secs = app.answer_since.map_or(0.0, |s| s.elapsed().as_secs_f32());
+        let label = if secs >= 0.35 && tok >= 3 {
+            format!("Writing · {} tok · {:.0} tok/s", tokens(tok), tok as f32 / secs)
+        } else {
+            format!("Writing · {} tok", tokens(tok))
+        };
+        (Phase::Writing, label)
     } else {
-        (Phase::Thinking, "Thinking".into())
+        let tok = crate::context::rough_tokens(&app.partial.0);
+        let secs = app.think_secs();
+        let label = if secs >= 0.5 && tok >= 3 {
+            format!("Thinking · {} tok · {:.0} tok/s", tokens(tok), tok as f32 / secs)
+        } else {
+            "Thinking".into()
+        };
+        (Phase::Thinking, label)
     }
 }
 
@@ -807,6 +1004,29 @@ fn paint_edge(f: &mut Frame, area: Rect, from: u16, to: u16, phase: Phase, app: 
             cell.set_symbol("━");
         }
     }
+}
+
+fn editor_lines(ed: &super::Editor, width: usize, skip: usize, style: Style, chosen: Style) -> Vec<Line<'static>> {
+    let sel = ed.selection();
+    ed.lines(width)
+        .into_iter()
+        .skip(skip)
+        .map(|(a, b)| match sel.filter(|&(s0, s1)| s0 < b && s1 > a) {
+            Some((s0, s1)) => {
+                let (lo, hi) = (s0.max(a), s1.min(b));
+                let mut spans = Vec::with_capacity(3);
+                if a < lo {
+                    spans.push(Span::styled(ed.text[a..lo].replace('\t', " "), style));
+                }
+                spans.push(Span::styled(ed.text[lo..hi].replace('\t', " "), chosen));
+                if hi < b {
+                    spans.push(Span::styled(ed.text[hi..b].replace('\t', " "), style));
+                }
+                Line::from(spans)
+            }
+            None => Line::styled(ed.text[a..b].replace('\t', " "), style),
+        })
+        .collect()
 }
 
 fn draw_input(f: &mut Frame, area: Rect, chips: u16, app: &mut App) {
@@ -869,28 +1089,7 @@ fn draw_input(f: &mut Frame, area: Rect, chips: u16, app: &mut App) {
     let style = if command { Style::new().fg(t.accent) } else { Style::new() };
     let chosen = mix(t.background, t.accent, 0.38);
     let chosen = if chosen == t.background { style.add_modifier(Modifier::REVERSED) } else { style.bg(chosen) };
-    let sel = app.input.selection();
-    let lines: Vec<Line> = app
-        .input
-        .lines(width)
-        .into_iter()
-        .skip(skip)
-        .map(|(a, b)| match sel.filter(|&(s0, s1)| s0 < b && s1 > a) {
-            Some((s0, s1)) => {
-                let (lo, hi) = (s0.max(a), s1.min(b));
-                let mut spans = Vec::with_capacity(3);
-                if a < lo {
-                    spans.push(Span::styled(app.input.text[a..lo].replace('\t', " "), style));
-                }
-                spans.push(Span::styled(app.input.text[lo..hi].replace('\t', " "), chosen));
-                if hi < b {
-                    spans.push(Span::styled(app.input.text[hi..b].replace('\t', " "), style));
-                }
-                Line::from(spans)
-            }
-            None => Line::styled(app.input.text[a..b].replace('\t', " "), style),
-        })
-        .collect();
+    let lines = editor_lines(&app.input, width, skip, style, chosen);
     f.render_widget(Paragraph::new(lines), field);
     if focused && matches!(app.overlay, Overlay::None) {
         f.set_cursor_position(Position::new((field.x + x as u16).min(field.right()), field.y + (y - skip) as u16));
@@ -959,15 +1158,17 @@ fn draw_approval(f: &mut Frame, area: Rect, app: &App) {
     let [body, keys] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
     let edit = ["write_file", "edit_file"].contains(&a.tool.as_str());
     let opens = a.folders.iter().map(|p| Line::from(vec![Span::styled("opens ", Style::new().fg(t.muted)), Span::styled(tilde(p), Style::new().fg(t.warning))]));
-    let preview = a.preview.lines().map(|l| {
-        let color = match l.chars().next() {
-            Some('+') if edit => t.code[1],
-            Some('-') if edit => t.error,
-            Some('@') if edit => t.muted,
-            _ => t.text,
-        };
-        Line::styled(l.replace('\t', "    "), Style::new().fg(color))
-    });
+    let preview: Vec<Line<'static>> = if edit {
+        diff_lines(&a.preview, t)
+            .into_iter()
+            .map(|(gutter, _, mut spans)| {
+                spans.insert(0, Span::styled(gutter, Style::new().fg(t.muted)));
+                Line::from(spans)
+            })
+            .collect()
+    } else {
+        a.preview.lines().map(|l| Line::styled(l.replace('\t', "    "), Style::new().fg(t.text))).collect()
+    };
     let text = Paragraph::new(opens.chain(preview).collect::<Vec<_>>()).wrap(Wrap { trim: false });
     let more = text.line_count(body.width).saturating_sub(body.height as usize + app.approval_scroll as usize);
     f.render_widget(text.scroll((app.approval_scroll, 0)), body);
@@ -999,6 +1200,14 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         left.push(Span::styled(format!(" {} of {}", tokens(used), tokens(app.ctx)), Style::new().fg(color)));
     }
     left.push(Span::styled(folder, muted));
+    if (app.cwd_open || app.mode == Mode::Yeet)
+        && let Some(rule_file) = [".lostra.md", "AGENTS.md"].into_iter().find(|n| app.cwd.join(n).is_file())
+    {
+        left.push(Span::styled(format!("  {rule_file}"), Style::new().fg(t.tool)));
+    }
+    if app.view.as_ref().is_some_and(|v| !v.session.system_prompt.trim().is_empty()) {
+        left.push(Span::styled("  chat prompt", Style::new().fg(t.accent)));
+    }
     let (state, color) = match &app.engine {
         State::Stopped => ("○ off", t.muted),
         State::Starting { .. } => ("◌ loading", t.warning),
@@ -1060,16 +1269,27 @@ fn draw_overlay(f: &mut Frame, area: Rect, app: &mut App) {
         Overlay::Write(w) => {
             let rect = unroll(centered(area, 92, area.height.saturating_sub(4)));
             f.render_widget(Clear, rect);
-            f.render_widget(framed(&w.title, t.accent, &t), rect);
+            let title = format!("{}  ({} tok)", w.title, tokens(crate::context::rough_tokens(&w.input.text)));
+            f.render_widget(framed(&title, t.accent, &t), rect);
             let inner = rect.inner(Margin::new(2, 1));
             let [body, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
-            w.width = body.width as usize;
+            app.areas.write_body = body;
+            w.width = body.width.max(2) as usize;
+            let total = w.input.lines(w.width).len();
             let (x, y) = w.input.position(w.width);
-            let skip = (y + 1).saturating_sub(body.height as usize);
-            let lines: Vec<Line> = w.input.lines(w.width).into_iter().skip(skip).map(|(a, b)| Line::raw(w.input.text[a..b].replace('\t', " "))).collect();
+            let bh = body.height.max(1) as usize;
+            if w.follow_cursor {
+                w.scroll = w.scroll.clamp((y + 1).saturating_sub(bh), y);
+            }
+            w.scroll = w.scroll.min(total.saturating_sub(bh));
+            let chosen = mix(t.background, t.accent, 0.38);
+            let chosen = if chosen == t.background { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new().bg(chosen) };
+            let lines = editor_lines(&w.input, w.width, w.scroll, Style::new(), chosen);
             f.render_widget(Paragraph::new(lines), body);
             f.render_widget(Line::styled(w.hint.clone(), Style::new().fg(t.muted)), foot);
-            f.set_cursor_position(Position::new((body.x + x as u16).min(body.right()), body.y + (y - skip) as u16));
+            if y >= w.scroll && y < w.scroll + bh {
+                f.set_cursor_position(Position::new((body.x + x as u16).min(body.right().saturating_sub(1)), body.y + (y - w.scroll) as u16));
+            }
         }
         Overlay::Pick(p) => {
             let rect = unroll(centered(area, 84, (p.shown.len() as u16 + 4).clamp(8, area.height.saturating_sub(4).max(8))));
@@ -1111,4 +1331,23 @@ pub fn help(app: &App) -> String {
     out + "Esc stops a reply. Tab moves between the message box, the chat and the chat list.\n\
            Drag with the mouse to select text; it is copied when you let go. Double-click takes a word, triple-click a line.\n\
            Hold Shift while dragging to use the terminal's own selection."
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_lines_number_and_highlight_changes() {
+        let t = super::super::theme::load(&crate::config::test_paths(tempfile::tempdir().unwrap().path()), "lostra-dusk").unwrap();
+        let rows = diff_lines("Wrote a.rs\n@@ line 10 @@\n ctx\n-let x = 1;\n+let x = 22;\n end\n", &t);
+        assert_eq!(rows[0].0, "  ");
+        assert_eq!(rows[2].0, "    10   ");
+        assert_eq!(rows[3].0, "    11 - ");
+        assert_eq!(rows[4].0, "    11 + ");
+        assert_eq!(rows[5].0, "    12   ");
+        assert_eq!(rows[3].2.len(), 3, "prefix, changed middle, suffix");
+        assert_eq!(rows[3].2[1].content, "1");
+        assert_eq!(rows[4].2[1].content, "22");
+    }
 }

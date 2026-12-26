@@ -5,6 +5,14 @@ use crate::config::{Config, expand};
 use std::path::Path;
 use std::rc::Rc;
 
+#[derive(Clone)]
+pub struct Mention {
+    pub from: usize,
+    pub to: usize,
+    pub path: String,
+    pub is_dir: bool,
+}
+
 #[derive(Default)]
 pub struct Hint {
     pub label: String,
@@ -12,6 +20,7 @@ pub struct Hint {
     /// The message box after taking this hint.
     value: String,
     pub action: Option<&'static Action>,
+    pub mention: Option<Mention>,
 }
 
 #[derive(Default)]
@@ -20,6 +29,24 @@ pub struct Hints {
     /// The command that is being given its arguments.
     pub action: Option<&'static Action>,
     paths: bool,
+    pub at_mention: bool,
+}
+
+/// Byte span `(at_byte, cursor, query)` when the cursor is inside an `@file` token.
+pub fn at_mention(text: &str, cursor: usize) -> Option<(usize, usize, &str)> {
+    if text.starts_with('/') || cursor > text.len() || !text.is_char_boundary(cursor) {
+        return None;
+    }
+    let before = &text[..cursor];
+    let at = before.rfind('@')?;
+    if !text[..at].chars().next_back().is_none_or(char::is_whitespace) {
+        return None;
+    }
+    let query = &text[at + 1..cursor];
+    if query.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((at, cursor, query))
 }
 
 /// "/word" is a command, "/etc/fstab" is not.
@@ -73,14 +100,58 @@ fn paths(typed: &str, folders_only: bool) -> Vec<(String, String)> {
 }
 
 impl App {
-    /// None when no command is being typed, or after Esc.
+    /// None when no command or `@file` mention is being typed, or after Esc.
     pub fn hints(&mut self) -> Option<Rc<Hints>> {
-        if self.focus != Focus::Input || !matches!(self.overlay, Overlay::None) || self.approval().is_some() || !self.input.text.starts_with('/') {
+        if self.focus != Focus::Input || !matches!(self.overlay, Overlay::None) || self.approval().is_some() {
             self.hint_closed = false;
             return None;
         }
-        if self.hint_for != self.input.text {
-            (self.hint_closed, self.hint_for) = (false, self.input.text.clone());
+        let is_cmd = self.input.text.starts_with('/');
+        let mention = (!is_cmd).then(|| at_mention(&self.input.text, self.input.cursor).map(|(a, b, q)| (a, b, q.to_string()))).flatten();
+        if !is_cmd && mention.is_none() {
+            self.hint_closed = false;
+            return None;
+        }
+        if let Some((from, to, ref q)) = mention {
+            if self.hint_for.0 != self.input.text || self.hint_for.1 != self.input.cursor {
+                (self.hint_closed, self.hint_for) = (false, (self.input.text.clone(), self.input.cursor));
+                if self.workspace_files.as_ref().is_none_or(|(dir, at, _)| dir != &self.cwd || at.elapsed() > std::time::Duration::from_secs(15)) {
+                    let files = super::select::files_below(&self.cwd, 5_000);
+                    self.workspace_files = Some((self.cwd.clone(), std::time::Instant::now(), files));
+                }
+                let list: Vec<Hint> = if q.contains('/') || q.starts_with('~') {
+                    paths(q, false)
+                        .into_iter()
+                        .map(|(p, kind)| {
+                            let is_dir = kind == "folder";
+                            Hint { label: format!("@{p}"), about: kind, value: p.clone(), action: None, mention: Some(Mention { from, to, path: p, is_dir }) }
+                        })
+                        .collect()
+                } else {
+                    let items: Vec<super::Item> = self
+                        .workspace_files
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(|(_, _, fs)| fs.iter())
+                        .map(|f| super::Item { label: f.clone(), detail: "file".into(), value: f.clone() })
+                        .collect();
+                    let matched = super::select::fuzzy(q, &items);
+                    matched
+                        .into_iter()
+                        .take(30)
+                        .map(|i| {
+                            let p = items[i].value.clone();
+                            Hint { label: format!("@{p}"), about: "file".into(), value: p.clone(), action: None, mention: Some(Mention { from, to, path: p, is_dir: false }) }
+                        })
+                        .collect()
+                };
+                self.hint_index = (!list.is_empty()).then_some(0);
+                self.hint = Rc::new(Hints { list, at_mention: true, ..Default::default() });
+            }
+            return (!self.hint_closed).then(|| self.hint.clone());
+        }
+        if self.hint_for.0 != self.input.text || self.hint_for.1 != self.input.cursor {
+            (self.hint_closed, self.hint_for) = (false, (self.input.text.clone(), self.input.cursor));
             let hints = self.find_hints();
             let typed = self.input.text.split_once(' ').map(|t| t.1.trim());
             // What is marked runs with Enter, so nothing is marked until the user has said what they want.
@@ -97,25 +168,53 @@ impl App {
     fn find_hints(&self) -> Hints {
         let text = &self.input.text[1..];
         let Some((name, rest)) = text.split_once(' ') else {
-            let list = commands(&text.to_lowercase()).into_iter().map(|a| Hint { label: format!("/{}", a.name), about: a.about.into(), value: format!("/{}", a.name), action: Some(a) });
+            let list = commands(&text.to_lowercase())
+                .into_iter()
+                .map(|a| Hint { label: format!("/{}", a.name), about: a.about.into(), value: format!("/{}", a.name), action: Some(a), mention: None });
             return Hints { list: list.collect(), ..Default::default() };
         };
         let Some(action) = command(name) else { return Hints::default() };
         let rest = rest.trim_start();
         let fixed = |list: &[(&str, &str)]| -> Vec<(String, String)> { list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() };
+        let profiles = || {
+            Config::profile_names(&self.paths)
+                .into_iter()
+                .map(|n| {
+                    let about = Config::profile(&self.paths, &n).map_or_else(|e| format!("{e:#}"), |p| format!("{}, {} context", p.engine.name(), view::tokens(p.ctx)));
+                    (n, about)
+                })
+                .collect::<Vec<_>>()
+        };
+        let presets = || {
+            Config::prompt_presets(&self.paths)
+                .into_iter()
+                .map(|(n, _)| (n, "template".to_string()))
+                .collect::<Vec<_>>()
+        };
         let found = match name {
             "mode" => fixed(&[("default", "asks before it changes anything"), ("plan", "looks at everything, changes nothing"), ("yeet", "full access, never asks")]),
             "think" => fixed(&[("high", "as long as the profile allows"), ("low", "briefly"), ("off", "answers straight away, with the direct sampling")]),
             "compact" => fixed(&[("on", "shorten this chat by itself when it gets long"), ("off", "only when you run /compact")]),
             "go" => fixed(&[("yeet", "full access, without asking for each change")]),
             "theme" => theme::names(&self.paths).into_iter().map(|n| (n, String::new())).collect(),
-            "model" => Config::profile_names(&self.paths)
-                .into_iter()
-                .map(|n| {
-                    let about = Config::profile(&self.paths, &n).map_or_else(|e| format!("{e:#}"), |p| format!("{}, {} context", p.engine.name(), view::tokens(p.ctx)));
-                    (n, about)
-                })
-                .collect(),
+            "model" | "compare" => profiles(),
+            "prompt" if rest.starts_with("use ") => presets().into_iter().map(|(n, a)| (format!("use {n}"), a)).collect(),
+            "prompt" if rest.starts_with("edit ") => fixed(&[("edit chat", "this chat override in $EDITOR"), ("edit profile", "profile prompt in $EDITOR"), ("edit shared", "shared prompt in $EDITOR"), ("edit rules", "RULES.md in $EDITOR")]),
+            "prompt" => fixed(&[
+                ("chat", "override the prompt for this chat only"),
+                ("profile", "edit this profile's prompt"),
+                ("shared", "edit the shared prompt"),
+                ("rules", "edit RULES.md"),
+                ("edit", "open directly in $EDITOR"),
+                ("use", "apply a saved template to this chat"),
+                ("clear", "clear this chat's prompt override"),
+            ]),
+            "notes" => fixed(&[("edit", "open chat notes in $EDITOR"), ("clear", "empty chat notes")]),
+            "template" => {
+                let mut v = vec![("new".into(), "save a new template".into())];
+                v.extend(presets());
+                v
+            }
             "attach" | "import" | "export" => paths(rest, false),
             "cd" | "allow" => paths(rest, true),
             _ => vec![],
@@ -124,8 +223,8 @@ impl App {
         let list = found
             .into_iter()
             .filter(|(v, _)| is_path || v.to_lowercase().contains(&rest.to_lowercase()))
-            .map(|(v, about)| Hint { value: format!("/{name} {v}"), label: v, about, action: None });
-        Hints { list: list.collect(), action: Some(action), paths: is_path }
+            .map(|(v, about)| Hint { value: format!("/{name} {v}"), label: v, about, action: None, mention: None });
+        Hints { list: list.collect(), action: Some(action), paths: is_path, at_mention: false }
     }
 
     pub fn move_hint(&mut self, down: bool) -> bool {
@@ -185,5 +284,10 @@ mod tests {
         assert_eq!(labels(format!("{base}/su"), false), [format!("{base}/Sub/"), format!("{base}/sun.txt")]);
         assert_eq!(labels(format!("{base}/"), true), [format!("{base}/Sub/")]);
         assert_eq!(labels(format!("{base}/.s"), false), [format!("{base}/.secret")]);
+        assert_eq!(at_mention("@src/ma", 7), Some((0, 7, "src/ma")));
+        assert_eq!(at_mention("check @foo.rs now", 13), Some((6, 13, "foo.rs")));
+        assert_eq!(at_mention("a@b", 3), None);
+        assert_eq!(at_mention("/attach @x", 10), None);
+        assert_eq!(at_mention("@a b", 4), None);
     }
 }

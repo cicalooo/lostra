@@ -59,6 +59,7 @@ const SHARED: &[Field] = &[
     f("Engines", "Strata", &["engines", "strata"], Kind::Program, "Path of the program. Empty: the bundled one, then the one in $PATH."),
     f("Engines", "Basalt", &["engines", "basalt"], Kind::Program, "Path of the program. Empty: the one in $PATH."),
     f("This window", "Copy on select", &["ui", "copy_on_select"], Kind::Switch, "Text you select with the mouse goes to the clipboard as soon as you let go."),
+    f("This window", "Bell when waiting", &["ui", "bell"], Kind::Switch, "Rings the terminal bell when a reply finishes in another chat or asks for permission."),
     f("This window", "Less motion", &["ui", "reduced_motion"], Kind::Switch, "Turns the animations off. Takes effect the next time you start Lostra."),
     f("This window", "Send with", &["ui", "send_key"], Kind::Choice(&[("enter", "Alt+Enter adds a line"), ("alt+enter", "Enter adds a line")]), "The key that sends a message."),
 ];
@@ -590,6 +591,28 @@ fn enter(app: &mut App) -> Result<()> {
             }
             app.pick(&format!("{} for {}", f.label, engine.name()), "profile", items);
         }
+        Kind::PromptFile => {
+            let mut items = Vec::new();
+            for dir in [app.paths.config.clone(), app.paths.config.join("prompts")] {
+                for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    if p.is_file() && p.extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x, "md" | "txt")) {
+                        let shown = view::tilde(&p.display().to_string());
+                        items.push(Item { label: shown, detail: "markdown".into(), value: p.display().to_string() });
+                    }
+                }
+            }
+            items.sort_by(|a, b| a.label.cmp(&b.label));
+            if file_dialog_bin().is_some() {
+                items.push(Item { label: "Open file picker…".into(), detail: "desktop dialog".into(), value: OPEN_DIALOG.into() });
+            }
+            items.push(Item { label: "Browse folders…".into(), detail: "in terminal".into(), value: BROWSE_FOLDERS.into() });
+            items.push(Item { label: "Type or paste a path".into(), detail: "file:// URLs work too".into(), value: TYPE_A_PATH.into() });
+            if !raw.is_empty() {
+                items.push(Item { label: "None (clear)".into(), detail: "remove prompt file".into(), value: CLEAR_FIELD.into() });
+            }
+            app.pick("Prompt file", "profile", items);
+        }
         Kind::Prompt => {
             let file = prompt_file(app);
             let text = match &file {
@@ -606,6 +629,10 @@ fn enter(app: &mut App) -> Result<()> {
                 width: 80,
                 before: text,
                 warned: false,
+                kind: super::WriteTarget::ProfileField,
+                scroll: 0,
+                follow_cursor: true,
+                drag: false,
             });
         }
         _ => {
@@ -900,8 +927,14 @@ pub fn answered(app: &mut App, text: String) -> Result<()> {
         Ask::Nothing => Ok(()),
         Ask::Field | Ask::NewFile if text == OPEN_DIALOG => {
             let for_new = about == Ask::NewFile;
-            let exts = filter_exts((!for_new).then_some(engine));
-            let dir = start_browse_dir(app, (!for_new).then_some(raw.as_str()));
+            let is_prompt_file = !for_new && current.is_some_and(|f| f.kind == Kind::PromptFile);
+            let exts = if is_prompt_file { &["md", "txt"][..] } else { filter_exts((!for_new).then_some(engine)) };
+            let dir = if is_prompt_file {
+                let p = expand(&model::clean_path(&raw));
+                p.parent().filter(|d| !raw.is_empty() && d.is_dir()).map_or_else(|| app.paths.config.clone(), Path::to_path_buf)
+            } else {
+                start_browse_dir(app, (!for_new).then_some(raw.as_str()))
+            };
             if let Some(s) = &mut app.profiles {
                 s.ask = about;
             }
@@ -911,9 +944,15 @@ pub fn answered(app: &mut App, text: String) -> Result<()> {
         }
         Ask::Field | Ask::NewFile if text == BROWSE_FOLDERS => {
             let for_new = about == Ask::NewFile;
-            let exts = filter_exts((!for_new).then_some(engine));
-            let dir = start_browse_dir(app, (!for_new).then_some(raw.as_str()));
-            let kind = (!for_new).then(|| current.map(|f| f.kind)).flatten();
+            let is_prompt_file = !for_new && current.is_some_and(|f| f.kind == Kind::PromptFile);
+            let exts = if is_prompt_file { &["md", "txt"][..] } else { filter_exts((!for_new).then_some(engine)) };
+            let dir = if is_prompt_file {
+                let p = expand(&model::clean_path(&raw));
+                p.parent().filter(|d| !raw.is_empty() && d.is_dir()).map_or_else(|| app.paths.config.clone(), Path::to_path_buf)
+            } else {
+                start_browse_dir(app, (!for_new).then_some(raw.as_str()))
+            };
+            let kind = (!for_new && !is_prompt_file).then(|| current.map(|f| f.kind)).flatten();
             if let Some(s) = &mut app.profiles {
                 s.ask = about;
             }
@@ -923,8 +962,9 @@ pub fn answered(app: &mut App, text: String) -> Result<()> {
         Ask::Field | Ask::NewFile if text.starts_with(BROWSE_DIR_PREFIX) => {
             let dir = PathBuf::from(&text[BROWSE_DIR_PREFIX.len()..]);
             let for_new = about == Ask::NewFile;
-            let exts = filter_exts((!for_new).then_some(engine));
-            let kind = (!for_new).then(|| current.map(|f| f.kind)).flatten();
+            let is_prompt_file = !for_new && current.is_some_and(|f| f.kind == Kind::PromptFile);
+            let exts = if is_prompt_file { &["md", "txt"][..] } else { filter_exts((!for_new).then_some(engine)) };
+            let kind = (!for_new && !is_prompt_file).then(|| current.map(|f| f.kind)).flatten();
             if let Some(s) = &mut app.profiles {
                 s.ask = about;
             }

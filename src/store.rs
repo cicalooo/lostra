@@ -106,6 +106,8 @@ pub struct Session {
     pub auto_compact: bool,
     pub ctx_tokens: usize,
     pub notes: String,
+    #[serde(default)]
+    pub system_prompt: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -150,7 +152,7 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, title TEXT NOT NULL, profile TEXT NOT NULL, created INTEGER NOT NULL,
   updated INTEGER NOT NULL, tags TEXT NOT NULL DEFAULT '[]', pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
   leaf TEXT, draft TEXT NOT NULL DEFAULT '', think TEXT NOT NULL DEFAULT 'high', auto_compact INTEGER NOT NULL DEFAULT 1,
-  ctx_tokens INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '');
+  ctx_tokens INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '', system_prompt TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
   session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, parent TEXT, role TEXT NOT NULL, parts TEXT NOT NULL,
   tokens INTEGER NOT NULL, model TEXT NOT NULL, stats TEXT, created INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0);
@@ -161,7 +163,7 @@ CREATE INDEX IF NOT EXISTS blobs_session ON blobs(session);
 CREATE TABLE IF NOT EXISTS compactions(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   kind TEXT NOT NULL, upto TEXT NOT NULL, summary TEXT NOT NULL, turns INTEGER NOT NULL, saved INTEGER NOT NULL, created INTEGER NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, message UNINDEXED, session UNINDEXED);
-PRAGMA user_version = 1;";
+PRAGMA user_version = 2;";
 
 pub struct Store {
     db: Connection,
@@ -206,6 +208,7 @@ fn session(row: &Row) -> rusqlite::Result<Session> {
         auto_compact: row.get("auto_compact")?,
         ctx_tokens: row.get::<_, i64>("ctx_tokens")? as usize,
         notes: row.get("notes")?,
+        system_prompt: row.get("system_prompt")?,
     })
 }
 
@@ -225,8 +228,11 @@ impl Store {
         db.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).context("the store does not open with this key")?;
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA secure_delete = ON;")?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 1 {
+        if version > 2 {
             bail!("the store was written by a newer Lostra");
+        }
+        if version == 1 {
+            db.execute_batch("ALTER TABLE sessions ADD COLUMN system_prompt TEXT NOT NULL DEFAULT '';")?;
         }
         db.execute_batch(SCHEMA)?;
         Ok(Self { db, blobs, blob_key: master.derive("blob"), id_key: master.derive("id") })
@@ -251,13 +257,13 @@ impl Store {
 
     pub fn save_session(&self, s: &Session) -> Result<()> {
         self.db.execute(
-            "INSERT INTO sessions(id,title,profile,created,updated,tags,pinned,archived,leaf,draft,think,auto_compact,ctx_tokens,notes)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+            "INSERT INTO sessions(id,title,profile,created,updated,tags,pinned,archived,leaf,draft,think,auto_compact,ctx_tokens,notes,system_prompt)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
              ON CONFLICT(id) DO UPDATE SET title=?2,profile=?3,updated=?5,tags=?6,pinned=?7,archived=?8,leaf=?9,draft=?10,think=?11,
-             auto_compact=?12,ctx_tokens=?13,notes=?14",
+             auto_compact=?12,ctx_tokens=?13,notes=?14,system_prompt=?15",
             params![
                 s.id, s.title, s.profile, s.created, s.updated, serde_json::to_string(&s.tags)?, s.pinned, s.archived, s.leaf,
-                s.draft, s.think, s.auto_compact, s.ctx_tokens as i64, s.notes
+                s.draft, s.think, s.auto_compact, s.ctx_tokens as i64, s.notes, s.system_prompt
             ],
         )?;
         Ok(())
@@ -628,5 +634,35 @@ mod tests {
         assert_eq!(hits.len(), 3);
         let all = store.search("alpha", None, 10).unwrap();
         assert_eq!(all.len(), 5, "title hit and leaf message hit must not duplicate");
+    }
+
+    #[test]
+    fn migrates_v1_sessions_and_encrypts_system_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Key::random();
+        let db = Connection::open(dir.path().join("store.db")).unwrap();
+        let db_key = key.derive("db");
+        let hex = Zeroizing::new(db_key.bytes().iter().map(|b| format!("{b:02x}")).collect::<String>());
+        db.execute_batch(&format!(
+            "PRAGMA key = \"x'{}'\";
+             CREATE TABLE sessions(id TEXT PRIMARY KEY, title TEXT NOT NULL, profile TEXT NOT NULL, created INTEGER NOT NULL,
+               updated INTEGER NOT NULL, tags TEXT NOT NULL DEFAULT '[]', pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+               leaf TEXT, draft TEXT NOT NULL DEFAULT '', think TEXT NOT NULL DEFAULT 'high', auto_compact INTEGER NOT NULL DEFAULT 1,
+               ctx_tokens INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '');
+             INSERT INTO sessions(id,title,profile,created,updated) VALUES('old1','Old chat','p',1,1);
+             PRAGMA user_version = 1;",
+            hex.as_str()
+        ))
+        .unwrap();
+        drop(db);
+
+        let store = Store::open(dir.path(), &key).unwrap();
+        let s = store.session("old1").unwrap();
+        assert_eq!((s.title.as_str(), s.system_prompt.as_str()), ("Old chat", ""));
+        store.update_session("old1", |s| s.system_prompt = "SECRET_CHAT_PROMPT".into()).unwrap();
+        drop(store);
+        let raw = std::fs::read(dir.path().join("store.db")).unwrap();
+        assert!(!raw.windows(18).any(|w| w == b"SECRET_CHAT_PROMPT"));
+        assert_eq!(Store::open(dir.path(), &key).unwrap().session("old1").unwrap().system_prompt, "SECRET_CHAT_PROMPT");
     }
 }

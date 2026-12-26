@@ -1,6 +1,6 @@
 //! Slash commands and transcript/sidebar actions.
 use super::select::{files_below, text_between, tree_items};
-use super::{App, Chip, Focus, Item, Outside, Overlay, markdown, opens, profiles, theme, view};
+use super::{App, Chip, Focus, Item, Outside, Overlay, PromptScope, WriteTarget, markdown, opens, profiles, theme, view};
 use crate::clipboard::{self, Clip};
 use crate::config::{Config, Mode, expand};
 use crate::store::{Message, Part, Role};
@@ -79,9 +79,183 @@ impl App {
                     self.send("folder.open", json!({"session": id, "path": dir}), &format!("{shown} is open to this chat"));
                 }
             }
-            "profiles" | "prompt" => {
-                let current = self.profile_name();
-                profiles::open(self, (name == "prompt").then_some(current.as_str()));
+            "profiles" => profiles::open(self, None),
+            "prompt" => {
+                let scope_for = |s: &str| match s {
+                    "chat" => Some(PromptScope::Chat),
+                    "profile" => Some(PromptScope::Profile),
+                    "shared" => Some(PromptScope::Shared),
+                    "rules" => Some(PromptScope::Rules),
+                    _ => None,
+                };
+                if arg == "clear" {
+                    self.save_write_target(WriteTarget::Prompt(PromptScope::Chat), String::new()).await?;
+                } else if arg == "edit" || arg.starts_with("edit ") {
+                    let rest = arg.strip_prefix("edit").unwrap_or("").trim();
+                    let default_scope = if self.view.as_ref().is_some_and(|v| !v.session.system_prompt.trim().is_empty()) {
+                        PromptScope::Chat
+                    } else {
+                        PromptScope::Profile
+                    };
+                    let scope = if rest.is_empty() { default_scope } else { scope_for(rest).context("use /prompt edit [chat|profile|shared|rules]")? };
+                    self.open_editor = Some(Outside::Direct(WriteTarget::Prompt(scope)));
+                } else if arg == "use" || arg.starts_with("use ") {
+                    let rest = arg.strip_prefix("use").unwrap_or("").trim();
+                    if rest.is_empty() {
+                        let items = Config::prompt_presets(&self.paths)
+                            .into_iter()
+                            .map(|(n, _)| Item { label: n.clone(), detail: "apply to this chat".into(), value: n })
+                            .collect::<Vec<_>>();
+                        if items.is_empty() {
+                            self.say("No templates yet. Create one with /template new NAME");
+                        } else {
+                            self.pick("Apply prompt template", "prompt-preset", items);
+                        }
+                    } else {
+                        let text = Config::read_preset(&self.paths, rest)?;
+                        self.save_write_target(WriteTarget::Prompt(PromptScope::Chat), text).await?;
+                    }
+                } else if arg.is_empty() {
+                    let scope = if self.view.as_ref().is_some_and(|v| !v.session.system_prompt.trim().is_empty()) {
+                        PromptScope::Chat
+                    } else {
+                        PromptScope::Profile
+                    };
+                    self.open_write(WriteTarget::Prompt(scope))?;
+                } else if let Some(scope) = scope_for(arg) {
+                    self.open_write(WriteTarget::Prompt(scope))?;
+                } else {
+                    anyhow::bail!("use /prompt [chat|profile|shared|rules|edit|use|clear]");
+                }
+            }
+            "notes" => match arg {
+                "" => self.open_write(WriteTarget::Notes)?,
+                "edit" => self.open_editor = Some(Outside::Direct(WriteTarget::Notes)),
+                "clear" => self.save_write_target(WriteTarget::Notes, String::new()).await?,
+                _ => anyhow::bail!("use /notes, /notes edit or /notes clear"),
+            },
+            "template" => {
+                if arg.is_empty() {
+                    let mut items: Vec<Item> = Config::prompt_presets(&self.paths)
+                        .into_iter()
+                        .map(|(n, _)| Item { label: n.clone(), detail: "insert".into(), value: n })
+                        .collect();
+                    items.push(Item { label: "New template…".into(), detail: "save to prompts/".into(), value: "\u{0}new".into() });
+                    self.pick("Prompt templates", "template", items);
+                } else if let Some(name) = arg.strip_prefix("new").map(str::trim) {
+                    if name.is_empty() {
+                        self.prompt("New template name", "Letters, digits, dots and dashes.", "template-new", "", "", false);
+                    } else if !self.input.text.trim().is_empty() {
+                        Config::save_preset(&self.paths, name, &self.input.text)?;
+                        self.say(format!("Saved template {name}"));
+                    } else {
+                        self.open_write(WriteTarget::Template(name.to_string()))?;
+                    }
+                } else {
+                    let text = Config::read_preset(&self.paths, arg)?;
+                    self.input.insert(text.trim_end());
+                    self.draft_dirty = Some(Instant::now());
+                    self.focus = Focus::Input;
+                    self.say(format!("Inserted template {arg}"));
+                }
+            }
+            "context" => {
+                let info = self.client.call("context", json!({"session": id, "profile": self.profile_name(), "scope": self.reach()})).await?;
+                self.overlay = Overlay::Text { title: "Context breakdown".into(), text: format_context(&info), scroll: 0 };
+            }
+            "compare" => {
+                let sid = id.context("no chat is open")?;
+                let target = self
+                    .selected()
+                    .map(|m| m.id.clone())
+                    .or_else(|| self.view.as_ref().and_then(|v| v.messages.last()).map(|m| m.id.clone()))
+                    .context("no reply to compare yet")?;
+                if arg.is_empty() {
+                    let now = self.profile_name();
+                    let items = Config::profile_names(&self.paths)
+                        .into_iter()
+                        .map(|n| {
+                            let detail = Config::profile(&self.paths, &n).map_or_else(|e| format!("{e:#}"), |p| format!("{:?}, {}", p.engine, view::tokens(p.ctx)));
+                            Item { label: if n == now { format!("{n}  (current)") } else { n.clone() }, detail, value: n }
+                        })
+                        .collect();
+                    self.pick("Compare with profile", "compare", items);
+                } else {
+                    Config::profile(&self.paths, arg)?;
+                    self.send("regenerate", json!({"session": sid, "message": target, "profile": arg, "scope": self.reach()}), &format!("Comparing with {arg}"));
+                }
+            }
+            "undo" => {
+                let sid = id.context("no chat is open")?;
+                let call_id = if self.focus == Focus::Transcript {
+                    self.selected().and_then(|m| {
+                        m.parts.iter().find_map(|p| match p {
+                            Part::ToolResult { id, name, .. } if matches!(name.as_str(), "write_file" | "edit_file") => Some(id.clone()),
+                            _ => None,
+                        })
+                    })
+                } else {
+                    None
+                };
+                let res = self.client.call("undo", json!({"session": sid, "call_id": call_id})).await?;
+                let path = view::tilde(res["path"].as_str().unwrap_or(""));
+                let action = if res["action"] == "removed" { "Removed" } else { "Restored" };
+                self.say(format!("{action} {path}"));
+            }
+            "find" => {
+                if arg.is_empty() {
+                    self.prompt("Find in this chat", "Enter highlights matches, empty clears", "find", "", &self.find_query.clone(), false);
+                } else {
+                    self.find_query = arg.to_string();
+                    view::layout(self, self.areas.transcript.width.max(20) as usize);
+                    self.update_find(Some((self.cursor, true)));
+                    if self.find_hits.is_empty() {
+                        // Reveal folded sections containing the match, then rescan.
+                        let q = arg.to_lowercase();
+                        let mut opened = false;
+                        if let Some(v) = &self.view {
+                            for m in &v.messages {
+                                for (i, p) in m.parts.iter().enumerate() {
+                                    let hay = match p {
+                                        Part::Reasoning { text, .. } | Part::Document { text, .. } | Part::ToolResult { text, .. } => text.as_str(),
+                                        _ => continue,
+                                    };
+                                    if hay.to_lowercase().contains(&q) {
+                                        self.folds.insert(format!("{}/{i}", m.id), true);
+                                        opened = true;
+                                    }
+                                }
+                            }
+                        }
+                        if opened {
+                            view::layout(self, self.areas.transcript.width.max(20) as usize);
+                            self.update_find(Some((self.cursor, true)));
+                        }
+                    }
+                    if let Some(&(row, _, _)) = self.find_hits.get(self.find_index) {
+                        self.focus = Focus::Transcript;
+                        self.move_cursor(row);
+                        self.say(format!("Match {} of {}", self.find_index + 1, self.find_hits.len()));
+                    } else {
+                        self.say(format!("No matches for {arg:?}"));
+                    }
+                }
+            }
+            "find-next" | "find-prev" => {
+                if self.find_hits.is_empty() {
+                    self.say("Use /find or f first");
+                } else {
+                    let len = self.find_hits.len();
+                    self.find_index = if name == "find-next" { (self.find_index + 1) % len } else { (self.find_index + len - 1) % len };
+                    let row = self.find_hits[self.find_index].0;
+                    self.move_cursor(row);
+                    self.say(format!("Match {} of {len}", self.find_index + 1));
+                }
+            }
+            "open-link" => {
+                if !self.open_link_at(self.cursor) {
+                    self.say("No link on this line");
+                }
             }
             "copy-selection" => match self.selected_text() {
                 Some(text) => {
@@ -120,6 +294,9 @@ impl App {
                 (self.focus, self.follow) = (Focus::Input, true);
                 self.profile = self.cfg.session.default_profile.clone();
                 self.forget_live();
+                self.find_query.clear();
+                self.find_hits.clear();
+                self.find_index = 0;
                 self.ctx = Config::profile(&self.paths, &self.profile)?.ctx;
             }
             "sidebar" => {
@@ -316,7 +493,7 @@ impl App {
                 self.input.set(if let Some(Part::Text { text }) = m.parts.last() { text.clone() } else { String::new() });
                 self.chips.clear();
                 if !kept.is_empty() {
-                    self.chips.push(Chip { label: "its attachments".into(), tokens: crate::media::parts_tokens(&kept), parts: kept });
+                    self.chips.push(Chip { label: "its attachments".into(), tokens: crate::media::parts_tokens(&kept), parts: kept, path: None });
                 }
                 (self.editing, self.focus) = (Some(m.id), Focus::Input);
             }
@@ -345,4 +522,81 @@ impl App {
         }
         Ok(())
     }
+
+    pub(super) fn open_link_at(&mut self, row: usize) -> bool {
+        let Some((block, i)) = self.rows.locate(row) else { return false };
+        let r = &block.doc.rows[i];
+        let text: String = r.line.spans.iter().flat_map(|s| s.content.chars()).collect();
+        let url = r
+            .link
+            .and_then(|idx| block.doc.links.get(idx).cloned())
+            .or_else(|| super::select::url_in_text(&text));
+        let Some(url) = url.filter(|u| (u.starts_with("http://") || u.starts_with("https://")) && !u.chars().any(char::is_whitespace)) else {
+            return false;
+        };
+        let headless = std::env::var_os("SSH_CONNECTION").is_some()
+            || (std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none());
+        if !headless
+            && std::process::Command::new("xdg-open")
+                .arg(&url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+        {
+            self.say(format!("Opened {url}"));
+        } else {
+            self.copy(url, "link");
+        }
+        true
+    }
+}
+
+fn format_context(v: &Value) -> String {
+    let n = |k: &str| v[k].as_u64().unwrap_or(0) as usize;
+    let ctx = n("ctx").max(1);
+    let used = n("used");
+    let width = 44usize;
+    let parts = [
+        ("Base prompt", n("base_tokens"), '▓'),
+        ("Global RULES.md", n("rules_global_tokens"), '▒'),
+        ("Project rules", n("rules_project_tokens"), '░'),
+        ("Prompt overhead", n("system_overhead_tokens"), '·'),
+        ("Tool schemas", n("tools_tokens"), '▪'),
+        ("Summary", n("summary_tokens"), '▤'),
+        ("Pinned & notes", n("pinned_tokens") + n("notes_tokens"), '◆'),
+        ("Images", n("image_tokens"), '▧'),
+        ("Recent turns", n("turn_tokens"), '█'),
+    ];
+    let mut bar = String::new();
+    for (_, count, ch) in parts {
+        if count > 0 {
+            let cells = ((count as f64 / ctx as f64) * width as f64).round() as usize;
+            bar.extend(std::iter::repeat_n(ch, cells.max(1)));
+        }
+    }
+    let bar: String = bar.chars().take(width).collect();
+    let pad = " ".repeat(width.saturating_sub(bar.chars().count()));
+    let pct = used as f64 / ctx as f64 * 100.0;
+    let mut out = format!(
+        "Profile: {}    {} / {} ({pct:.1}%)\n[{bar}{pad}]\n\n",
+        v["profile"].as_str().unwrap_or(""),
+        view::tokens(used),
+        view::tokens(ctx)
+    );
+    for (label, count, ch) in parts {
+        let p = count as f64 / ctx as f64 * 100.0;
+        out.push_str(&format!("  {ch} {label:<18} {:>7} tok  ({p:4.1}%)\n", count));
+    }
+    out.push_str(&format!(
+        "\nPrompt source: {}\nTools active:  {}\nGlobal rules:  {}\n",
+        v["prompt_source"].as_str().unwrap_or(""),
+        n("tools_count"),
+        if v["has_global_rules"] == true { "RULES.md loaded" } else { "none" },
+    ));
+    let proj: Vec<&str> = v["project_files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    out.push_str(&format!("Project rules: {}\n", if proj.is_empty() { "none".into() } else { proj.join(", ") }));
+    out.push_str(&format!("Messages:      {} active ({} trimmed), {} summarised", n("messages_active"), n("messages_cut"), n("summary_turns")));
+    out
 }
