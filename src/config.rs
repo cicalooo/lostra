@@ -381,15 +381,15 @@ impl Config {
         PROFILES.iter().find(|p| p.0 == name).and_then(|p| p.1.parse().ok())
     }
 
-    /// Where a new profile for an engine starts. The sampling is what Qwen4 uses.
+    /// Where a new profile for an engine starts. Dense-safe defaults; attaching a model fills the rest.
     pub fn template(engine: EngineKind) -> Table {
         let special = match engine {
-            EngineKind::Ninfer => "ctx = 131072\nexpert_residency = \"host\"\nkv_dtype = \"rk8v4\"\nspec = \"mtp\"\ndraft_tokens = 6\n",
-            EngineKind::Llama => "ctx = 32768\nextra_args = [\"--load-mode\", \"mmap\", \"--lazy-mode\", \"on\", \"--cpu-moe\"]\n",
+            EngineKind::Ninfer => "ctx = 65536\n",
+            EngineKind::Llama => "ctx = 32768\n",
             EngineKind::Strata => "ctx = 32768\n",
-            // The values of /opt/basalt/configs/rtx3090-parasyte-vision.json.
+            // The values of /opt/basalt/configs/rtx3090-parasyte-vision.json, without assuming vision or PLE.
             EngineKind::Basalt => {
-                "ctx = 65536\nvision = true\nkv_dtype = \"int8\"\nngram_residency = \"disk\"\n\
+                "ctx = 65536\nkv_dtype = \"int8\"\n\
                  extra_args = [\"--max-running\", \"2\", \"--vram-reserve-mib\", \"700\", \"--ram-reserve-mib\", \"6144\"]\n"
             }
         };

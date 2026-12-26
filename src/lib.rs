@@ -7,6 +7,7 @@ pub mod engine;
 pub mod export;
 pub mod mcp;
 pub mod media;
+pub mod model;
 pub mod proto;
 pub mod setup;
 pub mod store;

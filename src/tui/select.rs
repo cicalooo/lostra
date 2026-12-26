@@ -31,12 +31,11 @@ pub(super) fn pasted_path(text: &str) -> Option<PathBuf> {
     if t.is_empty() || t.contains('\n') || t.len() > 4096 {
         return None;
     }
-    let t = t.trim_matches(['\'', '"']);
-    let decoded = match t.strip_prefix("file://") {
-        Some(url) => reqwest::Url::parse(&format!("file://{url}")).ok()?.to_file_path().ok()?,
-        None if t.starts_with('/') || t.starts_with("~/") => expand(&t.replace("\\ ", " ")),
-        None => return None,
-    };
+    let cleaned = crate::model::clean_path(t);
+    if !cleaned.starts_with('/') && !cleaned.starts_with("~/") {
+        return None;
+    }
+    let decoded = expand(&cleaned);
     decoded.is_file().then_some(decoded)
 }
 

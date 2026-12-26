@@ -2,6 +2,7 @@
 use super::{App, Editor, Focus, Item, Overlay, Prompt, Write, view};
 use crate::config::{Config, DEFAULT_CONFIG, EngineKind, Paths, expand, write_private};
 use crate::engine;
+use crate::model::{self, ModelInfo};
 use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
@@ -9,7 +10,7 @@ use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
 type Options = &'static [(&'static str, &'static str)];
@@ -64,8 +65,8 @@ const SHARED: &[Field] = &[
 
 const CONTEXTS: &[i64] = &[8192, 16384, 32768, 49152, 65536, 98304, 131072, 196608, 262144];
 const ON_OFF: &str = "Lets the model see images, PDF pages and video frames. Needs memory for the vision part.";
-const NINFER_KV: Options = &[("bf16", "16 bits, the largest"), ("int8", "8 bits"), ("fp8", "8 bits"), ("rk8v4", "8-bit keys, 4-bit values"), ("k8v4", "8-bit keys, 4-bit values"), ("nvfp4", "4 bits"), ("rk4v4", "4 bits"), ("rk4v4-e8", "4 bits"), ("rk2v4-e8", "2-bit keys, 4-bit values"), ("sk4v4", "4 bits"), ("sk4v2", "4-bit keys, 2-bit values"), ("sk2v2", "2 bits, the smallest"), ("bf16p", "16 bits")];
-const BASALT_KV: Options = &[("fp16", "16 bits, the largest"), ("int8", "8 bits"), ("fp8", "8 bits"), ("k8v5", "8-bit keys, 5-bit values"), ("k8v4", "8-bit keys, 4-bit values"), ("nvfp4", "4 bits"), ("q4_0", "4 bits")];
+const NINFER_KV: Options = &[("", "engine decides"), ("bf16", "16 bits, the largest"), ("int8", "8 bits"), ("fp8", "8 bits"), ("rk8v4", "8-bit keys, 4-bit values"), ("k8v4", "8-bit keys, 4-bit values"), ("nvfp4", "4 bits"), ("rk4v4", "4 bits"), ("rk4v4-e8", "4 bits"), ("rk2v4-e8", "2-bit keys, 4-bit values"), ("sk4v4", "4 bits"), ("sk4v2", "4-bit keys, 2-bit values"), ("sk2v2", "2 bits, the smallest"), ("bf16p", "16 bits")];
+const BASALT_KV: Options = &[("", "engine decides"), ("fp16", "16 bits, the largest"), ("int8", "8 bits"), ("fp8", "8 bits"), ("k8v5", "8-bit keys, 5-bit values"), ("k8v4", "8-bit keys, 4-bit values"), ("nvfp4", "4 bits"), ("q4_0", "4 bits")];
 const MEMORY: &str = "Context and memory";
 const THINKING: &str = "Sampling while thinking is on";
 const DIRECT: &str = "Sampling while thinking is off";
@@ -100,13 +101,13 @@ fn fields(engine: EngineKind) -> Vec<Field> {
         _ => {}
     }
     if engine == Ninfer {
-        all.push(f(MEMORY, "Experts", &["expert_residency"], Kind::Choice(&[("device", "in VRAM, fastest"), ("host", "in RAM"), ("disk", "read from disk, slowest")]), "Where the expert layers stay, which are most of the model."));
-        all.push(f(MEMORY, "N-gram table", &["ngram_residency"], Kind::Choice(&[("disk", "read from disk"), ("ram", "all of it in RAM"), ("ram-hot", "the busy part in RAM")]), "Where the n-gram table stays."));
+        all.push(f(MEMORY, "Experts", &["expert_residency"], Kind::Choice(&[("", "engine decides"), ("device", "in VRAM, fastest"), ("host", "in RAM"), ("disk", "read from disk, slowest")]), "Where the expert layers stay, which are most of the model."));
+        all.push(f(MEMORY, "N-gram table", &["ngram_residency"], Kind::Choice(&[("", "engine decides"), ("disk", "read from disk"), ("ram", "all of it in RAM"), ("ram-hot", "the busy part in RAM")]), "Where the n-gram table stays."));
         all.push(f(MEMORY, "Guess ahead", &["spec"], Kind::Choice(&[("", "off"), ("mtp", "with the model's own prediction heads"), ("dmtp", ""), ("dflash", ""), ("dflash2", ""), ("dspark", ""), ("dspine", "")]), "Speculative decoding: writes several tokens per step when the guesses are right. The model file has to support the method."));
         all.push(f(MEMORY, "Tokens guessed", &["draft_tokens"], Kind::Steps(&[1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15]), "How many tokens are guessed at a time, 1 to 15."));
     }
     if engine == Basalt {
-        all.push(f(MEMORY, "Embedding table", &["ngram_residency"], Kind::Choice(&[("disk", "read from disk"), ("ram", "all of it in RAM")]), "Where the large per-layer table stays."));
+        all.push(f(MEMORY, "Embedding table", &["ngram_residency"], Kind::Choice(&[("", "engine decides"), ("disk", "read from disk"), ("ram", "all of it in RAM")]), "Where the large per-layer table stays."));
     }
     all.push(f(MEMORY, "Image size", &["image_budget_px"], Kind::Steps(&[250_000, 500_000, 1_000_000, 2_000_000, 4_000_000]), "Images are scaled down to this many pixels. More pixels show small text and cost more tokens."));
     all.push(f("Thinking", "Effort", &["reasoning_effort"], Kind::Choice(&[("low", "brief"), ("medium", ""), ("high", "thorough")]), "How long the model thinks while /think is on high."));
@@ -127,8 +128,12 @@ enum Ask {
     /// A path typed by hand instead of picked.
     Typed,
     New,
+    /// Picking a model file to start a new profile from.
+    NewFile,
     /// Copy this profile, or start from this engine's template.
     Name(String),
+    /// Name a new profile created from a chosen model file.
+    NameFile(PathBuf, ModelInfo),
     Delete,
 }
 
@@ -150,6 +155,131 @@ pub struct State {
 }
 
 const TYPE_A_PATH: &str = "\u{0}type";
+const OPEN_DIALOG: &str = "\u{0}dialog";
+const BROWSE_FOLDERS: &str = "\u{0}browse";
+const CLEAR_FIELD: &str = "\u{0}clear";
+const NEW_FROM_FILE: &str = "\u{0}new_file";
+const BROWSE_DIR_PREFIX: &str = "\u{0}dir:";
+
+fn clear_key(built_in: bool, base: &Table, key: &[&str]) -> Option<Value> {
+    (built_in && get(base, key).is_some()).then(|| Value::String(String::new()))
+}
+
+fn is_required_key(key: &[&str]) -> bool {
+    matches!(key, ["engine"] | ["model"] | ["ctx"]) || key.first() == Some(&"sampling")
+}
+
+fn file_dialog_bin() -> Option<&'static str> {
+    if std::env::var_os("SSH_CONNECTION").is_some()
+        || (std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none())
+    {
+        return None;
+    }
+    ["kdialog", "zenity"].into_iter().find(|p| {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join(p).is_file())
+    })
+}
+
+fn start_browse_dir(app: &App, current: Option<&str>) -> PathBuf {
+    if let Some(cur) = current.filter(|c| !c.is_empty()) {
+        let p = app.cfg.find_model(cur).unwrap_or_else(|_| expand(&model::clean_path(cur)));
+        if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+            return parent.to_path_buf();
+        }
+    }
+    for dir in &app.cfg.models.dirs {
+        let p = expand(dir);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    let mnt = Path::new("/mnt");
+    if mnt.is_dir() { mnt.to_path_buf() } else { expand("~") }
+}
+
+fn filter_exts(engine: Option<EngineKind>) -> &'static [&'static str] {
+    match engine {
+        None => &["ninfer", "gguf", "basalt"],
+        Some(EngineKind::Ninfer) => &["ninfer"],
+        Some(EngineKind::Basalt) => &["basalt"],
+        Some(EngineKind::Llama | EngineKind::Strata) => &["gguf"],
+    }
+}
+
+fn open_browser(app: &mut App, dir: &Path, exts: &[&str], kind: Option<Kind>) {
+    let mut items = Vec::new();
+    if let Some(parent) = dir.parent() {
+        items.push(Item {
+            label: "../".into(),
+            detail: "parent folder".into(),
+            value: format!("{BROWSE_DIR_PREFIX}{}", parent.display()),
+        });
+    }
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if meta.is_dir() {
+            dirs.push((name, path));
+        } else {
+            let lower = name.to_lowercase();
+            let ext_ok = exts.is_empty() || path.extension().is_some_and(|x| exts.contains(&x.to_string_lossy().to_lowercase().as_str()));
+            let role_ok = match kind {
+                Some(Kind::Table) => lower.contains("ngram"),
+                Some(Kind::Projector) => lower.contains("mmproj"),
+                _ => true,
+            };
+            if ext_ok && role_ok {
+                files.push((name, path, meta.len()));
+            }
+        }
+    }
+    dirs.sort_by_key(|a| a.0.to_lowercase());
+    files.sort_by_key(|a| a.0.to_lowercase());
+    for (name, path) in dirs {
+        items.push(Item { label: format!("{name}/"), detail: "folder".into(), value: format!("{BROWSE_DIR_PREFIX}{}", path.display()) });
+    }
+    for (name, path, size) in files {
+        items.push(Item { label: name, detail: format!("{:.1} GiB", size as f64 / (1u64 << 30) as f64), value: path.display().to_string() });
+    }
+    app.pick(&format!("Browse {}", view::tilde(&dir.display().to_string())), "profile", items);
+}
+
+fn spawn_file_dialog(app: &App, title: &str, start_dir: PathBuf, exts: &[&str]) {
+    let Some(bin) = file_dialog_bin() else { return };
+    let done = app.done.clone();
+    let title = title.to_string();
+    let patterns: Vec<String> = exts.iter().map(|e| format!("*.{e}")).collect();
+    let joined = patterns.join(" ");
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(bin);
+        if bin == "kdialog" {
+            cmd.args(["--title", &title, "--getopenfilename"])
+                .arg(&start_dir)
+                .arg(format!("{joined}|Model files"));
+        } else {
+            cmd.args(["--file-selection", &format!("--title={title}")])
+                .arg(format!("--filename={}/", start_dir.display()))
+                .arg(format!("--file-filter=Model files | {joined}"));
+        }
+        let picked = cmd
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let _ = done.send(super::Done::PickedFile(picked));
+    });
+}
 
 fn get<'a>(table: &'a Table, key: &[&str]) -> Option<&'a Value> {
     let (first, rest) = key.split_first()?;
@@ -355,7 +485,8 @@ fn set(app: &mut App, f: &Field, value: Option<Value>) -> Result<()> {
         Some(v) if v.as_str() == Some("") && base.is_none() => None,
         Some(v) => Some(v),
         None if s.built_in() => None,
-        None => base,
+        None if is_required_key(f.key) => base,
+        None => None,
     };
     if f.key == ["engine"] {
         let Some(kind) = value.as_ref().and_then(Value::as_str).and_then(|n| EngineKind::ALL.into_iter().find(|k| k.name() == n)) else { return Ok(()) };
@@ -445,11 +576,18 @@ fn enter(app: &mut App) -> Result<()> {
             app.pick(f.label, "profile", items.collect());
         }
         Kind::Model | Kind::Table | Kind::Projector => {
-            let mut items: Vec<Item> = model_files(&app.cfg, engine, f.kind).into_iter().map(|(v, size)| Item { label: v.clone(), detail: format!("{:.1} GiB", size as f64 / (1u64 << 30) as f64), value: v }).collect();
-            if items.is_empty() {
-                app.say("No matching file in your model folders. Add a folder under Shared settings, or type a path");
+            let mut items: Vec<Item> = model_files(&app.cfg, engine, f.kind)
+                .into_iter()
+                .map(|(v, size)| Item { label: v.clone(), detail: format!("{:.1} GiB", size as f64 / (1u64 << 30) as f64), value: v })
+                .collect();
+            if file_dialog_bin().is_some() {
+                items.push(Item { label: "Open file picker…".into(), detail: "desktop dialog".into(), value: OPEN_DIALOG.into() });
             }
-            items.push(Item { label: "Type a path".into(), detail: String::new(), value: TYPE_A_PATH.into() });
+            items.push(Item { label: "Browse folders…".into(), detail: "in terminal".into(), value: BROWSE_FOLDERS.into() });
+            items.push(Item { label: "Type or paste a path".into(), detail: "file:// URLs work too".into(), value: TYPE_A_PATH.into() });
+            if matches!(f.kind, Kind::Table | Kind::Projector) && !raw.is_empty() {
+                items.push(Item { label: "None (clear)".into(), detail: "remove this file".into(), value: CLEAR_FIELD.into() });
+            }
             app.pick(&format!("{} for {}", f.label, engine.name()), "profile", items);
         }
         Kind::Prompt => {
@@ -521,16 +659,23 @@ fn parse(f: &Field, text: &str) -> Result<Option<Value>> {
             }
             Value::Float(x)
         }
-        Kind::Words => Value::Array(words(t)?.into_iter().map(Value::String).collect()),
-        Kind::PromptFile => {
-            std::fs::read_to_string(expand(t)).with_context(|| format!("cannot use {t}"))?;
-            full_path(t)?
+        Kind::Words => {
+            let clean = matches!(f.key, ["models", "dirs"] | ["tools", "roots"]);
+            let list = words(t)?.into_iter().map(|w| Value::String(if clean { model::clean_path(&w) } else { w })).collect();
+            Value::Array(list)
         }
-        Kind::Program | Kind::Model | Kind::Table | Kind::Projector if t.contains('/') => {
-            // Names without a folder are looked up later.
-            let path = expand(t);
-            if path.is_absolute() && !path.is_file() {
-                bail!("there is no file {t}");
+        Kind::PromptFile => {
+            let t = model::clean_path(t);
+            std::fs::read_to_string(expand(&t)).with_context(|| format!("cannot use {t}"))?;
+            full_path(&t)?
+        }
+        Kind::Program | Kind::Model | Kind::Table | Kind::Projector => {
+            let t = model::clean_path(t);
+            if t.contains('/') {
+                let path = expand(&t);
+                if path.is_absolute() && !path.is_file() {
+                    bail!("there is no file {t}");
+                }
             }
             t.into()
         }
@@ -543,22 +688,291 @@ fn full_path(text: &str) -> Result<Value> {
     Ok(if text.starts_with('~') { text.into() } else { std::path::absolute(text)?.display().to_string().into() })
 }
 
+fn stored_model_path(cfg: &Config, real: &Path) -> String {
+    for dir in &cfg.models.dirs {
+        let root = expand(dir).canonicalize().unwrap_or_else(|_| expand(dir));
+        if let Ok(rel) = real.strip_prefix(&root) {
+            return rel.display().to_string();
+        }
+    }
+    real.display().to_string()
+}
+
+/// Attach a model file, inspect its header, and auto-fill compatible dense/MoE settings for its engine.
+fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
+    let cleaned = model::clean_path(raw_path);
+    if cleaned.is_empty() {
+        bail!("no model file given");
+    }
+    let real = app.cfg.find_model(&cleaned).ok().or_else(|| {
+        let p = expand(&cleaned);
+        p.exists().then_some(p)
+    });
+    if real.is_none() && (cleaned.contains('/') || expand(&cleaned).is_absolute()) {
+        bail!("there is no file {cleaned}");
+    }
+    let stored = real.as_ref().map_or_else(|| cleaned.clone(), |p| stored_model_path(&app.cfg, p));
+    let info = real.as_ref().map(|p| model::inspect(p)).unwrap_or_default();
+    let (cur_engine, built_in, base) = {
+        let s = app.profiles.as_ref().context("no profile is open")?;
+        (engine_of(&s.values), s.built_in(), s.base.clone())
+    };
+    let engine = match (built_in, info.engine) {
+        (false, Some(det)) if det != cur_engine && !(cur_engine == EngineKind::Strata && det == EngineKind::Llama) => det,
+        _ => cur_engine,
+    };
+    let mut notes: Vec<String> = Vec::new();
+    let model_val = Some(Value::String(stored));
+    let engine_val = (engine != cur_engine).then(|| Value::String(engine.name().into()));
+    let mut changes: Vec<(&[&str], Option<Value>)> = vec![(&["model"], model_val)];
+    if engine_val.is_some() {
+        changes.push((&["engine"], engine_val));
+    }
+    let big_moe = info.is_moe == Some(true) && info.file_bytes > 18 * (1 << 30);
+    if let Some(moe) = info.is_moe {
+        notes.push(if moe { "MoE".into() } else { "Dense".into() });
+    }
+    notes.push(engine.name().into());
+    let (vision_val, expert_val, ngram_table_val, ngram_res_val, spec_val, draft_val, kv_val, mmproj_val, ctx_val, extra_val);
+    match engine {
+        EngineKind::Ninfer => {
+            let vision = info.vision.unwrap_or(false);
+            vision_val = Some(Value::Boolean(vision));
+            if vision {
+                notes.push("vision".into());
+            }
+            expert_val = if big_moe {
+                notes.push("experts in RAM".into());
+                Some(Value::String("host".into()))
+            } else {
+                clear_key(built_in, &base, &["expert_residency"])
+            };
+            let aux = real.as_ref().filter(|_| info.needs_ngram).and_then(|p| model::sibling_aux(p, "ngram", "ninfer"));
+            ngram_table_val = match aux {
+                Some(p) => {
+                    notes.push("n-gram table found".into());
+                    Some(Value::String(stored_model_path(&app.cfg, &p)))
+                }
+                None => {
+                    if info.needs_ngram {
+                        notes.push("pick n-gram table".into());
+                    }
+                    clear_key(built_in, &base, &["ngram_table"])
+                }
+            };
+            ngram_res_val = if info.needs_ngram {
+                get(&base, &["ngram_residency"]).cloned()
+            } else {
+                clear_key(built_in, &base, &["ngram_residency"])
+            };
+            spec_val = match &info.spec {
+                Some(s) => {
+                    notes.push(s.clone());
+                    Some(Value::String(s.clone()))
+                }
+                None => clear_key(built_in, &base, &["spec"]),
+            };
+            draft_val = clear_key(built_in, &base, &["draft_tokens"]);
+            kv_val = clear_key(built_in, &base, &["kv_dtype"]);
+            let ctx = info.max_ctx.map_or(65_536, |m| m.clamp(4096, 65_536)) as i64;
+            notes.push(format!("{}K ctx", ctx / 1024));
+            ctx_val = Some(Value::Integer(ctx));
+            changes.extend([
+                (&["vision"][..], vision_val),
+                (&["expert_residency"], expert_val),
+                (&["ngram_table"], ngram_table_val),
+                (&["ngram_residency"], ngram_res_val),
+                (&["spec"], spec_val),
+                (&["draft_tokens"], draft_val),
+                (&["kv_dtype"], kv_val),
+                (&["ctx"], ctx_val),
+            ]);
+        }
+        EngineKind::Llama => {
+            let mm = real.as_ref().and_then(|p| model::sibling_aux(p, "mmproj", "gguf"));
+            let has_mm = mm.is_some();
+            mmproj_val = match mm {
+                Some(p) => {
+                    notes.push("vision".into());
+                    Some(Value::String(stored_model_path(&app.cfg, &p)))
+                }
+                None => clear_key(built_in, &base, &["mmproj"]),
+            };
+            vision_val = Some(Value::Boolean(has_mm));
+            let args: Vec<&str> = if big_moe {
+                notes.push("cpu-moe".into());
+                vec!["--load-mode", "mmap", "--lazy-mode", "on", "--cpu-moe"]
+            } else {
+                vec!["--load-mode", "mmap"]
+            };
+            extra_val = Some(Value::Array(args.into_iter().map(|s| Value::String(s.into())).collect()));
+            let ctx = info.max_ctx.map_or(32_768, |m| m.clamp(4096, 65_536)) as i64;
+            notes.push(format!("{}K ctx", ctx / 1024));
+            ctx_val = Some(Value::Integer(ctx));
+            changes.extend([
+                (&["vision"][..], vision_val),
+                (&["mmproj"], mmproj_val),
+                (&["extra_args"], extra_val),
+                (&["ctx"], ctx_val),
+            ]);
+        }
+        EngineKind::Strata => {
+            let mm = real.as_ref().and_then(|p| model::sibling_aux(p, "mmproj", "gguf"));
+            let has_mm = mm.is_some();
+            mmproj_val = match mm {
+                Some(p) => {
+                    notes.push("vision".into());
+                    Some(Value::String(stored_model_path(&app.cfg, &p)))
+                }
+                None => clear_key(built_in, &base, &["mmproj"]),
+            };
+            vision_val = Some(Value::Boolean(has_mm));
+            let ctx = info.max_ctx.map_or(32_768, |m| m.clamp(4096, 32_768)) as i64;
+            notes.push(format!("{}K ctx", ctx / 1024));
+            ctx_val = Some(Value::Integer(ctx));
+            changes.extend([
+                (&["vision"][..], vision_val),
+                (&["mmproj"], mmproj_val),
+                (&["ctx"], ctx_val),
+            ]);
+        }
+        EngineKind::Basalt => {
+            let vision = info.vision.unwrap_or(false);
+            vision_val = Some(Value::Boolean(vision));
+            if vision {
+                notes.push("vision".into());
+            }
+            ngram_res_val = if info.needs_ngram {
+                notes.push("PLE on disk".into());
+                Some(Value::String("disk".into()))
+            } else {
+                clear_key(built_in, &base, &["ngram_residency"])
+            };
+            ctx_val = Some(Value::Integer(65_536));
+            notes.push("64K ctx".into());
+            changes.extend([
+                (&["vision"][..], vision_val),
+                (&["ngram_residency"], ngram_res_val),
+                (&["ctx"], ctx_val),
+            ]);
+        }
+    }
+    save(app, &changes)?;
+    app.say(format!("{} model — settings filled", notes.join(", ")));
+    Ok(())
+}
+
+/// Handle a file selected by an external desktop dialog (`kdialog`/`zenity`).
+pub fn picked_file(app: &mut App, path: Option<PathBuf>) -> Result<()> {
+    match path {
+        Some(p) => answered(app, p.display().to_string()),
+        None => {
+            if let Some(s) = &mut app.profiles {
+                s.ask = Ask::Nothing;
+            }
+            app.say("No file selected");
+            Ok(())
+        }
+    }
+}
+
+/// Handle a model file path pasted or dragged directly onto the profile editor.
+pub fn drop_file(app: &mut App, path: PathBuf) -> Result<()> {
+    let Some(index) = app.profiles.as_ref().map(|s| s.index) else { return Ok(()) };
+    if index == 0 {
+        let info = model::inspect(&path);
+        let suggested = model::suggested_name(&path, &info);
+        ask(app, "Name of the new profile", "Letters, digits, dots and dashes.", suggested, Ask::NameFile(path, info));
+        Ok(())
+    } else {
+        attach_model(app, &path.display().to_string())
+    }
+}
+
 /// The answer to the question that was open: typed, picked, or a saved prompt.
 pub fn answered(app: &mut App, text: String) -> Result<()> {
     let Some(s) = &mut app.profiles else { return Ok(()) };
     let about = std::mem::take(&mut s.ask);
-    let Some(f) = s.current() else { return Ok(()) };
+    let current = s.current();
+    let (engine, raw, built_in, base) = (engine_of(&s.values), current.as_ref().and_then(|f| s.value(f)).and_then(Value::as_str).unwrap_or("").to_string(), s.built_in(), s.base.clone());
+    let title = current.as_ref().map_or("Choose a model file", |f| f.label);
     match about {
         Ask::Nothing => Ok(()),
-        Ask::Field if text == TYPE_A_PATH => {
-            let now = s.value(&f).and_then(Value::as_str).unwrap_or("").to_string();
-            ask(app, f.label, "A full path, or a name in one of your model folders.", now, Ask::Typed);
+        Ask::Field | Ask::NewFile if text == OPEN_DIALOG => {
+            let for_new = about == Ask::NewFile;
+            let exts = filter_exts((!for_new).then_some(engine));
+            let dir = start_browse_dir(app, (!for_new).then_some(raw.as_str()));
+            if let Some(s) = &mut app.profiles {
+                s.ask = about;
+            }
+            spawn_file_dialog(app, title, dir, exts);
+            app.say("Choose a file in the dialog…");
             Ok(())
         }
-        Ask::Field if f.kind == Kind::Prompt => save_prompt(app, &f, text),
+        Ask::Field | Ask::NewFile if text == BROWSE_FOLDERS => {
+            let for_new = about == Ask::NewFile;
+            let exts = filter_exts((!for_new).then_some(engine));
+            let dir = start_browse_dir(app, (!for_new).then_some(raw.as_str()));
+            let kind = (!for_new).then(|| current.map(|f| f.kind)).flatten();
+            if let Some(s) = &mut app.profiles {
+                s.ask = about;
+            }
+            open_browser(app, &dir, exts, kind);
+            Ok(())
+        }
+        Ask::Field | Ask::NewFile if text.starts_with(BROWSE_DIR_PREFIX) => {
+            let dir = PathBuf::from(&text[BROWSE_DIR_PREFIX.len()..]);
+            let for_new = about == Ask::NewFile;
+            let exts = filter_exts((!for_new).then_some(engine));
+            let kind = (!for_new).then(|| current.map(|f| f.kind)).flatten();
+            if let Some(s) = &mut app.profiles {
+                s.ask = about;
+            }
+            open_browser(app, &dir, exts, kind);
+            Ok(())
+        }
+        Ask::NewFile => {
+            let cleaned = model::clean_path(&text);
+            let path = expand(&cleaned);
+            if !path.is_file() {
+                bail!("there is no file {cleaned}");
+            }
+            let info = model::inspect(&path);
+            let suggested = model::suggested_name(&path, &info);
+            ask(app, "Name of the new profile", "Letters, digits, dots and dashes.", suggested, Ask::NameFile(path, info));
+            Ok(())
+        }
+        Ask::Field if text == CLEAR_FIELD => {
+            let f = current.context("no field selected")?;
+            set(app, &f, clear_key(built_in, &base, f.key))
+        }
+        Ask::Field if text == TYPE_A_PATH => {
+            let f = current.context("no field selected")?;
+            ask(app, f.label, "A full path, file:// URL, or a name in one of your model folders.", raw, Ask::Typed);
+            Ok(())
+        }
+        Ask::Field if current.is_some_and(|f| f.kind == Kind::Prompt) => {
+            let f = current.context("no field selected")?;
+            save_prompt(app, &f, text)
+        }
+        Ask::Field | Ask::Typed if current.is_some_and(|f| f.kind == Kind::Model) => attach_model(app, &text),
         Ask::Field | Ask::Typed => {
+            let f = current.context("no field selected")?;
             let value = parse(&f, &text)?;
             set(app, &f, value)
+        }
+        Ask::New if text == NEW_FROM_FILE => {
+            if let Some(s) = &mut app.profiles {
+                s.ask = Ask::NewFile;
+            }
+            let dir = start_browse_dir(app, None);
+            if file_dialog_bin().is_some() {
+                spawn_file_dialog(app, "Choose a model file", dir, filter_exts(None));
+                app.say("Choose a model file in the dialog…");
+            } else {
+                open_browser(app, &dir, filter_exts(None), None);
+            }
+            Ok(())
         }
         Ask::New => {
             let start = if EngineKind::ALL.iter().any(|k| k.name() == text) { format!("my-{text}") } else { format!("{text}-copy") };
@@ -566,6 +980,7 @@ pub fn answered(app: &mut App, text: String) -> Result<()> {
             Ok(())
         }
         Ask::Name(from) => create(app, text.trim(), &from),
+        Ask::NameFile(path, info) => create_from_file(app, text.trim(), &path, &info),
         Ask::Delete => {
             let (name, file) = (s.name().unwrap_or("").to_string(), app.paths.config.join(s.file()));
             let word = if s.built_in() { "reset" } else { "delete" };
@@ -595,6 +1010,27 @@ fn save_prompt(app: &mut App, f: &Field, text: String) -> Result<()> {
     set(app, f, (!text.is_empty() && !same).then_some(Value::String(text)))?;
     app.say("The prompt applies from the next message");
     Ok(())
+}
+
+fn create_from_file(app: &mut App, name: &str, path: &Path, info: &ModelInfo) -> Result<()> {
+    if name.is_empty() || name.starts_with('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)) {
+        bail!("use letters, digits, dots and dashes for the name");
+    }
+    if Config::profile_names(&app.paths).iter().any(|n| n == name) {
+        bail!("there is already a profile called {name}");
+    }
+    let engine = info.engine.unwrap_or(EngineKind::Ninfer);
+    let table = Config::template(engine);
+    let out_path = app.paths.config.join(format!("profiles/{name}.toml"));
+    std::fs::create_dir_all(out_path.parent().context("no parent")?)?;
+    write_private(&out_path, toml::to_string(&table)?.as_bytes())?;
+    load(app);
+    if let Some(s) = &mut app.profiles {
+        s.index = s.names.iter().position(|n| n.0 == name).map_or(0, |i| i + 1);
+        (s.form, s.scroll) = (true, 0);
+    }
+    load(app);
+    attach_model(app, &path.display().to_string())
 }
 
 fn create(app: &mut App, name: &str, from: &str) -> Result<()> {
@@ -696,7 +1132,10 @@ pub async fn on_key(app: &mut App, k: KeyEvent) -> Result<()> {
         (KeyCode::Char('n'), _) => {
             s.ask = Ask::New;
             let default = app.cfg.session.default_profile.clone();
-            let mut items = vec![Item { label: format!("Like {default}"), detail: "all of its settings".into(), value: default }];
+            let mut items = vec![
+                Item { label: "From a model file…".into(), detail: "auto-detect engine & settings".into(), value: NEW_FROM_FILE.into() },
+                Item { label: format!("Like {default}"), detail: "all of its settings".into(), value: default },
+            ];
             let about = ["for .ninfer files", "llama.cpp, for .gguf files", "for .gguf files", "for .basalt packs"];
             items.extend(EngineKind::ALL.iter().zip(about).map(|(k, about)| Item { label: format!("New {}", k.name()), detail: about.into(), value: k.name().into() }));
             app.pick("New profile", "profile", items);
@@ -971,5 +1410,67 @@ mod tests {
         assert_eq!(names(EngineKind::Llama, Kind::Model), ["sub/b.gguf"]);
         assert_eq!(names(EngineKind::Llama, Kind::Projector), ["sub/mmproj-b.gguf"]);
         assert!(cfg.find_model("sub/b.gguf").is_ok(), "what is stored can be found again");
+    }
+
+    #[test]
+    fn parse_cleans_file_urls_and_attach_handles_dense_and_moe() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let p = crate::config::test_paths(dir.path());
+        std::fs::create_dir_all(p.config.join("profiles")).unwrap();
+        let weights = dir.path().join("weights");
+        std::fs::create_dir_all(&weights).unwrap();
+
+        let dense_ninfer = weights.join("glimmer.ninfer");
+        {
+            let json = r#"{"components":{"dflash2":{},"text":{"config":{"model_type":"muse_glimmer","max_position_embeddings":1048576}},"vision":{}},"metadata":{"name":"Glimmer"}}"#;
+            let hdr_len = (16 + 16 + json.len()) as u64;
+            let mut f = std::fs::File::create(&dense_ninfer).unwrap();
+            f.write_all(b"NINFER\x00\x04").unwrap();
+            f.write_all(&hdr_len.to_le_bytes()).unwrap();
+            f.write_all(&[0u8; 16]).unwrap();
+            f.write_all(json.as_bytes()).unwrap();
+        }
+        let all = fields(EngineKind::Ninfer);
+        let model_field = all.iter().find(|f| f.label == "Model file").copied().unwrap();
+        let url = format!("file://{}", dense_ninfer.display());
+        assert_eq!(parse(&model_field, &url).unwrap(), Some(Value::String(dense_ninfer.display().to_string())));
+
+        let (done, _) = tokio::sync::mpsc::unbounded_channel();
+        let client = crate::client::Client::dummy();
+        let mut app = App::new(p.clone(), client, done, None, crate::config::Mode::Default).unwrap();
+        open(&mut app, None);
+        let info = model::inspect(&dense_ninfer);
+        create_from_file(&mut app, "glimmer", &dense_ninfer, &info).unwrap();
+        let prof = Config::profile(&p, "glimmer").unwrap();
+        assert_eq!((prof.engine, prof.vision, prof.spec.as_deref(), prof.ngram_table, prof.ngram_residency, prof.expert_residency, prof.ctx), (EngineKind::Ninfer, true, Some("dflash2"), None, None, None, 65_536));
+
+        // Clearing optional field on custom profile removes it rather than restoring defaults.
+        let kv_field = all.iter().find(|f| f.label == "Context cache").copied().unwrap();
+        set(&mut app, &kv_field, None).unwrap();
+        assert!(Config::profile(&p, "glimmer").unwrap().kv_dtype.is_none());
+
+        // Dense GGUF omits --cpu-moe and sets vision=false when no mmproj exists.
+        let dense_gguf = weights.join("llama8b.gguf");
+        {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&2u64.to_le_bytes());
+            for (k, v) in [("general.architecture", "llama"), ("general.name", "Llama 8B")] {
+                buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+                buf.extend_from_slice(&8u32.to_le_bytes());
+                buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                buf.extend_from_slice(v.as_bytes());
+            }
+            std::fs::write(&dense_gguf, buf).unwrap();
+        }
+        let ginfo = model::inspect(&dense_gguf);
+        create_from_file(&mut app, "llama8b", &dense_gguf, &ginfo).unwrap();
+        let gprof = Config::profile(&p, "llama8b").unwrap();
+        assert_eq!(gprof.engine, EngineKind::Llama);
+        assert!(!gprof.vision && !gprof.extra_args.iter().any(|a| a == "--cpu-moe"));
     }
 }

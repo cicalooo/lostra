@@ -1,0 +1,419 @@
+//! Model file path cleaning, header inspection (NInfer, GGUF, Basalt), and sibling/name helpers.
+use crate::config::EngineKind;
+use serde_json::Value;
+use std::fs::File;
+use std::io::{BufReader, Read, Seek};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub engine: Option<EngineKind>,
+    pub name: Option<String>,
+    pub is_moe: Option<bool>,
+    pub vision: Option<bool>,
+    pub spec: Option<String>,
+    pub needs_ngram: bool,
+    pub max_ctx: Option<usize>,
+    pub file_bytes: u64,
+}
+
+/// Clean a pasted or dragged path: strip quotes, decode `file://` URLs, and unescape `\ `.
+pub fn clean_path(text: &str) -> String {
+    let t = text.trim().trim_matches(['\'', '"']);
+    if t.starts_with("file://")
+        && let Ok(url) = reqwest::Url::parse(t)
+        && let Ok(path) = url.to_file_path()
+    {
+        return path.display().to_string();
+    }
+    if t.starts_with('/') || t.starts_with("~/") {
+        return t.replace("\\ ", " ");
+    }
+    t.to_string()
+}
+
+/// Inspect a model file's header only (no full load or inference). Always returns best-effort info.
+pub fn inspect(path: &Path) -> ModelInfo {
+    let mut info = ModelInfo {
+        file_bytes: std::fs::metadata(path).map_or(0, |m| m.len()),
+        ..Default::default()
+    };
+    let parsed = File::open(path).ok().and_then(|file| {
+        let mut reader = BufReader::new(file);
+        let mut magic = [0u8; 8];
+        reader.read_exact(&mut magic).ok()?;
+        if &magic[..6] == b"NINFER" {
+            inspect_ninfer(&mut reader, &mut info);
+            Some(())
+        } else if &magic[..4] == b"GGUF" {
+            inspect_gguf(&mut reader, &magic, &mut info);
+            Some(())
+        } else if &magic == b"BASALTMF" {
+            inspect_basalt(&mut reader, &mut info);
+            Some(())
+        } else {
+            None
+        }
+    });
+    if parsed.is_none() || info.engine.is_none() {
+        info.engine = info.engine.or_else(|| match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
+            "ninfer" => Some(EngineKind::Ninfer),
+            "basalt" => Some(EngineKind::Basalt),
+            "gguf" => Some(EngineKind::Llama),
+            _ => None,
+        });
+    }
+    info
+}
+
+fn inspect_ninfer(reader: &mut BufReader<File>, info: &mut ModelInfo) {
+    info.engine = Some(EngineKind::Ninfer);
+    let mut len_buf = [0u8; 8];
+    if reader.read_exact(&mut len_buf).is_err() {
+        return;
+    }
+    let hdr_len = (u64::from_le_bytes(len_buf) as usize).min(8 << 20);
+    if hdr_len <= 16 {
+        return;
+    }
+    let mut raw = vec![0u8; hdr_len - 16];
+    if reader.read_exact(&mut raw).is_err() {
+        return;
+    }
+    let needle = b"{\"components\":";
+    let Some(idx) = raw.windows(needle.len()).position(|w| w == needle) else { return };
+    let Some(Ok(root)) = serde_json::Deserializer::from_slice(&raw[idx..]).into_iter::<Value>().next() else { return };
+    info.name = root["metadata"]["name"].as_str().map(str::to_string);
+    let Some(components) = root["components"].as_object() else { return };
+    let text_cfg = components.get("text").and_then(|c| c.get("config")).and_then(Value::as_object);
+    if let Some(cfg) = text_cfg {
+        let moe = ["num_experts", "num_local_experts", "n_routed_experts", "num_routed_experts"]
+            .into_iter()
+            .any(|k| cfg.get(k).and_then(Value::as_u64).is_some_and(|n| n > 1));
+        info.is_moe = Some(moe);
+        info.max_ctx = cfg.get("max_position_embeddings").and_then(Value::as_u64).map(|n| n as usize);
+        let model_type = cfg.get("model_type").and_then(Value::as_str).unwrap_or("").to_lowercase();
+        info.needs_ngram = components.contains_key("ngram")
+            || cfg.keys().any(|k| {
+                let k = k.to_lowercase();
+                k.contains("ngram") || k.contains("engram")
+            })
+            || ["flash_next", "qwen4", "deepseek_v4"].iter().any(|p| model_type.contains(p));
+    } else {
+        info.needs_ngram = components.contains_key("ngram");
+    }
+    info.vision = Some(components.contains_key("vision"));
+    info.spec = ["dflash2", "dflash", "dspark", "dspine", "dmtp", "mtp"]
+        .into_iter()
+        .find(|k| components.contains_key(*k))
+        .map(str::to_string);
+}
+
+fn read_u32(r: &mut impl Read) -> Option<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b).ok()?;
+    Some(u32::from_le_bytes(b))
+}
+
+fn read_u64(r: &mut impl Read) -> Option<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b).ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
+fn read_gguf_string(r: &mut (impl Read + Seek), max_len: u64) -> Option<String> {
+    let len = read_u64(r)?;
+    if len > max_len {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    r.read_exact(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn skip_gguf_value(r: &mut (impl Read + Seek), val_type: u32) -> Option<()> {
+    let fixed = match val_type {
+        0 | 1 | 7 => Some(1i64),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
+        _ => None,
+    };
+    if let Some(n) = fixed {
+        return r.seek_relative(n).ok();
+    }
+    match val_type {
+        8 => {
+            let len = read_u64(r)?;
+            r.seek_relative(i64::try_from(len).ok()?).ok()
+        }
+        9 => {
+            let elem = read_u32(r)?;
+            let count = read_u64(r)?;
+            if count > 1_000_000 {
+                return None;
+            }
+            for _ in 0..count {
+                skip_gguf_value(r, elem)?;
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn read_gguf_int(r: &mut (impl Read + Seek), val_type: u32) -> Option<u64> {
+    match val_type {
+        0 => {
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b).ok()?;
+            Some(u64::from(b[0]))
+        }
+        2 => {
+            let mut b = [0u8; 2];
+            r.read_exact(&mut b).ok()?;
+            Some(u64::from(u16::from_le_bytes(b)))
+        }
+        4 => read_u32(r).map(u64::from),
+        5 => {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b).ok()?;
+            u64::try_from(i32::from_le_bytes(b)).ok()
+        }
+        10 => read_u64(r),
+        11 => {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b).ok()?;
+            u64::try_from(i64::from_le_bytes(b)).ok()
+        }
+        _ => {
+            skip_gguf_value(r, val_type)?;
+            None
+        }
+    }
+}
+
+fn inspect_gguf(reader: &mut BufReader<File>, magic: &[u8; 8], info: &mut ModelInfo) {
+    let version = u32::from_le_bytes([magic[4], magic[5], magic[6], magic[7]]);
+    if !matches!(version, 2 | 3) {
+        return;
+    }
+    let (Some(_tensors), Some(kv_count)) = (read_u64(reader), read_u64(reader)) else { return };
+    info.engine = Some(EngineKind::Llama);
+    let mut saw_arch = false;
+    for _ in 0..kv_count.min(4096) {
+        let (Some(key), Some(val_type)) = (read_gguf_string(reader, 4096), read_u32(reader)) else { break };
+        if key == "general.name" && val_type == 8 {
+            info.name = read_gguf_string(reader, 4096);
+        } else if key == "general.architecture" && val_type == 8 {
+            saw_arch = read_gguf_string(reader, 4096).is_some();
+        } else if key.ends_with(".expert_count") {
+            if let Some(n) = read_gguf_int(reader, val_type) {
+                info.is_moe = Some(n > 1);
+            }
+        } else if key.ends_with(".context_length") {
+            if let Some(n) = read_gguf_int(reader, val_type) {
+                info.max_ctx = usize::try_from(n).ok();
+            }
+        } else if skip_gguf_value(reader, val_type).is_none() {
+            break;
+        }
+    }
+    if saw_arch && info.is_moe.is_none() {
+        info.is_moe = Some(false);
+    }
+}
+
+fn inspect_basalt(reader: &mut BufReader<File>, info: &mut ModelInfo) {
+    info.engine = Some(EngineKind::Basalt);
+    let (Some(_version), Some(count)) = (read_u32(reader), read_u32(reader)) else { return };
+    let count = count.min(256);
+    if reader.seek_relative(48).is_err() {
+        return;
+    }
+    let mut names = Vec::with_capacity(count as usize);
+    let mut entry = [0u8; 128];
+    for _ in 0..count {
+        if reader.read_exact(&mut entry).is_err() {
+            break;
+        }
+        let end = entry[..64].iter().position(|b| *b == 0).unwrap_or(64);
+        if let Ok(name) = std::str::from_utf8(&entry[..end]) {
+            names.push(name.to_string());
+        }
+    }
+    info.is_moe = Some(names.iter().any(|n| n == "experts" || n == "experts.layout"));
+    info.vision = Some(names.iter().any(|n| n.starts_with("vision/")));
+    info.needs_ngram = names.iter().any(|n| {
+        let lower = n.to_lowercase();
+        lower.contains("ple") || lower.contains("ngram") || lower == "hc8"
+    });
+}
+
+/// Find a matching companion file (such as an `mmproj` `.gguf` or `ngram-table` `.ninfer`) beside `model`.
+pub fn sibling_aux(model: &Path, needle: &str, ext: &str) -> Option<PathBuf> {
+    let dir = model.parent()?;
+    let stem = model.file_stem()?.to_string_lossy().to_lowercase();
+    let needle = needle.to_lowercase();
+    let ext = ext.to_lowercase();
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p != model && p.is_file())
+        .filter(|p| {
+            let name = p.file_name().map_or_else(String::new, |n| n.to_string_lossy().to_lowercase());
+            name.contains(&needle) && p.extension().is_some_and(|e| e.to_string_lossy().to_lowercase() == ext)
+        })
+        .max_by_key(|p| {
+            let other = p.file_stem().map_or_else(String::new, |n| n.to_string_lossy().to_lowercase());
+            stem.chars().zip(other.chars()).take_while(|(a, b)| a == b).count()
+        })
+}
+
+/// Clean profile name derived from model metadata or filename (`[a-z0-9.-_]`, at most 36 chars).
+pub fn suggested_name(path: &Path, info: &ModelInfo) -> String {
+    let raw = info
+        .name
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .or_else(|| path.file_stem().and_then(|s| s.to_str()))
+        .unwrap_or("model");
+    let mut slug = raw.to_lowercase();
+    for suffix in ["-ninferall-v4", "-ninferall-v3", "-ninferall", "-ninfer-v4", "-ninfer-v3", "-ninfer"] {
+        if let Some(s) = slug.strip_suffix(suffix) {
+            slug = s.to_string();
+        }
+    }
+    let mut out = String::new();
+    let mut dash = false;
+    for c in slug.chars() {
+        if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
+            out.push(c);
+            dash = false;
+        } else if !out.is_empty() && !dash {
+            out.push('-');
+            dash = true;
+        }
+    }
+    let trimmed = out.trim_matches(['-', '.', '_']);
+    let mut clipped: String = trimmed.chars().take(36).collect();
+    while clipped.ends_with(['-', '.', '_']) {
+        clipped.pop();
+    }
+    if clipped.is_empty() { "model".into() } else { clipped }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn clean_path_handles_file_urls_quotes_and_escapes() {
+        let url = "file:///mnt/DATA/weights/ninfer/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer";
+        assert_eq!(clean_path(url), "/mnt/DATA/weights/ninfer/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer");
+        assert_eq!(clean_path("  'file:///tmp/my%20model.gguf'  "), "/tmp/my model.gguf");
+        assert_eq!(clean_path("/tmp/my\\ model.gguf"), "/tmp/my model.gguf");
+        assert_eq!(clean_path("model.ninfer"), "model.ninfer");
+    }
+
+    #[test]
+    fn suggested_name_strips_suffixes_and_limits_chars() {
+        let p = Path::new("/tmp/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer");
+        assert_eq!(suggested_name(p, &ModelInfo::default()), "muse-glimmer-1.5-30b-uncensored-nvfp");
+        let named = ModelInfo { name: Some("Muse Glimmer 1.5 30B!".into()), ..Default::default() };
+        assert_eq!(suggested_name(p, &named), "muse-glimmer-1.5-30b");
+    }
+
+    fn write_ninfer(path: &Path, json: &str) {
+        let prefix = vec![0u8; 32];
+        let hdr_len = (16 + prefix.len() + json.len()) as u64;
+        let mut f = File::create(path).unwrap();
+        f.write_all(b"NINFER\x00\x04").unwrap();
+        f.write_all(&hdr_len.to_le_bytes()).unwrap();
+        f.write_all(&prefix).unwrap();
+        f.write_all(json.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn inspects_dense_and_moe_ninfer_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let dense = dir.path().join("glimmer.ninfer");
+        write_ninfer(
+            &dense,
+            r#"{"components":{"dflash2":{"target":"text"},"text":{"config":{"model_type":"muse_glimmer","max_position_embeddings":1048576}},"vision":{"target":"text"}},"metadata":{"name":"Glimmer"}}"#,
+        );
+        let d = inspect(&dense);
+        assert_eq!((d.engine, d.name.as_deref(), d.is_moe, d.vision, d.spec.as_deref(), d.needs_ngram, d.max_ctx), (Some(EngineKind::Ninfer), Some("Glimmer"), Some(false), Some(true), Some("dflash2"), false, Some(1_048_576)));
+
+        let moe = dir.path().join("qwen4.ninfer");
+        write_ninfer(
+            &moe,
+            r#"{"components":{"mtp":{},"text":{"config":{"model_type":"qwen4_moe","num_experts":128,"max_position_embeddings":131072}}},"metadata":{"name":"Qwen4"}}"#,
+        );
+        let m = inspect(&moe);
+        assert_eq!((m.engine, m.is_moe, m.vision, m.spec.as_deref(), m.needs_ngram), (Some(EngineKind::Ninfer), Some(true), Some(false), Some("mtp"), true));
+    }
+
+    fn push_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_gguf(path: &Path, arch: &str, name: &str, experts: Option<u32>, ctx: u32) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        let count = 3 + u64::from(experts.is_some());
+        buf.extend_from_slice(&count.to_le_bytes());
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, arch);
+        push_str(&mut buf, "general.name");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, name);
+        push_str(&mut buf, &format!("{arch}.context_length"));
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&ctx.to_le_bytes());
+        if let Some(n) = experts {
+            push_str(&mut buf, &format!("{arch}.expert_count"));
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&n.to_le_bytes());
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn inspects_dense_and_moe_gguf_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let dense = dir.path().join("dense.gguf");
+        write_gguf(&dense, "llama", "Dense 8B", None, 32768);
+        let d = inspect(&dense);
+        assert_eq!((d.engine, d.name.as_deref(), d.is_moe, d.max_ctx), (Some(EngineKind::Llama), Some("Dense 8B"), Some(false), Some(32768)));
+
+        let moe = dir.path().join("moe.gguf");
+        write_gguf(&moe, "qwen3moe", "MoE 35B", Some(256), 131072);
+        let m = inspect(&moe);
+        assert_eq!((m.engine, m.is_moe, m.max_ctx), (Some(EngineKind::Llama), Some(true), Some(131072)));
+    }
+
+    #[test]
+    fn inspects_basalt_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pack.basalt");
+        let entries = ["dense", "experts", "vision/mmproj", "hc8"];
+        let mut buf = vec![0u8; 64 + entries.len() * 128];
+        buf[..8].copy_from_slice(b"BASALTMF");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (i, name) in entries.iter().enumerate() {
+            let off = 64 + i * 128;
+            buf[off..off + name.len()].copy_from_slice(name.as_bytes());
+        }
+        std::fs::write(&path, buf).unwrap();
+        let b = inspect(&path);
+        assert_eq!((b.engine, b.is_moe, b.vision, b.needs_ngram), (Some(EngineKind::Basalt), Some(true), Some(true), true));
+    }
+}

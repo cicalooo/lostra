@@ -128,6 +128,7 @@ enum Done {
     Image(String, Option<ratatui_image::protocol::Protocol>),
     Vram(Option<(u64, u64)>),
     Files(Vec<String>),
+    PickedFile(Option<PathBuf>),
     Said(Result<String>),
     Reload,
 }
@@ -702,6 +703,7 @@ impl App {
                     p.shown = fuzzy(&p.query.text, &p.items);
                 }
             }
+            Done::PickedFile(path) => profiles::picked_file(self, path)?,
             Done::Said(Ok(text)) => {
                 if !text.is_empty() {
                     self.say(text);
@@ -1230,7 +1232,11 @@ impl App {
                 p.query.insert(text.trim());
                 p.shown = fuzzy(&p.query.text, &p.items);
             }
-            _ if self.profiles.is_some() => {}
+            _ if self.profiles.is_some() => {
+                if let Some(path) = pasted_path(&text) {
+                    return profiles::drop_file(self, path);
+                }
+            }
             _ => return self.paste(text).await,
         }
         Ok(())

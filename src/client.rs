@@ -85,6 +85,12 @@ impl Client {
     pub async fn get<T: serde::de::DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
         Ok(serde_json::from_value(self.call(method, params).await?)?)
     }
+
+    #[cfg(test)]
+    pub(crate) fn dummy() -> Self {
+        let (out, _) = mpsc::unbounded_channel();
+        Self { out, waiting: Arc::new(Mutex::new(None)), next: Arc::new(AtomicU64::new(1)) }
+    }
 }
 
 fn start_daemon() -> Result<()> {
