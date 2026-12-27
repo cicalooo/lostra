@@ -3,3 +3,4 @@
 /packaging/aur/*/pkg
 /packaging/aur/*/src
 *.pkg.tar.zst
+/AGENTS.md
