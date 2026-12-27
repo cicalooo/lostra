@@ -9,7 +9,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
@@ -46,6 +46,8 @@ enum Kind {
     Slide(f64, f64, f64, f64),
     Switch,
     Theme,
+    Surfaces,
+    Action(&'static str),
     CompactAt,
     Unlock,
     Text,
@@ -83,8 +85,19 @@ const UNLOCK_OPTIONS: Options = &[
 ];
 const COMPACT_PRESETS: &[[f64; 3]] = &[[0.50, 0.65, 0.80], [0.60, 0.75, 0.85], [0.70, 0.82, 0.92]];
 
+const TRANSPARENCY_OPTIONS: Options = &[
+    ("off", "solid theme backgrounds"),
+    ("canvas", "transparent chat background"),
+    ("panels", "transparent canvas, sidebar and status"),
+    ("full", "transparent everywhere"),
+    ("custom", "pick surfaces below"),
+];
+
 const UI_SETTINGS: &[Field] = &[
     f("Appearance", "Theme", &["ui", "theme"], Kind::Theme, "Colors for Lostra. Enter opens a list with live preview."),
+    f("Appearance", "Transparency", &["ui", "transparency"], Kind::Choice(TRANSPARENCY_OPTIONS), "Which backgrounds let your terminal transparency show through."),
+    f("Appearance", "Transparent parts", &["ui", "transparent_surfaces"], Kind::Surfaces, "Pick individual surfaces when transparency is custom."),
+    f("Appearance", "Surface tint", &["ui", "surface_opacity"], Kind::Slide(0.0, 1.0, 0.05, 1.0), "Strength of card and panel tints relative to the window background (0 to 1)."),
     f("Appearance", "Images", &["ui", "images"], Kind::Switch, "Show inline image thumbnails (kitty, sixel or half-blocks)."),
     f("Appearance", "Less motion", &["ui", "reduced_motion"], Kind::Switch, "Turns animations off."),
     f("Input", "Send with", &["ui", "send_key"], Kind::Choice(&[("enter", "Alt+Enter adds a line"), ("alt+enter", "Enter adds a line")]), "The key that sends a message."),
@@ -100,6 +113,10 @@ const CHAT_SETTINGS: &[Field] = &[
     f("Compaction", "Keep recent turns", &["session", "keep_recent_turns"], Kind::Steps(&[2, 4, 6, 8, 12, 16, 24, 32]), "Recent turns kept untouched during compaction."),
     f("Prompts", "System prompt", &["session", "system_prompt"], Kind::Prompt, "Every profile without a prompt of its own uses this one. Your RULES.md is added after it."),
     f("Prompts", "Prompt file", &["session", "system_prompt_file"], Kind::PromptFile, "A markdown file used instead of the text above. It is read again for every reply, so you can edit it anywhere."),
+    f("Session cleanup", "Delete selected…", &[], Kind::Action("delete-selected"), "Pick multiple chats with Space and delete them together."),
+    f("Session cleanup", "Delete archived", &[], Kind::Action("delete-archived"), "Delete every archived chat and its attached files."),
+    f("Session cleanup", "Delete unpinned", &[], Kind::Action("delete-unpinned"), "Delete every unpinned chat while keeping pinned ones."),
+    f("Session cleanup", "Delete all chats", &[], Kind::Action("delete-all"), "Delete every chat, message and attachment. Requires typing delete all."),
 ];
 
 const SECURITY_SETTINGS: &[Field] = &[
@@ -242,6 +259,7 @@ pub struct State {
     base: Table,
     ask: Ask,
     list_area: Rect,
+    list_scroll: usize,
     list_rows: Vec<Option<usize>>,
     form_area: Rect,
     form_rows: Vec<Option<usize>>,
@@ -608,10 +626,16 @@ impl State {
         self.fields.get(self.field).cloned()
     }
     fn value(&self, f: &Field) -> Option<&Value> {
+        if matches!(f.kind, Kind::Action(_)) {
+            return None;
+        }
         let parts = f.key.parts();
         get(&self.values, &parts).filter(|v| v.as_str() != Some("") || matches!(f.kind, Kind::Choice(_)))
     }
     fn changed(&self, f: &Field) -> bool {
+        if matches!(f.kind, Kind::Action(_)) {
+            return false;
+        }
         let parts = f.key.parts();
         self.value(f) != get(&self.base, &parts).filter(|v| v.as_str() != Some(""))
     }
@@ -654,6 +678,9 @@ fn save(app: &mut App, changes: &[(&[&str], Option<Value>)]) -> Result<()> {
 
 /// Store a value, or go back to the default with None.
 fn set(app: &mut App, f: &Field, value: Option<Value>) -> Result<()> {
+    if matches!(f.kind, Kind::Action(_) | Kind::Surfaces) {
+        return Ok(());
+    }
     let Some(s) = &app.profiles else { return Ok(()) };
     let parts = f.key.parts();
     let base = get(&s.base, &parts).cloned();
@@ -745,6 +772,7 @@ fn step(app: &mut App, up: bool) -> Result<()> {
             let to = if up { at + 1 } else { at + names.len() - 1 } % names.len();
             names[to].clone().into()
         }
+        Kind::Action(_) | Kind::Surfaces => return Ok(()),
         _ => return enter(app),
     };
     set(app, &f, Some(next))
@@ -770,8 +798,86 @@ fn enter(app: &mut App) -> Result<()> {
             app.pick(&f.label, "profile", items.collect());
         }
         Kind::Theme => {
-            let items = theme::names(&app.paths).into_iter().map(|n| Item { label: n.clone(), detail: String::new(), value: n }).collect();
+            let items = theme::names(&app.paths)
+                .into_iter()
+                .map(|n| {
+                    let desc = theme::describe(&n);
+                    let detail = if n == app.theme_name { format!("{desc} · current") } else { desc.to_string() };
+                    Item { label: n.clone(), detail, value: n }
+                })
+                .collect();
             app.pick("Theme", "theme", items);
+            return Ok(());
+        }
+        Kind::Surfaces => {
+            let active = theme::Surfaces::from_config(&app.cfg.ui.transparency, &app.cfg.ui.transparent_surfaces).to_names();
+            let items: Vec<Item> = theme::SURFACE_NAMES
+                .iter()
+                .map(|(name, desc)| Item { label: (*name).into(), detail: (*desc).into(), value: (*name).into() })
+                .collect();
+            let selected = items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| active.contains(&it.value))
+                .map(|(i, _)| i)
+                .collect();
+            app.pick_multi("Transparent surfaces", "transparent-surfaces", items, selected);
+            return Ok(());
+        }
+        Kind::Action(action) => {
+            match action {
+                "delete-selected" => {
+                    if app.sessions.is_empty() {
+                        app.say("No chats to delete");
+                    } else {
+                        let mut list: Vec<&crate::store::Session> = app.sessions.iter().collect();
+                        list.sort_by_key(|s| (!s.pinned, std::cmp::Reverse(s.updated)));
+                        let items = list
+                            .into_iter()
+                            .map(|s| {
+                                let state = if s.archived { "archived" } else if s.pinned { "pinned" } else { super::group(s) };
+                                let detail = if let Some(tag) = s.tags.first() { format!("#{tag} · {state}") } else { state.to_string() };
+                                Item { label: s.title.clone(), detail, value: s.id.clone() }
+                            })
+                            .collect();
+                        app.pick_multi("Delete selected chats", "bulk-delete", items, std::collections::HashSet::new());
+                    }
+                }
+                "delete-archived" => {
+                    let ids: Vec<String> = app.sessions.iter().filter(|s| s.archived).map(|s| s.id.clone()).collect();
+                    if ids.is_empty() {
+                        app.say("No archived chats");
+                    } else {
+                        let n = ids.len();
+                        let word = if n == 1 { "chat" } else { "chats" };
+                        app.pending_delete = ids;
+                        app.prompt(&format!("Delete {n} archived {word}?"), "This cannot be undone. Type delete to confirm.", "bulk-delete", "delete", "", false);
+                    }
+                }
+                "delete-unpinned" => {
+                    let ids: Vec<String> = app.sessions.iter().filter(|s| !s.pinned).map(|s| s.id.clone()).collect();
+                    if ids.is_empty() {
+                        app.say("No unpinned chats");
+                    } else {
+                        let n = ids.len();
+                        let word = if n == 1 { "chat" } else { "chats" };
+                        app.pending_delete = ids;
+                        app.prompt(&format!("Delete {n} unpinned {word}?"), "Pinned chats stay safe. Type delete to confirm.", "bulk-delete", "delete", "", false);
+                    }
+                }
+                "delete-all" => {
+                    let ids: Vec<String> = app.sessions.iter().map(|s| s.id.clone()).collect();
+                    if ids.is_empty() {
+                        app.say("No chats to delete");
+                    } else {
+                        let n = ids.len();
+                        let word = if n == 1 { "chat" } else { "chats" };
+                        app.pending_delete = ids;
+                        app.prompt(&format!("Delete ALL {n} {word}?"), "Every chat and attachment will be removed. Type delete all to confirm.", "bulk-delete", "delete all", "", false);
+                    }
+                }
+                _ => {}
+            }
             return Ok(());
         }
         Kind::Unlock => {
@@ -1525,48 +1631,66 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     let Some(mut s) = app.profiles.take() else { return };
     let t = &app.theme;
     let muted = Style::new().fg(t.muted);
+    let side_bg = t.sidebar_bg();
+    let canvas_bg = t.canvas_bg();
     let said = view::notice_lines(app, area.width.saturating_sub(4)).clamp(1, 4);
     let [body, notice, keys] = Layout::vertical([Constraint::Min(4), Constraint::Length(said), Constraint::Length(1)]).areas(area);
     let [left, right] = Layout::horizontal([Constraint::Length(if area.width >= 90 { 34 } else { 24 }), Constraint::Min(20)]).areas(body);
-    frame.render_widget(Block::new().style(Style::new().bg(t.surface)), left);
-    let list = left.inner(Margin::new(1, 1));
+    let left_block = if side_bg == canvas_bg {
+        Block::new().borders(Borders::RIGHT).border_style(Style::new().fg(t.muted)).style(Style::new().bg(side_bg))
+    } else {
+        Block::new().style(Style::new().bg(side_bg))
+    };
+    let list = left_block.inner(left).inner(Margin::new(1, 1));
+    frame.render_widget(left_block, left);
     s.list_area = list;
     let width = list.width as usize;
     let mark = |on: bool, focused: bool| match (on, focused) {
-        (true, true) => Style::new().bg(t.accent).fg(t.background),
+        (true, true) => t.selected_style(),
         (true, false) => Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
         _ => Style::new().fg(t.text),
     };
     let mut lines = vec![Line::styled("Settings", Style::new().fg(t.muted).add_modifier(Modifier::BOLD))];
-    s.list_rows = vec![None];
+    let mut all_list_rows = vec![None];
+    let mut active_line = 0usize;
     for (i, (_, title, _)) in SETTINGS_PAGES.iter().enumerate() {
+        if s.index == i {
+            active_line = lines.len();
+        }
         lines.push(Line::styled(format!("{:<width$}", format!("  {title}")), mark(s.index == i, !s.form)));
-        s.list_rows.push(Some(i));
+        all_list_rows.push(Some(i));
     }
     lines.push(Line::default());
-    s.list_rows.push(None);
+    all_list_rows.push(None);
     lines.push(Line::styled("Profiles", Style::new().fg(t.muted).add_modifier(Modifier::BOLD)));
-    s.list_rows.push(None);
+    all_list_rows.push(None);
     if s.names.is_empty() {
         lines.push(Line::styled("  none — press n to add", muted));
-        s.list_rows.push(None);
+        all_list_rows.push(None);
     }
     for (i, (name, state)) in s.names.iter().enumerate() {
         let idx = SETTINGS_PAGES.len() + i;
         let on = s.index == idx;
+        if on {
+            active_line = lines.len();
+        }
         let style = mark(on, !s.form);
         let star = if *name == app.cfg.session.default_profile { "default " } else { "" };
         let (note, color) = match state {
-            Ok(()) => ("ready".to_string(), t.user),
-            Err(e) => (e.clone(), t.warning),
+            Ok(()) => ("● ready".to_string(), t.user),
+            Err(e) => (format!("! {e}"), t.warning),
         };
         let side = format!("{star}{note}");
-        let label = view::clip_width(name, width.saturating_sub(side.len() + 3));
-        let pad = width.saturating_sub(label.chars().count() + side.len() + 2);
+        let label = view::clip_width(name, width.saturating_sub(side.chars().count() + 3));
+        let pad = width.saturating_sub(label.chars().count() + side.chars().count() + 2);
         lines.push(Line::from(vec![Span::styled(format!("  {label}{}", " ".repeat(pad)), style), Span::styled(side, if on && !s.form { style } else { Style::new().fg(color) })]));
-        s.list_rows.push(Some(idx));
+        all_list_rows.push(Some(idx));
     }
-    frame.render_widget(Paragraph::new(lines), list);
+    let list_h = list.height.max(1) as usize;
+    s.list_scroll = s.list_scroll.clamp((active_line + 1).saturating_sub(list_h), active_line).min(lines.len().saturating_sub(list_h));
+    s.list_rows = all_list_rows.into_iter().skip(s.list_scroll).take(list_h).collect();
+    let shown_lines: Vec<Line> = lines.into_iter().skip(s.list_scroll).take(list_h).collect();
+    frame.render_widget(Paragraph::new(shown_lines), list);
 
     // The explanation keeps its place at the bottom, so the form does not jump.
     let [form, about] = Layout::vertical([Constraint::Min(3), Constraint::Length(6)]).areas(right.inner(Margin::new(2, 1)));
@@ -1597,6 +1721,24 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
                     None => now.into(),
                 }
             }
+            (Kind::Surfaces, _) => {
+                let active = theme::Surfaces::from_config(&app.cfg.ui.transparency, &app.cfg.ui.transparent_surfaces).to_names();
+                if active.is_empty() { "none".into() } else { active.join(", ") }
+            }
+            (Kind::Action(act), _) => {
+                let count = match act {
+                    "delete-archived" => app.sessions.iter().filter(|x| x.archived).count(),
+                    "delete-unpinned" => app.sessions.iter().filter(|x| !x.pinned).count(),
+                    _ => app.sessions.len(),
+                };
+                match (act, count) {
+                    (_, 0) => "none".into(),
+                    ("delete-archived", n) => format!("{n} archived"),
+                    ("delete-unpinned", n) => format!("{n} unpinned"),
+                    ("delete-all", n) => format!("{n} chats"),
+                    (_, n) => format!("{n} available"),
+                }
+            }
             (Kind::CompactAt, Some(_)) => {
                 let [a, b, c] = compact_triple(value);
                 format!("{:.0}% / {:.0}% / {:.0}%", a * 100.0, b * 100.0, c * 100.0)
@@ -1625,10 +1767,13 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
             _ => "none".into(),
         };
         let is_mcp = f.key.parts().first().copied() == Some("mcp");
-        let changed = s.is_settings() && !is_mcp && s.changed(f);
-        let style = if on { Style::new().bg(t.surface).fg(t.text).add_modifier(Modifier::BOLD) } else { Style::new().fg(t.text) };
+        let changed = s.is_settings() && !is_mcp && !matches!(f.kind, Kind::Action(_) | Kind::Surfaces) && s.changed(f);
+        let style = if on { t.active_row_style() } else { Style::new().fg(t.text) };
         let color = match (value.is_some(), f.kind) {
             (false, Kind::Model) => t.warning,
+            (_, Kind::Action("delete-all")) => t.error,
+            (_, Kind::Action(_)) => t.warning,
+            (false, Kind::Surfaces) => t.text,
             (false, _) => t.muted,
             _ => t.text,
         };
@@ -1640,8 +1785,8 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
             Span::styled(shown, style.fg(color)),
             Span::styled(note, Style::new().fg(t.warning)),
         ]);
-        if on {
-            line = line.style(Style::new().bg(t.surface));
+        if on && side_bg != canvas_bg {
+            line = line.style(Style::new().bg(side_bg));
         }
         rows.push((line, Some(i)));
     }
@@ -1655,15 +1800,16 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     for (y, (line, _)) in rows.iter().skip(s.scroll).take(height).enumerate() {
         frame.render_widget(line, Rect { y: form.y + y as u16, height: 1, ..form });
     }
-    if more {
-        frame.render_widget(Line::styled("┄ more below ┄", muted).right_aligned(), Rect { y: form.bottom(), height: 1, ..form });
-    }
+    let divider_w = about.width as usize;
+    let suffix = if more { " ┄ more below ┄" } else { "" };
+    let rule = format!("{}{suffix}", "─".repeat(divider_w.saturating_sub(suffix.chars().count())));
+    frame.render_widget(Line::styled(rule, muted), Rect { y: about.y, height: 1, ..about });
     if let Some(f) = s.current() {
         let parts = f.key.parts();
         let is_mcp = parts.first().copied() == Some("mcp");
         let default = get(&s.base, &parts).filter(|v| v.as_str() != Some(""));
         let mut text = vec![Line::raw(f.about.to_string())];
-        if s.is_settings() && !is_mcp {
+        if s.is_settings() && !is_mcp && !matches!(f.kind, Kind::Action(_) | Kind::Surfaces) {
             match default {
                 _ if f.kind == Kind::Prompt => {}
                 Some(d) if s.changed(&f) => text.push(Line::styled(format!("Default: {}. Backspace goes back to it.", view::clip_width(&show(d), 70)), muted)),
@@ -1676,13 +1822,17 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.notice.is_some() {
         view::draw_notice(frame, notice, app);
     }
-    frame.render_widget(Block::new().style(Style::new().bg(t.surface)), keys);
+    frame.render_widget(Block::new().style(Style::new().bg(t.status_bg())), keys);
     let hints: &[(&str, &str)] = if s.form && s.current().is_some_and(|f| f.kind == Kind::Prompt) {
         if s.is_settings() {
             &[("Enter", "edit inline"), ("e", "external editor"), ("Backspace", "default"), ("Esc", "back")]
         } else {
             &[("Enter", "edit inline"), ("e", "external editor"), ("Backspace", "default"), ("l", "see command"), ("u", "use"), ("Esc", "back")]
         }
+    } else if s.form && s.current().is_some_and(|f| matches!(f.kind, Kind::Action(_))) {
+        &[("Enter", "run"), ("Esc", "back")]
+    } else if s.form && s.current().is_some_and(|f| f.kind == Kind::Surfaces) {
+        &[("Enter", "pick surfaces"), ("Esc", "back")]
     } else if s.form {
         if s.is_settings() {
             &[("←→", "change"), ("Enter", "edit"), ("Backspace", "default"), ("Esc", "back")]

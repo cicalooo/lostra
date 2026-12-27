@@ -405,3 +405,30 @@ async fn undo_compare_prompt_notes_and_context() {
     assert!(ctx["tools_count"].as_u64().unwrap() > 0);
     assert!(ctx["used"].as_u64().unwrap() > 0);
 }
+
+#[tokio::test]
+async fn bulk_delete_removes_target_sessions_and_emits_events() {
+    let mut r = rig(32_768).await;
+    let s1 = r.session().await;
+    let s2 = r.call("session.create", json!({})).await["id"].as_str().unwrap().to_string();
+    let s3 = r.call("session.create", json!({})).await["id"].as_str().unwrap().to_string();
+    r.say(&s1, "one").await;
+    r.say(&s2, "two").await;
+    r.say(&s3, "three").await;
+
+    let res = r.call("sessions.delete", json!({"ids": [s1, s2]})).await;
+    assert_eq!(res["deleted"], 2);
+
+    let mut deleted = Vec::new();
+    while deleted.len() < 2 {
+        let e = tokio::time::timeout(Duration::from_secs(5), r.events.recv()).await.expect("timed out").unwrap();
+        if let Event::Deleted { session } = e {
+            deleted.push(session);
+        }
+    }
+    assert!(deleted.contains(&s1) && deleted.contains(&s2));
+
+    let remaining = r.call("sessions", json!({})).await;
+    let ids: Vec<&str> = remaining.as_array().unwrap().iter().filter_map(|s| s["id"].as_str()).collect();
+    assert_eq!(ids, [s3.as_str()]);
+}

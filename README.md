@@ -6,10 +6,10 @@ An encrypted terminal chat for local LLMs on Arch Linux. It manages your local i
 - **Auto-configured profiles.** Point Lostra at a `.ninfer`, `.gguf`, or `.basalt` file and it detects the engine, dense/MoE layout, vision support, speculative decoding, and context size automatically. Your active model choice persists across restarts and chat switches.
 - **Full Settings page.** Configure appearance, chats, compaction, prompts, security, tool permissions, web/media services, engines, and MCP servers directly in the app (`/settings` or `Ctrl+P`).
 - **Three modes.** `default` (ask before changes), `plan` (read-only planning), and `yeet` (full access).
-- **Rich chat workflow.** Foldable thinking and tool cards, branching and side-by-side model comparison, file-edit undo, in-chat and cross-chat search, `@file` mentions, reusable prompt templates, and mouse selection/copying in both the transcript and message box.
+- **Rich chat workflow.** Foldable thinking and tool cards, entry history (`↑`/`↓`), bulk session cleanup in Settings, branching and side-by-side model comparison, file-edit undo, in-chat and cross-chat search, `@file` mentions, reusable prompt templates, and mouse selection/copying in both the transcript and message box.
 - **Files, web, media, and MCP.** Images, PDFs, video frames (plus optional Whisper transcripts), local web search/scraping, sandboxed shell commands, and stdio MCP servers.
 - **Long chats.** Automatic compaction summarises older turns when context fills up while keeping full history on disk.
-- **Themes.** Six built-in themes plus custom TOML or Base16 schemes, previewed live.
+- **Themes & transparency.** Fifteen built-in themes plus `terminal` and custom TOML or Base16 schemes, previewed live, with configurable transparency per surface (`canvas`, `sidebar`, `status`, `cards`, `popups`) and surface tint opacity.
 
 ## Install
 
@@ -57,6 +57,7 @@ Press `F1` for all keys, type `/` for command hints, or press `Ctrl+K` to search
 | Key | Action |
 | --- | --- |
 | `Enter`, `Alt+Enter` | Send message, insert new line (configurable via `ui.send_key`) |
+| `↑`, `↓` | Cycle previous messages and commands in the input box (`Esc` restores draft) |
 | `Esc` | Stop current reply |
 | `Shift+Tab` | Cycle `default`, `plan`, and `yeet` mode |
 | `Ctrl+P` | Open Profiles and Settings |
@@ -82,7 +83,7 @@ The folder where you start `lostra` is open for that window (unless it is `$HOME
 
 ### Notable commands
 
-- `/settings [interface|chats|security|tools|web|engines]` — jump straight to a Settings category.
+- `/settings [interface|chats|security|tools|web|engines]` — jump straight to a Settings category (including transparency in `interface` and bulk/all session deletion in `chats`).
 - `/model [profile]` — switch model; persists across restarts and chat switches.
 - `/prompt`, `/notes`, `/template` — edit chat/profile/shared prompts or `RULES.md` (inline or external editor), scratchpad notes, and reusable templates.
 - `/context` — inspect token usage across prompts, rules, tools, summaries, images, and messages.

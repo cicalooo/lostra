@@ -82,6 +82,7 @@ struct Pick {
     shown: Vec<usize>,
     query: Editor,
     index: usize,
+    multi: Option<HashSet<usize>>,
 }
 
 struct Prompt {
@@ -224,6 +225,7 @@ struct App {
     hint_index: Option<usize>,
     workspace_files: Option<(PathBuf, Instant, Vec<String>)>,
     input: Editor,
+    history: editor::History,
     input_width: usize,
     input_scroll: usize,
     input_drag: bool,
@@ -276,6 +278,7 @@ struct App {
     open_editor: Option<Outside>,
     /// The chat to go back to after unlocking.
     resume: Option<String>,
+    pending_delete: Vec<String>,
     find_query: String,
     find_hits: Vec<(usize, usize, usize)>,
     find_index: usize,
@@ -307,7 +310,7 @@ impl App {
         let cwd = std::env::current_dir()?;
         Ok(Self {
             keymap: Keymap::load(&paths)?,
-            theme: theme::load(&paths, &cfg.ui.theme)?,
+            theme: theme::load_with(&paths, &cfg.ui.theme, theme::Appearance::from_ui(&cfg.ui))?,
             theme_name: cfg.ui.theme.clone(),
             reduced: cfg.ui.reduced_motion || std::env::var_os("NO_COLOR").is_some(),
             cwd_open: opens(&cfg, &cwd),
@@ -330,6 +333,7 @@ impl App {
             show_archived: false,
             view: None,
             input: Editor::default(),
+            history: editor::History::default(),
             input_width: 60,
             input_scroll: 0,
             input_drag: false,
@@ -378,6 +382,7 @@ impl App {
             last_key: (None, Instant::now()),
             open_editor: None,
             resume: None,
+            pending_delete: vec![],
             find_query: String::new(),
             find_hits: vec![],
             find_index: 0,
@@ -684,8 +689,10 @@ impl App {
     /// Read the settings again after they were changed here.
     fn reload_config(&mut self) -> Result<()> {
         self.cfg = Config::load(&self.paths)?;
-        self.theme = theme::load(&self.paths, &self.cfg.ui.theme)?;
+        self.theme = theme::load_with(&self.paths, &self.cfg.ui.theme, theme::Appearance::from_ui(&self.cfg.ui))?;
         self.theme_name = self.cfg.ui.theme.clone();
+        self.cache.clear();
+        self.live_doc = None;
         self.reduced = self.cfg.ui.reduced_motion || std::env::var_os("NO_COLOR").is_some();
         self.cwd_open = opens(&self.cfg, &self.cwd);
         self.ctx = Config::profile(&self.paths, &self.profile_name()).map_or(0, |p| p.ctx);
@@ -752,6 +759,8 @@ impl App {
         self.clear_selection();
         self.profiles = None;
         self.input.take();
+        self.history.clear();
+        self.pending_delete.clear();
         self.draft_dirty = None;
         self.editing = None;
         self.overlay = Overlay::None;
@@ -776,6 +785,7 @@ impl App {
                 self.profile = v.session.profile.clone();
             }
             self.input.set(v.session.draft.clone());
+            self.history.reset();
             self.chips.clear();
             self.editing = None;
             self.folds.clear();
@@ -868,10 +878,15 @@ impl App {
             }
             Event::Deleted { session } => {
                 self.sessions.retain(|s| s.id != session);
+                let count = self.shown_sessions().len();
+                self.side_index = self.side_index.min(count.saturating_sub(1));
                 if mine(&session) {
                     self.view = None;
+                    self.rows = Default::default();
+                    self.cache.clear();
                     self.draft_dirty = None;
                     self.input.take();
+                    self.history.reset();
                     self.chips.clear();
                 }
             }
@@ -1193,6 +1208,7 @@ impl App {
         if k.code == KeyCode::Enter {
             let changed = k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
             if changed == enter_sends {
+                self.history.reset();
                 self.input.insert("\n");
                 return Ok(());
             }
@@ -1204,9 +1220,17 @@ impl App {
         match k.code {
             KeyCode::Esc if self.editing.is_some() => {
                 self.editing = None;
+                self.history.reset();
                 self.input.take();
             }
-            KeyCode::Esc => self.focus = Focus::Transcript,
+            KeyCode::Esc => {
+                if let Some(draft) = self.history.cancel() {
+                    self.input.set(draft);
+                    self.hint_closed = false;
+                } else {
+                    self.focus = Focus::Transcript;
+                }
+            }
             KeyCode::Backspace if self.input.cursor == 0 && !self.chips.is_empty() => {
                 self.chips.pop();
             }
@@ -1217,6 +1241,25 @@ impl App {
                     if shift {
                         self.input.anchor.get_or_insert(self.input.cursor);
                         self.input.cursor = if down { self.input.text.len() } else { 0 };
+                    } else if self.editing.is_none() {
+                        if !down {
+                            if let Some(entry) = self.history.up(&self.input.text) {
+                                let entry = entry.to_string();
+                                self.input.set(entry);
+                                self.hint_for = (self.input.text.clone(), self.input.cursor);
+                                self.hint_closed = true;
+                            } else if !self.history.is_browsing() {
+                                self.focus = Focus::Transcript;
+                            }
+                        } else if let Some(entry) = self.history.down() {
+                            self.input.set(entry);
+                            if self.history.is_browsing() {
+                                self.hint_for = (self.input.text.clone(), self.input.cursor);
+                                self.hint_closed = true;
+                            } else {
+                                self.hint_closed = false;
+                            }
+                        }
                     } else if !down {
                         self.focus = Focus::Transcript;
                     }
@@ -1225,6 +1268,7 @@ impl App {
             KeyCode::PageUp | KeyCode::PageDown => self.scroll_by(if k.code == KeyCode::PageUp { -10 } else { 10 }),
             _ => {
                 if edit(&mut self.input, k) {
+                    self.history.reset();
                     self.draft_dirty = Some(Instant::now());
                 }
             }
@@ -1233,6 +1277,10 @@ impl App {
     }
 
     async fn submit(&mut self) -> Result<()> {
+        self.submit_inner(true).await
+    }
+
+    async fn submit_inner(&mut self, record_history: bool) -> Result<()> {
         let text = self.input.text.trim().to_string();
         if let Some(command) = text.strip_prefix('/')
             && let Some(name) = command.split_whitespace().next().filter(|n| hints::is_word(n))
@@ -1242,6 +1290,9 @@ impl App {
                 return Ok(());
             }
             let rest = command[name.len()..].trim().to_string();
+            if record_history {
+                self.history.push(&text);
+            }
             self.input.take();
             self.draft_dirty = Some(Instant::now());
             return self.act(name, &rest).await;
@@ -1256,6 +1307,9 @@ impl App {
         let id = self.ensure_session().await?;
         let parts: Vec<&Part> = self.chips.iter().flat_map(|c| &c.parts).collect();
         self.client.call("send", json!({"session": id, "text": text, "parts": parts, "edit": self.editing, "scope": self.reach()})).await?;
+        if record_history {
+            self.history.push(&text);
+        }
         self.input.take();
         self.chips.clear();
         self.editing = None;
@@ -1271,7 +1325,7 @@ impl App {
             return Ok(());
         }
         self.input.set(text.into());
-        self.submit().await
+        self.submit_inner(false).await
     }
 
     fn scroll_by(&mut self, by: isize) {
@@ -1368,7 +1422,7 @@ impl App {
     }
 
     async fn overlay_key(&mut self, k: KeyEvent) -> Result<()> {
-        let was_theme = matches!(&self.overlay, Overlay::Pick(p) if p.kind == "theme");
+        let was_theme = matches!(&self.overlay, Overlay::Pick(p) if p.kind == "theme" || p.kind == "transparent-surfaces");
         if let Overlay::Write(w) = &mut self.overlay {
             match combo(&k) {
                 (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
@@ -1453,18 +1507,70 @@ impl App {
                 edit(&mut p.input, k);
             }
             Overlay::Pick(p) => {
-                match k.code {
-                    KeyCode::Enter => {
-                        let chosen = p.shown.get(p.index).map(|i| p.items[*i].value.clone());
+                let mut preview_surfaces: Option<Vec<String>> = None;
+                let mut preview_theme: Option<String> = None;
+                match combo(&k) {
+                    (KeyCode::Enter, _) => {
                         let kind = p.kind;
+                        if let Some(sel) = p.multi.take() {
+                            let values: Vec<String> = p
+                                .items
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| sel.contains(i))
+                                .map(|(_, item)| item.value.clone())
+                                .collect();
+                            self.overlay = Overlay::None;
+                            return self.picked_multi(kind, values).await;
+                        }
+                        let chosen = p.shown.get(p.index).map(|i| p.items[*i].value.clone());
                         self.overlay = Overlay::None;
                         return match chosen {
                             Some(value) => self.picked(kind, value).await,
                             None => Ok(()),
                         };
                     }
-                    KeyCode::Down | KeyCode::Tab => p.index = (p.index + 1).min(p.shown.len().saturating_sub(1)),
-                    KeyCode::Up | KeyCode::BackTab => p.index = p.index.saturating_sub(1),
+                    (KeyCode::Char(' '), KeyModifiers::NONE) if p.multi.is_some() => {
+                        if let (Some(sel), Some(&idx)) = (p.multi.as_mut(), p.shown.get(p.index)) {
+                            if !sel.remove(&idx) {
+                                sel.insert(idx);
+                            }
+                            if p.kind == "transparent-surfaces" {
+                                preview_surfaces = Some(
+                                    p.items
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, _)| sel.contains(i))
+                                        .map(|(_, item)| item.value.clone())
+                                        .collect(),
+                                );
+                            }
+                        }
+                    }
+                    (KeyCode::Char('a'), KeyModifiers::CONTROL) if p.multi.is_some() => {
+                        if let Some(sel) = p.multi.as_mut() {
+                            let all_on = !p.shown.is_empty() && p.shown.iter().all(|i| sel.contains(i));
+                            for &idx in &p.shown {
+                                if all_on {
+                                    sel.remove(&idx);
+                                } else {
+                                    sel.insert(idx);
+                                }
+                            }
+                            if p.kind == "transparent-surfaces" {
+                                preview_surfaces = Some(
+                                    p.items
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, _)| sel.contains(i))
+                                        .map(|(_, item)| item.value.clone())
+                                        .collect(),
+                                );
+                            }
+                        }
+                    }
+                    (KeyCode::Down | KeyCode::Tab, _) => p.index = (p.index + 1).min(p.shown.len().saturating_sub(1)),
+                    (KeyCode::Up | KeyCode::BackTab, _) => p.index = p.index.saturating_sub(1),
                     _ => {
                         if edit(&mut p.query, k) {
                             p.index = 0;
@@ -1484,7 +1590,13 @@ impl App {
                 if p.kind == "theme"
                     && let Some(name) = p.shown.get(p.index).map(|i| p.items[*i].value.clone())
                 {
+                    preview_theme = Some(name);
+                }
+                if let Some(name) = preview_theme {
                     self.set_theme(&name)?;
+                }
+                if let Some(names) = preview_surfaces {
+                    self.preview_surfaces(&names)?;
                 }
             }
         }
@@ -1492,14 +1604,66 @@ impl App {
     }
 
     fn set_theme(&mut self, name: &str) -> Result<()> {
-        self.theme = theme::load(&self.paths, name)?;
+        self.theme = theme::load_with(&self.paths, name, theme::Appearance::from_ui(&self.cfg.ui))?;
         self.theme_name = name.into();
+        self.cache.clear();
+        self.live_doc = None;
+        Ok(())
+    }
+
+    fn preview_surfaces(&mut self, names: &[String]) -> Result<()> {
+        let mode = if names.is_empty() { "off" } else { "custom" };
+        let appearance = theme::Appearance {
+            transparent: theme::Surfaces::from_config(mode, names),
+            surface_opacity: self.cfg.ui.surface_opacity.clamp(0.0, 1.0) as f32,
+        };
+        self.theme = theme::load_with(&self.paths, &self.cfg.ui.theme, appearance)?;
+        self.cache.clear();
+        self.live_doc = None;
         Ok(())
     }
 
     fn pick(&mut self, title: &str, kind: &'static str, items: Vec<Item>) {
+        let index = if kind == "theme" { items.iter().position(|i| i.value == self.theme_name).unwrap_or(0) } else { 0 };
         let shown = (0..items.len()).collect();
-        self.overlay = Overlay::Pick(Pick { title: title.into(), kind, items, shown, query: Editor::default(), index: 0 });
+        self.overlay = Overlay::Pick(Pick { title: title.into(), kind, items, shown, query: Editor::default(), index, multi: None });
+    }
+
+    fn pick_multi(&mut self, title: &str, kind: &'static str, items: Vec<Item>, selected: HashSet<usize>) {
+        let shown = (0..items.len()).collect();
+        self.overlay = Overlay::Pick(Pick { title: title.into(), kind, items, shown, query: Editor::default(), index: 0, multi: Some(selected) });
+    }
+
+    async fn picked_multi(&mut self, kind: &str, values: Vec<String>) -> Result<()> {
+        match kind {
+            "bulk-delete" => {
+                if values.is_empty() {
+                    self.say("No chats selected");
+                } else {
+                    let n = values.len();
+                    let word = if n == 1 { "chat" } else { "chats" };
+                    self.pending_delete = values;
+                    self.prompt(&format!("Delete {n} selected {word}?"), "This cannot be undone. Type delete to confirm.", "bulk-delete", "delete", "", false);
+                }
+            }
+            "transparent-surfaces" => {
+                let mode = if values.is_empty() { "off" } else { "custom" };
+                Config::edit(
+                    &self.paths,
+                    "config.toml",
+                    &[
+                        (&["ui", "transparency"], Some(toml::Value::String(mode.into()))),
+                        (&["ui", "transparent_surfaces"], Some(toml::Value::Array(values.into_iter().map(toml::Value::String).collect()))),
+                    ],
+                )?;
+                self.reload_config()?;
+                if self.profiles.is_some() {
+                    profiles::reload(self);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn prompt(&mut self, title: &str, hint: &str, kind: &'static str, about: &str, value: &str, secret: bool) {
@@ -1584,6 +1748,16 @@ impl App {
             "rename" if !text.trim().is_empty() => self.send("session.update", json!({"session": id, "title": text.trim()}), ""),
             "delete" if text.trim() == "delete" => self.send("session.delete", json!({"session": id}), "Deleted"),
             "delete" => self.say("Not deleted"),
+            "bulk-delete" => {
+                let ids = std::mem::take(&mut self.pending_delete);
+                if text.trim() != about || ids.is_empty() {
+                    self.say("Nothing was deleted");
+                } else {
+                    let n = ids.len();
+                    let word = if n == 1 { "chat" } else { "chats" };
+                    self.send("sessions.delete", json!({"ids": ids}), &format!("Deleted {n} {word}"));
+                }
+            }
             "export" => self.send("export", json!({"session": id, "path": about, "format": "age", "passphrase": text}), &format!("Encrypted export written to {about}")),
             "export-plain" if text.trim() == "yes" => {
                 let format = if about.ends_with(".json") { "json" } else { "markdown" };
@@ -1642,6 +1816,7 @@ impl App {
             let tokens = crate::context::rough_tokens(&text);
             self.chips.push(Chip { label, tokens, parts: vec![Part::Document { name: "pasted text".into(), text }], path: None });
         } else {
+            self.history.reset();
             self.input.insert(&text);
             self.draft_dirty = Some(Instant::now());
         }
@@ -1786,6 +1961,24 @@ impl App {
                 _ => {}
             }
             return Ok(());
+        }
+        if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+            let up = m.kind == MouseEventKind::ScrollUp;
+            match &mut self.overlay {
+                Overlay::Text { scroll, .. } => {
+                    *scroll = if up { scroll.saturating_sub(3) } else { scroll.saturating_add(3) };
+                    return Ok(());
+                }
+                Overlay::Pick(p) => {
+                    p.index = if up { p.index.saturating_sub(1) } else { (p.index + 1).min(p.shown.len().saturating_sub(1)) };
+                    let preview = (p.kind == "theme").then(|| p.shown.get(p.index).map(|i| p.items[*i].value.clone())).flatten();
+                    if let Some(name) = preview {
+                        self.set_theme(&name)?;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
         if !matches!(self.overlay, Overlay::None) {
             return Ok(());

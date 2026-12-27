@@ -87,6 +87,12 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct Ui {
     pub theme: String,
+    #[serde(default = "off_mode")]
+    pub transparency: String,
+    #[serde(default)]
+    pub transparent_surfaces: Vec<String>,
+    #[serde(default = "one")]
+    pub surface_opacity: f64,
     pub reduced_motion: bool,
     pub send_key: String,
     pub images: bool,
@@ -95,6 +101,12 @@ pub struct Ui {
     pub bell: bool,
     #[serde(default)]
     pub editor: String,
+}
+fn off_mode() -> String {
+    "off".into()
+}
+fn one() -> f64 {
+    1.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -323,6 +335,17 @@ impl Config {
         }
         if !["enter", "alt+enter"].contains(&cfg.ui.send_key.as_str()) {
             bail!("ui.send_key must be \"enter\" or \"alt+enter\"");
+        }
+        if !["off", "canvas", "panels", "full", "custom"].contains(&cfg.ui.transparency.as_str()) {
+            bail!("ui.transparency must be \"off\", \"canvas\", \"panels\", \"full\" or \"custom\"");
+        }
+        for s in &cfg.ui.transparent_surfaces {
+            if !["canvas", "sidebar", "status", "cards", "popups"].contains(&s.as_str()) {
+                bail!("unknown surface {s:?} in ui.transparent_surfaces");
+            }
+        }
+        if !(0.0..=1.0).contains(&cfg.ui.surface_opacity) {
+            bail!("ui.surface_opacity must be between 0.0 and 1.0");
         }
         Ok(cfg)
     }
@@ -568,6 +591,37 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
         assert_eq!(std::fs::read_to_string(&target2).unwrap(), "safe");
         assert_eq!(std::fs::metadata(&target2).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn transparency_settings_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = test_paths(dir.path());
+        Config::edit(
+            &p,
+            "config.toml",
+            &[
+                (&["ui", "transparency"], Some(Value::String("custom".into()))),
+                (&["ui", "transparent_surfaces"], Some(Value::Array(vec!["canvas".into(), "sidebar".into()]))),
+                (&["ui", "surface_opacity"], Some(Value::Float(0.65))),
+            ],
+        )
+        .unwrap();
+        let cfg = Config::load(&p).unwrap();
+        assert_eq!(cfg.ui.transparency, "custom");
+        assert_eq!(cfg.ui.transparent_surfaces, ["canvas", "sidebar"]);
+        assert_eq!(cfg.ui.surface_opacity, 0.65);
+
+        Config::set(&p, "config.toml", &["ui", "transparency"], Value::String("glass".into())).unwrap();
+        assert!(Config::load(&p).is_err());
+        Config::set(&p, "config.toml", &["ui", "transparency"], Value::String("custom".into())).unwrap();
+        Config::set(&p, "config.toml", &["ui", "transparent_surfaces"], Value::Array(vec!["bogus".into()])).unwrap();
+        assert!(Config::load(&p).is_err());
+        Config::set(&p, "config.toml", &["ui", "transparent_surfaces"], Value::Array(vec!["canvas".into()])).unwrap();
+        Config::set(&p, "config.toml", &["ui", "surface_opacity"], Value::Float(1.5)).unwrap();
+        assert!(Config::load(&p).is_err());
+        Config::set(&p, "config.toml", &["ui", "surface_opacity"], Value::Float(-0.1)).unwrap();
+        assert!(Config::load(&p).is_err());
     }
 
     #[test]

@@ -1,6 +1,9 @@
 # Lostra defaults. Copy only the keys you want to change to ~/.config/lostra/config.toml.
 [ui]
 theme = "lostra-dusk"
+transparency = "off"          # "off", "canvas", "panels", "full", or "custom"
+transparent_surfaces = []     # used when transparency = "custom": canvas, sidebar, status, cards, popups
+surface_opacity = 1.0         # 0.0 to 1.0: tint strength for cards and panels
 reduced_motion = false
 send_key = "enter"            # "enter" or "alt+enter"; the other one adds a line
 copy_on_select = true         # text selected with the mouse goes straight to the clipboard

@@ -290,6 +290,7 @@ impl App {
                 self.save_draft().await;
                 self.view = None;
                 self.input.take();
+                self.history.reset();
                 self.chips.clear();
                 self.editing = None;
                 (self.focus, self.follow) = (Focus::Input, true);
@@ -399,7 +400,14 @@ impl App {
                 self.prompt("Passphrase of the file", "Leave it empty for a readable export.", "import", &path, "", true);
             }
             "theme" if arg.is_empty() => {
-                let items = theme::names(&self.paths).into_iter().map(|n| Item { label: n.clone(), detail: String::new(), value: n }).collect();
+                let items = theme::names(&self.paths)
+                    .into_iter()
+                    .map(|n| {
+                        let desc = theme::describe(&n);
+                        let detail = if n == self.theme_name { format!("{desc} · current") } else { desc.to_string() };
+                        Item { label: n.clone(), detail, value: n }
+                    })
+                    .collect();
                 self.pick("Theme", "theme", items);
             }
             "theme" => self.picked("theme", arg.into()).await?,
@@ -491,6 +499,7 @@ impl App {
                 let typed = matches!(m.parts.last(), Some(Part::Text { .. }));
                 let kept: Vec<Part> = m.parts[..m.parts.len() - usize::from(typed)].to_vec();
                 self.input.set(if let Some(Part::Text { text }) = m.parts.last() { text.clone() } else { String::new() });
+                self.history.reset();
                 self.chips.clear();
                 if !kept.is_empty() {
                     self.chips.push(Chip { label: "its attachments".into(), tokens: crate::media::parts_tokens(&kept), parts: kept, path: None });

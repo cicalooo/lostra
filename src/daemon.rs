@@ -392,6 +392,29 @@ impl Daemon {
                 self.emit(Event::Deleted { session: id.into() });
                 Ok(Value::Null)
             }
+            "sessions.delete" => {
+                let ids: Vec<String> = p["ids"]
+                    .as_array()
+                    .context("ids must be a list")?
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_string).context("session id must be text"))
+                    .collect::<Result<_>>()?;
+                for sid in &ids {
+                    self.idle_session(sid)?;
+                }
+                lock(&self.background).cancel();
+                {
+                    let mut undos = lock(&self.undos);
+                    for sid in &ids {
+                        undos.remove(sid);
+                    }
+                }
+                let deleted = lock(&db).delete_sessions(&ids)?;
+                for sid in ids {
+                    self.emit(Event::Deleted { session: sid });
+                }
+                Ok(json!({"deleted": deleted}))
+            }
             "session.goto" => {
                 self.idle_session(id)?;
                 let store = lock(&db);

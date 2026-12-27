@@ -2,6 +2,82 @@
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+const MAX_HISTORY: usize = 200;
+
+#[derive(Default, Clone)]
+pub struct History {
+    entries: Vec<String>,
+    index: Option<usize>,
+    draft: String,
+}
+
+impl History {
+    pub fn push(&mut self, text: &str) {
+        let trimmed = text.trim();
+        self.index = None;
+        self.draft.clear();
+        if trimmed.is_empty() || self.entries.last().is_some_and(|last| last == text) {
+            return;
+        }
+        if self.entries.len() >= MAX_HISTORY {
+            self.entries.remove(0);
+        }
+        self.entries.push(text.to_string());
+    }
+
+    pub fn up(&mut self, current: &str) -> Option<&str> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let next = match self.index {
+            None => {
+                self.draft = current.to_string();
+                self.entries.len() - 1
+            }
+            Some(0) => return None,
+            Some(i) => i - 1,
+        };
+        self.index = Some(next);
+        Some(&self.entries[next])
+    }
+
+    pub fn down(&mut self) -> Option<String> {
+        let i = self.index?;
+        if i + 1 < self.entries.len() {
+            self.index = Some(i + 1);
+            Some(self.entries[i + 1].clone())
+        } else {
+            self.index = None;
+            Some(std::mem::take(&mut self.draft))
+        }
+    }
+
+    pub fn cancel(&mut self) -> Option<String> {
+        self.index?;
+        self.index = None;
+        Some(std::mem::take(&mut self.draft))
+    }
+
+    pub fn reset(&mut self) {
+        self.index = None;
+        self.draft.clear();
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.index = None;
+        self.draft.clear();
+    }
+
+    pub fn is_browsing(&self) -> bool {
+        self.index.is_some()
+    }
+
+    pub fn position(&self) -> Option<(usize, usize)> {
+        self.index.map(|i| (i + 1, self.entries.len()))
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Editor {
     pub text: String,
@@ -250,5 +326,49 @@ mod tests {
         assert_eq!(&e.text[a..b], "foo/bar baz");
         e.set("abcdef\nxy".into());
         assert_eq!(e.offset_at(4, 2, 1), 8);
+    }
+
+    #[test]
+    fn history_cycles_deduplicates_restores_draft_and_caps() {
+        let mut h = History::default();
+        assert_eq!(h.up("draft"), None);
+        assert_eq!(h.down(), None);
+        assert_eq!(h.cancel(), None);
+
+        h.push("   ");
+        h.push("first");
+        h.push("first");
+        h.push("second");
+        assert!(!h.is_browsing());
+        assert_eq!(h.position(), None);
+
+        assert_eq!(h.up("wip"), Some("second"));
+        assert_eq!(h.position(), Some((2, 2)));
+        assert_eq!(h.up("second"), Some("first"));
+        assert_eq!(h.position(), Some((1, 2)));
+        assert_eq!(h.up("first"), None);
+        assert!(h.is_browsing());
+
+        assert_eq!(h.down(), Some("second".into()));
+        assert_eq!(h.down(), Some("wip".into()));
+        assert!(!h.is_browsing());
+        assert_eq!(h.down(), None);
+
+        assert_eq!(h.up("keep me"), Some("second"));
+        assert_eq!(h.cancel(), Some("keep me".into()));
+        assert!(!h.is_browsing());
+
+        assert_eq!(h.up("temp"), Some("second"));
+        h.reset();
+        assert!(!h.is_browsing());
+        assert_eq!(h.up("again"), Some("second"));
+        h.clear();
+        assert_eq!(h.up("after clear"), None);
+
+        for i in 0..(MAX_HISTORY + 5) {
+            h.push(&format!("entry {i}"));
+        }
+        assert_eq!(h.up(""), Some(format!("entry {}", MAX_HISTORY + 4).as_str()));
+        assert_eq!(h.position(), Some((MAX_HISTORY, MAX_HISTORY)));
     }
 }

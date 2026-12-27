@@ -11,7 +11,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 use std::rc::Rc;
@@ -623,9 +623,11 @@ pub fn layout(app: &mut App, width: usize) {
 pub fn draw(f: &mut Frame, app: &mut App) {
     let t = app.theme;
     let area = f.area();
-    f.render_widget(Block::new().style(Style::new().bg(t.background).fg(t.text)), area);
+    f.render_widget(Block::new().style(Style::new().bg(t.canvas_bg()).fg(t.text)), area);
     if area.width < 24 || area.height < 8 {
-        f.render_widget(Paragraph::new("Make the window larger"), area);
+        let msg = format!("Window is {}×{}\nResize to at least 24×8", area.width, area.height);
+        let rect = centered(area, area.width, 2.min(area.height));
+        f.render_widget(Paragraph::new(msg).centered().style(Style::new().fg(t.muted)), rect);
         return;
     }
     if let Some(gate) = &app.gate {
@@ -643,21 +645,28 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if side > 0 {
         draw_sidebar(f, list, app);
     }
-    let inner = main.width.saturating_sub(4) as usize;
+    let [body, status] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(main);
+    let content = if body.width > 124 {
+        let pad = (body.width - 120) / 2;
+        Rect { x: body.x + pad, width: 120, ..body }
+    } else {
+        body
+    };
+    let inner = content.width.saturating_sub(4) as usize;
     let input_rows = if app.approval().is_some() { 0 } else { app.input.lines(inner).len().clamp(1, 10) as u16 };
     let chips = u16::from(!app.chips.is_empty() || app.editing.is_some());
     let approval = app.approval().map(|a| (a.preview.lines().count() as u16 + 5 + a.folders.len() as u16).clamp(7, (area.height / 2).max(7)));
     let bottom = approval.unwrap_or(input_rows + 2 + chips);
-    let said = notice_lines(app, main.width.saturating_sub(4)).clamp(1, 6.min(area.height / 4).max(1));
-    let [transcript, notice, box_area, status] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(said), Constraint::Length(bottom), Constraint::Length(1)]).areas(main);
+    let said = notice_lines(app, content.width.saturating_sub(4)).clamp(1, 6.min(area.height / 4).max(1));
+    let [transcript, notice, box_area] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(said), Constraint::Length(bottom)]).areas(content);
     draw_transcript(f, transcript, app);
     draw_notice(f, notice, app);
     if approval.is_some() {
         draw_approval(f, box_area, app);
     } else {
         draw_input(f, box_area, chips, app);
-        draw_hints(f, main, box_area, app);
+        draw_hints(f, content, box_area, app);
     }
     draw_status(f, status, app);
     draw_overlay(f, area, app);
@@ -668,7 +677,7 @@ fn framed(title: &str, color: ratatui::style::Color, t: &Theme) -> Block<'static
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(color))
         .title(Span::styled(format!(" {title} "), Style::new().fg(color).add_modifier(Modifier::BOLD)))
-        .style(Style::new().bg(t.background).fg(t.text))
+        .style(Style::new().bg(t.popup_bg()).fg(t.text))
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -740,14 +749,39 @@ fn age_short(updated: i64) -> String {
 fn draw_sidebar(f: &mut Frame, area: Rect, app: &mut App) {
     let t = app.theme;
     let focused = app.focus == Focus::Sidebar;
-    f.render_widget(Block::new().style(Style::new().bg(t.surface)), area);
-    let inner = area.inner(Margin::new(1, 0));
+    let bg = t.sidebar_bg();
+    let block = if bg == t.canvas_bg() {
+        Block::new().borders(Borders::RIGHT).border_style(Style::new().fg(t.muted)).style(Style::new().bg(bg))
+    } else {
+        Block::new().style(Style::new().bg(bg))
+    };
+    let inner = block.inner(area).inner(Margin::new(1, 0));
+    f.render_widget(block, area);
     let width = inner.width as usize;
-    let filter = if app.filter.is_empty() && !app.filtering { "Chats".to_string() } else { format!("/{}{}", app.filter, if app.filtering { "▍" } else { "" }) };
-    let mut lines = vec![(Line::styled(filter, Style::new().fg(if focused { t.accent } else { t.muted }).add_modifier(Modifier::BOLD)), None)];
-    let mut group = "";
     let shown = app.shown_sessions();
+    let heading = if app.filter.is_empty() && !app.filtering {
+        if app.show_archived {
+            format!("Archived ({})", shown.len())
+        } else {
+            format!("Chats ({})", shown.len())
+        }
+    } else {
+        format!("/{}{}", app.filter, if app.filtering { "▍" } else { "" })
+    };
+    let mut lines = vec![(Line::styled(heading, Style::new().fg(if focused { t.accent } else { t.muted }).add_modifier(Modifier::BOLD)), None)];
+    let mut group = "";
     let mut selected_row = 0;
+    if shown.is_empty() {
+        lines.push((Line::default(), None));
+        let empty = if !app.filter.is_empty() {
+            "No matches"
+        } else if app.show_archived {
+            "No archived chats"
+        } else {
+            "No chats yet"
+        };
+        lines.push((Line::styled(empty, Style::new().fg(t.muted)), None));
+    }
     for (i, s) in shown.iter().enumerate() {
         let g = super::group(s);
         if g != group {
@@ -762,8 +796,10 @@ fn draw_sidebar(f: &mut Frame, area: Rect, app: &mut App) {
         let mut style = Style::new().fg(if open { t.accent } else { t.text });
         let mut meta_style = Style::new().fg(t.muted);
         if selected {
-            style = style.bg(t.accent).fg(t.background);
+            style = t.selected_style();
             meta_style = style;
+            selected_row = lines.len();
+        } else if open && !focused {
             selected_row = lines.len();
         }
         let age = age_short(s.updated);
@@ -795,28 +831,39 @@ fn draw_empty(f: &mut Frame, area: Rect, app: &App) {
         _ => "not opened: too wide; use /cd or /allow",
     };
     let effort = app.view.as_ref().map_or("high", |v| v.session.think.as_str());
-    let row = |a: String, b: String| Line::from(vec![Span::styled(format!("{a:<24}"), Style::new().fg(t.text)), Span::styled(b, muted)]);
-    let profile_row = {
-        let name = app.profile_name();
-        if name.is_empty() {
-            row("No model yet".into(), "press Ctrl+P and n to add a model file".into())
-        } else {
-            row(name, format!("{} context, thinking {effort}", tokens(app.ctx)))
-        }
+    let name = app.profile_name();
+    let (prof_label, prof_desc) = if name.is_empty() {
+        ("No model yet".into(), "press Ctrl+P and n to add a model file".into())
+    } else {
+        (name, format!("{} context, thinking {effort}", tokens(app.ctx)))
     };
+    let cwd_label = clip_width(&cwd, 23);
+    let entries = [
+        (prof_label, prof_desc, t.text),
+        (cwd_label, folder.into(), t.text),
+        (String::new(), String::new(), t.text),
+        ("/".into(), "every command, explained as you type".into(), t.accent),
+        ("↑/↓".into(), "cycle previous messages and commands".into(), t.accent),
+        ("Shift+Tab".into(), "switch between default, plan and yeet mode".into(), t.accent),
+        ("Ctrl+P".into(), "models, sampling and prompts".into(), t.accent),
+        ("/settings".into(), "themes, transparency and session cleanup".into(), t.accent),
+        ("F1".into(), "all keybindings".into(), t.accent),
+    ];
+    let col = entries.iter().map(|(a, _, _)| a.width()).max().unwrap_or(14).clamp(12, 24) + 2;
     let mut lines = vec![
         Line::styled("What do you need?", Style::new().fg(t.accent).add_modifier(Modifier::BOLD)),
         Line::default(),
-        profile_row,
-        row(clip_width(&cwd, 23), folder.into()),
-        Line::default(),
-        row("/".into(), "every command, explained as you type".into()),
-        row("Shift+Tab".into(), "switch between default, plan and yeet mode".into()),
-        row("Ctrl+P".into(), "models, sampling and prompts".into()),
-        row("/settings".into(), "every Lostra setting".into()),
     ];
+    for (a, b, color) in entries {
+        if a.is_empty() && b.is_empty() {
+            lines.push(Line::default());
+        } else {
+            let pad = " ".repeat(col.saturating_sub(a.width()));
+            lines.push(Line::from(vec![Span::styled(format!("{a}{pad}"), Style::new().fg(color)), Span::styled(b, muted)]));
+        }
+    }
     if let State::Failed { error } = &app.engine {
-        lines.extend([Line::default(), Line::styled(clip(error, 500), Style::new().fg(t.error))]);
+        lines.extend([Line::default(), Line::styled(format!("✗ {}", clip(error, 500)), Style::new().fg(t.error))]);
     }
     let y = area.height.saturating_sub(lines.len() as u16) / 3;
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), Rect { y: area.y + y, height: area.height - y, ..area });
@@ -844,10 +891,8 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
     }
     let focused = app.focus == Focus::Transcript;
     let selection = app.selection_range();
-    let chosen = mix(t.background, t.accent, 0.38);
-    let chosen = if chosen == t.background { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new().bg(chosen) };
-    let here = mix(t.background, t.accent, 0.22);
-    let here = if here == t.background { t.surface } else { here };
+    let chosen = t.selection_style(Style::new());
+    let here = t.cursor_bg();
     let mut images: Vec<(Rect, String)> = Vec::new();
     for y in 0..height.min(app.rows.total) {
         let at = app.scroll + y;
@@ -884,7 +929,7 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
                         let x = (inner.x + c0 as u16).min(inner.right());
                         let w = (inner.x + c1 as u16).min(inner.right()).saturating_sub(x);
                         let st = if hi == app.find_index {
-                            Style::new().bg(t.warning).fg(t.background).add_modifier(Modifier::BOLD)
+                            t.warn_badge_style()
                         } else {
                             Style::new().bg(mix(t.background, t.warning, 0.35))
                         };
@@ -907,15 +952,16 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
             let text = format!(" {left} more ↓ ");
             let w = text.width() as u16;
             let rect = Rect::new(inner.right().saturating_sub(w), inner.bottom() - 1, w, 1);
-            f.render_widget(Line::styled(text, Style::new().bg(t.accent).fg(t.background)), rect);
+            f.render_widget(Line::styled(text, t.selected_style()), rect);
         }
     }
 }
 
 fn notice_text(app: &App) -> Option<Paragraph<'_>> {
     let (text, error, _) = app.notice.as_ref()?;
+    let prefix = if *error { "✗ " } else { "• " };
     let style = Style::new().fg(if *error { app.theme.error } else { app.theme.warning });
-    Some(Paragraph::new(text.trim()).style(style).wrap(Wrap { trim: true }))
+    Some(Paragraph::new(format!("{prefix}{}", text.trim())).style(style).wrap(Wrap { trim: true }))
 }
 
 /// Errors can need several rows: an engine that does not start says why in its last lines.
@@ -924,12 +970,52 @@ pub fn notice_lines(app: &App, width: u16) -> u16 {
 }
 
 pub fn draw_notice(f: &mut Frame, area: Rect, app: &App) {
+    let inner = area.inner(Margin::new(2, 0));
     if let Some(text) = notice_text(app) {
-        let area = area.inner(Margin::new(2, 0));
         // The end of a long message is the part that explains it.
-        let skip = (text.line_count(area.width) as u16).saturating_sub(area.height);
-        f.render_widget(text.scroll((skip, 0)), area);
+        let skip = (text.line_count(inner.width) as u16).saturating_sub(inner.height);
+        f.render_widget(text.scroll((skip, 0)), inner);
+        return;
     }
+    if app.profiles.is_some() || app.approval().is_some() {
+        return;
+    }
+    let t = &app.theme;
+    let muted = Style::new().fg(t.muted);
+    let key_st = Style::new().fg(t.accent);
+    let history_label;
+    let pairs: Vec<(&str, &str)> = match app.focus {
+        Focus::Input => {
+            if let Some((at, total)) = app.history.position() {
+                history_label = format!("history {at}/{total}");
+                vec![("↑/↓", &history_label), ("Esc", "draft"), ("Enter", "send")]
+            } else {
+                let send = if app.cfg.ui.send_key == "enter" { "Enter" } else { "Alt+Enter" };
+                vec![("/", "commands"), ("↑/↓", "history"), (send, "send"), ("Shift+Tab", "mode"), ("Tab", "focus"), ("F1", "keys")]
+            }
+        }
+        Focus::Transcript if app.select.is_some() => vec![("hjkl", "move"), ("y", "copy"), ("Esc", "cancel")],
+        Focus::Transcript => vec![("j/k", "scroll"), ("e", "edit"), ("r", "retry"), ("y", "copy"), ("Tab", "focus"), ("Esc", "write")],
+        Focus::Sidebar if app.filtering => vec![("type", "filter"), ("Enter", "keep"), ("Esc", "clear")],
+        Focus::Sidebar => vec![("j/k", "move"), ("Enter", "open"), ("/", "filter"), ("p", "pin"), ("d", "delete"), ("a", "archived"), ("Tab", "focus")],
+    };
+    let mut spans = Vec::new();
+    let mut used = 0usize;
+    let limit = inner.width as usize;
+    for (i, (k, desc)) in pairs.iter().enumerate() {
+        let sep = if i == 0 { "" } else { "  ·  " };
+        let piece_w = sep.width() + k.width() + 1 + desc.width();
+        if used + piece_w > limit {
+            break;
+        }
+        if !sep.is_empty() {
+            spans.push(Span::styled(sep, muted));
+        }
+        spans.push(Span::styled(*k, key_st));
+        spans.push(Span::styled(format!(" {desc}"), muted));
+        used += piece_w;
+    }
+    f.render_widget(Line::from(spans), inner);
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1074,7 +1160,7 @@ fn draw_input(f: &mut Frame, area: Rect, chips: u16, app: &mut App) {
             spans.push(Span::styled("Editing an earlier message, Esc cancels  ", Style::new().fg(t.warning)));
         }
         for c in &app.chips {
-            spans.push(Span::styled(format!(" {}  {} ", c.label, tokens(c.tokens)), Style::new().bg(t.surface).fg(t.tool)));
+            spans.push(Span::styled(format!(" {}  {} ", c.label, tokens(c.tokens)), Style::new().bg(t.chip_bg()).fg(t.tool)));
             spans.push(Span::raw(" "));
         }
         f.render_widget(Line::from(spans), Rect { height: 1, ..inner });
@@ -1096,8 +1182,7 @@ fn draw_input(f: &mut Frame, area: Rect, chips: u16, app: &mut App) {
     app.input_scroll = skip;
     let command = app.input.text.starts_with('/') && app.input.text.split_whitespace().next().is_some_and(|w| ACTIONS.iter().any(|a| a.scope == Scope::Global && a.name == &w[1..]));
     let style = if command { Style::new().fg(t.accent) } else { Style::new() };
-    let chosen = mix(t.background, t.accent, 0.38);
-    let chosen = if chosen == t.background { style.add_modifier(Modifier::REVERSED) } else { style.bg(chosen) };
+    let chosen = t.selection_style(style);
     let lines = editor_lines(&app.input, width, skip, style, chosen);
     f.render_widget(Paragraph::new(lines), field);
     if focused && matches!(app.overlay, Overlay::None) {
@@ -1122,36 +1207,43 @@ fn draw_hints(f: &mut Frame, main: Rect, below: Rect, app: &mut App) {
         }
         None => ("No command starts like this".into(), "Type / alone to see them all.".into()),
     };
+    let title = if found.at_mention { " Files " } else if found.action.is_some() { " Options " } else { " Commands " };
     let width = below.width.saturating_sub(2);
+    let inner_w = width.saturating_sub(4);
     let text = Paragraph::new(vec![
         Line::styled(usage, Style::new().fg(t.accent)),
         Line::styled(more, Style::new().fg(t.text)),
     ])
     .wrap(Wrap { trim: true });
-    let explain = text.line_count(width.saturating_sub(2)) as u16;
+    let explain = text.line_count(inner_w.max(1)) as u16;
     let rule = u16::from(shown > 0);
-    let height = (shown as u16 + rule + explain).min(below.y.saturating_sub(main.y));
+    let height = (shown as u16 + rule + explain + 2).min(below.y.saturating_sub(main.y));
     let rect = Rect { x: below.x + 1, y: below.y - height, width, height };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(t.muted))
+        .title(Span::styled(title, Style::new().fg(t.accent).add_modifier(Modifier::BOLD)))
+        .style(Style::new().bg(t.hint_bg()).fg(t.text));
     f.render_widget(Clear, rect);
-    f.render_widget(Block::new().style(Style::new().bg(t.surface).fg(t.text)), rect);
-    let inner = rect.inner(Margin::new(1, 0));
+    let inner = block.inner(rect).inner(Margin::new(1, 0));
+    f.render_widget(block, rect);
     let column = hints.iter().map(|h| h.label.width()).max().unwrap_or(0).min(inner.width as usize / 2);
     for (y, (i, h)) in hints.iter().enumerate().skip(skip).take(shown).enumerate() {
         let on = Some(i) == marked;
-        let style = if on { Style::new().bg(t.accent).fg(t.background) } else { Style::new().fg(t.text) };
+        let style = if on { t.selected_style() } else { Style::new().fg(t.text) };
         let side = if on { style } else { Style::new().fg(t.muted) };
         let label = format!("{:<column$}  ", clip_width(&h.label, column));
         let about = clip_width(&h.about, (inner.width as usize).saturating_sub(label.width()));
         let pad = (inner.width as usize).saturating_sub(label.width() + about.width());
         let line = Line::from(vec![Span::styled(label, style), Span::styled(about, side), Span::styled(" ".repeat(pad), style)]);
-        f.render_widget(line, Rect { y: rect.y + y as u16, height: 1, ..inner });
+        f.render_widget(line, Rect { y: inner.y + y as u16, height: 1, ..inner });
     }
     if rule > 0 {
         let more = if hints.len() > shown { format!(" {} of {}", marked.map_or(1, |m| m + 1), hints.len()) } else { String::new() };
         let line = format!("{}{more}", "┄".repeat((inner.width as usize).saturating_sub(more.width())));
-        f.render_widget(Line::styled(line, Style::new().fg(t.muted)), Rect { y: rect.y + shown as u16, height: 1, ..inner });
+        f.render_widget(Line::styled(line, Style::new().fg(t.muted)), Rect { y: inner.y + shown as u16, height: 1, ..inner });
     }
-    f.render_widget(text, Rect { y: rect.y + shown as u16 + rule, height: height.saturating_sub(shown as u16 + rule), ..inner });
+    f.render_widget(text, Rect { y: inner.y + shown as u16 + rule, height: inner.height.saturating_sub(shown as u16 + rule), ..inner });
 }
 
 fn draw_approval(f: &mut Frame, area: Rect, app: &App) {
@@ -1192,7 +1284,7 @@ fn draw_approval(f: &mut Frame, area: Rect, app: &App) {
 
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     let t = &app.theme;
-    f.render_widget(Block::new().style(Style::new().bg(t.surface)), area);
+    f.render_widget(Block::new().style(Style::new().bg(t.status_bg())), area);
     let muted = Style::new().fg(t.muted);
     let profile = app.profile_name();
     let mut left = vec![
@@ -1203,6 +1295,11 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
             Span::styled(profile, Style::new().fg(t.accent))
         },
     ];
+    match app.mode {
+        Mode::Default => {}
+        Mode::Plan => left.push(Span::styled("  PLAN", Style::new().fg(t.tool).add_modifier(Modifier::BOLD))),
+        Mode::Yeet => left.push(Span::styled("  YEET", Style::new().fg(t.error).add_modifier(Modifier::BOLD))),
+    }
     let folder = format!("  {}", clip_width(&tilde(&app.cwd.display().to_string()), 28));
     if let Some(v) = &app.view {
         if v.session.think != "high" {
@@ -1229,7 +1326,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         State::Stopped => ("○ off", t.muted),
         State::Starting { .. } => ("◌ loading", t.warning),
         State::Ready { .. } => ("● ready", t.user),
-        State::Failed { .. } => ("● failed", t.error),
+        State::Failed { .. } => ("✗ failed", t.error),
     };
     let mut right = Vec::new();
     if let Some((used, total)) = app.vram {
@@ -1261,27 +1358,49 @@ fn draw_overlay(f: &mut Frame, area: Rect, app: &mut App) {
             f.render_widget(Clear, rect);
             f.render_widget(framed(title, t.accent, &t), rect);
             let inner = rect.inner(Margin::new(2, 1));
+            let [content, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
             let body = Paragraph::new(text.as_str()).wrap(Wrap { trim: false });
-            *scroll = (*scroll).min((body.line_count(inner.width) as u16).saturating_sub(inner.height));
-            f.render_widget(body.scroll((*scroll, 0)), inner);
+            let total = body.line_count(content.width.max(1));
+            let view_h = content.height as usize;
+            *scroll = (*scroll).min(total.saturating_sub(view_h) as u16);
+            f.render_widget(body.scroll((*scroll, 0)), content);
+            let left = "j/k scroll · PgUp/PgDn page · Esc close";
+            let range = if total > view_h {
+                let from = *scroll as usize + 1;
+                let to = (from + view_h - 1).min(total);
+                format!("{from}–{to} of {total}")
+            } else {
+                String::new()
+            };
+            let pad = (foot.width as usize).saturating_sub(left.width() + range.width());
+            f.render_widget(
+                Line::from(vec![Span::styled(left, Style::new().fg(t.muted)), Span::raw(" ".repeat(pad)), Span::styled(range, Style::new().fg(t.muted))]),
+                foot,
+            );
         }
         Overlay::Prompt(p) => {
-            let rect = centered(area, 70, 6);
+            let max_w = 70u16.min(area.width);
+            let hint_lines = Paragraph::new(p.hint.as_str()).wrap(Wrap { trim: false }).line_count(max_w.saturating_sub(6).max(1)) as u16;
+            let rect = centered(area, max_w, (hint_lines + 6).clamp(7, area.height));
             f.render_widget(Clear, rect);
             f.render_widget(framed(&p.title, t.accent, &t), rect);
             let inner = rect.inner(Margin::new(2, 1));
-            if inner.height < 4 {
+            if inner.height < 3 {
                 return;
             }
             let shown = if p.secret { "•".repeat(p.input.text.chars().count()) } else { p.input.text.clone() };
-            let width = inner.width as usize - 1;
+            let width = inner.width.saturating_sub(3) as usize;
             // Show the end of a long value, where the cursor is.
             let skip = shown.chars().count().saturating_sub(width);
             let shown: String = shown.chars().skip(skip).collect();
-            f.render_widget(Line::raw(shown.clone()), Rect { y: inner.y + 1, height: 1, ..inner });
-            f.render_widget(Line::styled(p.hint.clone(), Style::new().fg(t.muted)), Rect { y: inner.y + 3, height: 1, ..inner });
+            f.render_widget(Line::from(vec![Span::styled("› ", Style::new().fg(t.accent)), Span::raw(shown.clone())]), Rect { y: inner.y + 1, height: 1, ..inner });
+            let hint_y = (inner.y + 3).min(inner.bottom().saturating_sub(1));
+            f.render_widget(
+                Paragraph::new(p.hint.as_str()).style(Style::new().fg(t.muted)).wrap(Wrap { trim: false }),
+                Rect { y: hint_y, height: inner.bottom().saturating_sub(hint_y), ..inner },
+            );
             let before = if skip > 0 || p.secret { shown.width() } else { p.input.text[..p.input.cursor].width() };
-            f.set_cursor_position(Position::new(inner.x + before as u16, inner.y + 1));
+            f.set_cursor_position(Position::new((inner.x + 2 + before as u16).min(inner.right().saturating_sub(1)), inner.y + 1));
         }
         Overlay::Write(w) => {
             let rect = unroll(centered(area, 92, area.height.saturating_sub(4)));
@@ -1299,8 +1418,7 @@ fn draw_overlay(f: &mut Frame, area: Rect, app: &mut App) {
                 w.scroll = w.scroll.clamp((y + 1).saturating_sub(bh), y);
             }
             w.scroll = w.scroll.min(total.saturating_sub(bh));
-            let chosen = mix(t.background, t.accent, 0.38);
-            let chosen = if chosen == t.background { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new().bg(chosen) };
+            let chosen = t.selection_style(Style::new());
             let lines = editor_lines(&w.input, w.width, w.scroll, Style::new(), chosen);
             f.render_widget(Paragraph::new(lines), body);
             f.render_widget(Line::styled(w.hint.clone(), Style::new().fg(t.muted)), foot);
@@ -1309,27 +1427,50 @@ fn draw_overlay(f: &mut Frame, area: Rect, app: &mut App) {
             }
         }
         Overlay::Pick(p) => {
-            let rect = unroll(centered(area, 84, (p.shown.len() as u16 + 4).clamp(8, area.height.saturating_sub(4).max(8))));
+            let rect = unroll(centered(area, 84, (p.shown.len() as u16 + 5).clamp(9, area.height.saturating_sub(4).max(9))));
             f.render_widget(Clear, rect);
             f.render_widget(framed(&p.title, t.accent, &t), rect);
             let inner = rect.inner(Margin::new(2, 1));
-            f.render_widget(Line::from(vec![Span::styled("› ", Style::new().fg(t.accent)), Span::raw(p.query.text.clone())]), Rect { height: 1, ..inner });
-            let rows = inner.height.saturating_sub(1) as usize;
+            let [query_row, list_area, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+            let count = format!("{} of {}", p.shown.len(), p.items.len());
+            let q_pad = (query_row.width as usize).saturating_sub(2 + p.query.text.width() + count.width());
+            f.render_widget(
+                Line::from(vec![
+                    Span::styled("› ", Style::new().fg(t.accent)),
+                    Span::raw(p.query.text.clone()),
+                    Span::raw(" ".repeat(q_pad)),
+                    Span::styled(count, Style::new().fg(t.muted)),
+                ]),
+                query_row,
+            );
+            let rows = list_area.height as usize;
             let skip = (p.index + 1).saturating_sub(rows);
             for (y, i) in p.shown.iter().skip(skip).take(rows).enumerate() {
                 let item = &p.items[*i];
                 let on = y + skip == p.index;
-                let rect = Rect { y: inner.y + 1 + y as u16, height: 1, ..inner };
-                let (main, side) = if on { (Style::new().bg(t.accent).fg(t.background), Style::new().bg(t.accent).fg(t.background)) } else { (Style::new(), Style::new().fg(t.muted)) };
-                let label = clip_width(&item.label, inner.width as usize);
-                let detail = clip_width(&item.detail, (inner.width as usize).saturating_sub(label.width() + 2));
-                let pad = (inner.width as usize).saturating_sub(label.width() + detail.width());
-                f.render_widget(Line::from(vec![Span::styled(label, main), Span::styled(" ".repeat(pad), main), Span::styled(detail, side)]), rect);
+                let row_rect = Rect { y: list_area.y + y as u16, height: 1, ..list_area };
+                let (main, side) = if on { (t.selected_style(), t.selected_style()) } else { (Style::new().fg(t.text), Style::new().fg(t.muted)) };
+                let check = match &p.multi {
+                    Some(sel) if sel.contains(i) => "☑ ",
+                    Some(_) => "☐ ",
+                    None => "",
+                };
+                let avail = (list_area.width as usize).saturating_sub(check.width());
+                let label = clip_width(&item.label, avail);
+                let detail = clip_width(&item.detail, avail.saturating_sub(label.width() + 2));
+                let pad = avail.saturating_sub(label.width() + detail.width());
+                f.render_widget(Line::from(vec![Span::styled(check, main), Span::styled(label, main), Span::styled(" ".repeat(pad), main), Span::styled(detail, side)]), row_rect);
             }
             if p.shown.is_empty() {
-                f.render_widget(Line::styled("Nothing matches", Style::new().fg(t.muted)), Rect { y: inner.y + 1, height: 1, ..inner });
+                f.render_widget(Line::styled("Nothing matches", Style::new().fg(t.muted)), Rect { height: 1, ..list_area });
             }
-            f.set_cursor_position(Position::new(inner.x + 2 + p.query.text.width() as u16, inner.y));
+            let footer = if let Some(sel) = &p.multi {
+                format!("Space toggle · Ctrl+A all · Enter apply ({}) · Esc cancel", sel.len())
+            } else {
+                "↑↓ move · Enter select · Esc cancel".into()
+            };
+            f.render_widget(Line::styled(clip_width(&footer, foot.width as usize), Style::new().fg(t.muted)), foot);
+            f.set_cursor_position(Position::new((query_row.x + 2 + p.query.text.width() as u16).min(query_row.right().saturating_sub(1)), query_row.y));
         }
     }
 }

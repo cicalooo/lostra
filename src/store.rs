@@ -287,16 +287,32 @@ impl Store {
     }
 
     pub fn delete_session(&self, id: &str) -> Result<()> {
-        let files: Vec<String> =
-            self.db.prepare("SELECT id FROM blobs WHERE session=?1")?.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        self.delete_sessions(&[id.to_string()])?;
+        Ok(())
+    }
+
+    pub fn delete_sessions(&self, ids: &[String]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut q = self.db.prepare("SELECT id FROM blobs WHERE session=?1")?;
+        let mut files = Vec::new();
+        for id in ids {
+            let found = q.query_map([id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            files.extend(found);
+        }
+        drop(q);
         let tx = self.db.unchecked_transaction()?;
-        tx.execute("DELETE FROM messages_fts WHERE session=?1", [id])?;
-        tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+        let mut deleted = 0usize;
+        for id in ids {
+            tx.execute("DELETE FROM messages_fts WHERE session=?1", [id])?;
+            deleted += tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+        }
         tx.commit()?;
         for file in files {
             let _ = std::fs::remove_file(self.blobs.join(file));
         }
-        Ok(())
+        Ok(deleted)
     }
 
     // Messages
@@ -607,6 +623,24 @@ mod tests {
         assert!(store.search("zebra", None, 5).unwrap().is_empty());
         assert!(!dir.path().join("blobs").join(blob).exists());
         assert!(store.tree(&s.id).unwrap().is_empty());
+
+        let s1 = store.create_session("p", "high", true).unwrap();
+        let s2 = store.create_session("p", "high", true).unwrap();
+        let s3 = store.create_session("p", "high", true).unwrap();
+        let b1 = store.put_blob(&s1.id, "image", "a", b"a").unwrap();
+        let b2 = store.put_blob(&s2.id, "image", "b", b"b").unwrap();
+        let b3 = store.put_blob(&s3.id, "image", "c", b"c").unwrap();
+        store.add_message(&text(&s1, None, Role::User, "alpha bulk")).unwrap();
+        store.add_message(&text(&s2, None, Role::User, "beta bulk")).unwrap();
+        store.add_message(&text(&s3, None, Role::User, "gamma keep")).unwrap();
+        assert_eq!(store.delete_sessions(&[s1.id.clone(), s2.id.clone()]).unwrap(), 2);
+        let left = store.sessions().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, s3.id);
+        let blobs = dir.path().join("blobs");
+        assert!(!blobs.join(&b1).exists() && !blobs.join(&b2).exists() && blobs.join(&b3).exists());
+        assert!(store.search("alpha", None, 10).unwrap().is_empty());
+        assert_eq!(store.search("gamma", None, 10).unwrap().len(), 1);
     }
 
     #[test]
