@@ -79,6 +79,7 @@ pub struct Config {
     pub media: Media,
     pub models: Models,
     pub engines: Engines,
+    pub rea: Rea,
     #[serde(default)]
     pub mcp: BTreeMap<String, McpServer>,
 }
@@ -177,7 +178,22 @@ pub struct Engines {
     pub basalt: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rea {
+    pub enabled: bool,
+    pub command: String,
+    pub permission: Permission,
+    pub catalog: String,
+    pub pack: String,
+    #[serde(default)]
+    pub families: Vec<String>,
+    pub timeout_seconds: u64,
+    pub startup_timeout_seconds: u64,
+    pub ghidra_home: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServer {
     pub command: String,
@@ -187,6 +203,10 @@ pub struct McpServer {
     pub env: BTreeMap<String, String>,
     #[serde(default = "ask")]
     pub permission: Permission,
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub startup_timeout_seconds: Option<u64>,
 }
 fn ask() -> Permission {
     Permission::Ask
@@ -346,6 +366,18 @@ impl Config {
         }
         if !(0.0..=1.0).contains(&cfg.ui.surface_opacity) {
             bail!("ui.surface_opacity must be between 0.0 and 1.0");
+        }
+        if !["hot-cold", "full"].contains(&cfg.rea.catalog.as_str()) {
+            bail!("rea.catalog must be \"hot-cold\" or \"full\"");
+        }
+        if !["all", "native", "web", "android", "dotnet", "firmware", "files", "evidence", "custom"].contains(&cfg.rea.pack.as_str()) {
+            bail!("unknown rea.pack {:?}", cfg.rea.pack);
+        }
+        if !(1..=3600).contains(&cfg.rea.timeout_seconds) {
+            bail!("rea.timeout_seconds must be between 1 and 3600");
+        }
+        if !(1..=600).contains(&cfg.rea.startup_timeout_seconds) {
+            bail!("rea.startup_timeout_seconds must be between 1 and 600");
         }
         Ok(cfg)
     }
@@ -640,5 +672,33 @@ mod tests {
             assert!(Config::read_preset(&p, bad).is_err(), "read {bad:?}");
             assert!(Config::save_preset(&p, bad, "x").is_err(), "save {bad:?}");
         }
+    }
+
+    #[test]
+    fn rea_settings_default_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = test_paths(dir.path());
+        let cfg = Config::load(&p).unwrap();
+        assert!(!cfg.rea.enabled);
+        assert_eq!(cfg.rea.permission, Permission::Ask);
+        assert_eq!(cfg.rea.catalog, "hot-cold");
+        assert_eq!(cfg.rea.pack, "all");
+        assert_eq!(cfg.rea.timeout_seconds, 450);
+        assert_eq!(cfg.rea.startup_timeout_seconds, 30);
+
+        Config::set(&p, "config.toml", &["rea", "catalog"], Value::String("bogus".into())).unwrap();
+        assert!(Config::load(&p).is_err());
+        Config::set(&p, "config.toml", &["rea", "catalog"], Value::String("full".into())).unwrap();
+        Config::set(&p, "config.toml", &["rea", "pack"], Value::String("bogus".into())).unwrap();
+        assert!(Config::load(&p).is_err());
+        Config::set(&p, "config.toml", &["rea", "pack"], Value::String("native".into())).unwrap();
+        Config::set(&p, "config.toml", &["rea", "timeout_seconds"], Value::Integer(0)).unwrap();
+        assert!(Config::load(&p).is_err());
+        Config::set(&p, "config.toml", &["rea", "timeout_seconds"], Value::Integer(300)).unwrap();
+        Config::set(&p, "config.toml", &["rea", "startup_timeout_seconds"], Value::Integer(601)).unwrap();
+        assert!(Config::load(&p).is_err());
+        Config::set(&p, "config.toml", &["rea", "startup_timeout_seconds"], Value::Integer(45)).unwrap();
+        let cfg = Config::load(&p).unwrap();
+        assert_eq!((cfg.rea.catalog.as_str(), cfg.rea.pack.as_str(), cfg.rea.timeout_seconds, cfg.rea.startup_timeout_seconds), ("full", "native", 300, 45));
     }
 }

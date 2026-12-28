@@ -7,7 +7,7 @@ An encrypted terminal chat for local LLMs on Arch Linux. It manages your local i
 - **Full Settings page.** Configure appearance, chats, compaction, prompts, security, tool permissions, web/media services, engines, and MCP servers directly in the app (`/settings` or `Ctrl+P`).
 - **Three modes.** `default` (ask before changes), `plan` (read-only planning), and `yeet` (full access).
 - **Rich chat workflow.** Foldable thinking and tool cards, entry history (`↑`/`↓`), bulk session cleanup in Settings, branching and side-by-side model comparison, file-edit undo, in-chat and cross-chat search, `@file` mentions, reusable prompt templates, and mouse selection/copying in both the transcript and message box.
-- **Files, web, media, and MCP.** Images, PDFs, video frames (plus optional Whisper transcripts), local web search/scraping, sandboxed shell commands, and stdio MCP servers.
+- **Files, web, media, and MCP.** Images, PDFs, video frames (plus optional Whisper transcripts), local web search/scraping, sandboxed shell commands, stdio MCP servers, and native [REA](https://github.com/morluto/rea) reverse-engineering support.
 - **Long chats.** Automatic compaction summarises older turns when context fills up while keeping full history on disk.
 - **Themes & transparency.** Fifteen built-in themes plus `terminal` and custom TOML or Base16 schemes, previewed live, with configurable transparency per surface (`canvas`, `sidebar`, `status`, `cards`, `popups`) and surface tint opacity.
 
@@ -30,6 +30,7 @@ Optional packages live in `packaging/aur/` and build the same way:
 | `lostra-unbiasedstrata` | UnbiasedStrata engine (`.gguf` models) |
 | `lostra-search` | SearXNG on `127.0.0.1:8888` |
 | `lostra-firecrawl` | Firecrawl Local on `127.0.0.1:3002` |
+| `lostra-rea` | Native REA MCP server (`rea-agents`) |
 | `lostra-meta` | Meta package depending on all of the above |
 
 Engine packages are built for RTX 30 series (`sm_86`); for another GPU, update `86` in the package `PKGBUILD`. Lostra checks these packages first, then `$PATH`. Basalt is loaded from `$PATH` (tested in scripted mode only).
@@ -83,7 +84,8 @@ The folder where you start `lostra` is open for that window (unless it is `$HOME
 
 ### Notable commands
 
-- `/settings [interface|chats|security|tools|web|engines]` — jump straight to a Settings category (including transparency in `interface` and bulk/all session deletion in `chats`).
+- `/settings [interface|chats|security|tools|web|rea|engines]` — jump straight to a Settings category (including transparency in `interface`, native REA options in `rea`, and bulk/all session deletion in `chats`).
+- `/rea [on|off|pack|hot-cold|full]` — toggle native REA reverse-engineering tools, pick a tool pack (`all`, `native`, `web`, `android`, `dotnet`, `firmware`, `files`, `evidence`), or switch between `hot-cold` and `full` catalogs.
 - `/model [profile]` — switch model; persists across restarts and chat switches.
 - `/prompt`, `/notes`, `/template` — edit chat/profile/shared prompts or `RULES.md` (inline or external editor), scratchpad notes, and reusable templates.
 - `/context` — inspect token usage across prompts, rules, tools, summaries, images, and messages.
@@ -105,7 +107,7 @@ Use `/settings` or `Ctrl+P` to edit every setting with inline explanations; them
 
 Files under `~/.config/lostra/`:
 
-- `config.toml` — settings overrides (`[ui]`, `[session]`, `[security]`, `[tools]`, `[tools.permissions]`, `[web]`, `[media]`, `[models]`, `[engines]`, `[mcp.NAME]`).
+- `config.toml` — settings overrides (`[ui]`, `[session]`, `[security]`, `[tools]`, `[tools.permissions]`, `[web]`, `[media]`, `[models]`, `[engines]`, `[rea]`, `[mcp.NAME]`).
 - `profiles/NAME.toml` — model profiles created via `Ctrl+P` or by hand.
 - `prompts/NAME.md` — reusable prompt templates.
 - `themes/NAME.toml` — custom themes (Lostra roles or Base16 `base00`–`base0F`).

@@ -1,0 +1,23 @@
+# Maintainer: cicalooo
+pkgname=lostra-rea
+pkgver=7.1.0
+pkgrel=1
+pkgdesc='REA (reverse engineer anything) MCP server for Lostra'
+arch=(any)
+url=https://github.com/morluto/rea
+license=(MIT)
+depends=(nodejs)
+makedepends=(npm)
+optdepends=('ghidra: native binary decompilation')
+options=(!strip !debug)
+
+package() {
+  local dir="$pkgdir/usr/lib/lostra/helpers/rea"
+  install -d "$dir/bin"
+  npm install --prefix "$dir" --omit=dev --no-audit --no-fund "rea-agents@$pkgver"
+  cat > "$dir/bin/rea" <<'EOF'
+#!/bin/sh
+exec /usr/bin/node /usr/lib/lostra/helpers/rea/node_modules/rea-agents/scripts/rea.mjs "$@"
+EOF
+  chmod 755 "$dir/bin/rea"
+}

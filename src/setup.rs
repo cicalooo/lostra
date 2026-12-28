@@ -376,6 +376,24 @@ pub async fn doctor(paths: &Paths) -> Result<bool> {
     let scrape = http.get(&cfg.web.firecrawl_url).send().await.is_ok();
     let detail = if scrape { "reachable" } else { "not reachable; pages are read over plain HTTP instead" };
     line(scrape, "firecrawl", format!("{} {detail}", cfg.web.firecrawl_url), false);
+    if cfg.rea.enabled {
+        let ghidra_ok = cfg.rea.ghidra_home.is_empty() || expand(&cfg.rea.ghidra_home).is_dir();
+        match (crate::rea::resolve_launcher(&cfg.rea), ghidra_ok) {
+            (Ok(_), true) => {
+                let ghidra = if cfg.rea.ghidra_home.is_empty() { "auto".into() } else { cfg.rea.ghidra_home.clone() };
+                line(
+                    true,
+                    "rea",
+                    format!("{}; catalog {}, pack {}, ghidra {ghidra}", crate::rea::detect_summary(&cfg.rea), cfg.rea.catalog, cfg.rea.pack),
+                    false,
+                );
+            }
+            (Err(e), _) => line(false, "rea", format!("{e:#}"), false),
+            (Ok(_), false) => line(false, "rea", format!("ghidra_home {} does not exist", cfg.rea.ghidra_home), false),
+        }
+    } else {
+        line(true, "rea", format!("disabled (enable with /rea on; {})", crate::rea::detect_summary(&cfg.rea)), false);
+    }
     Ok(fine)
 }
 

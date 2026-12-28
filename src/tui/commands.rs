@@ -81,6 +81,33 @@ impl App {
             }
             "profiles" => profiles::open(self, None),
             "settings" => profiles::open_settings(self, arg),
+            "rea" => match arg {
+                "" => profiles::open_settings(self, "rea"),
+                "on" | "off" => {
+                    let on = arg == "on";
+                    Config::set(&self.paths, "config.toml", &["rea", "enabled"], toml::Value::Boolean(on))?;
+                    self.reload_config()?;
+                    self.say(if on { format!("REA enabled ({})", crate::rea::detect_summary(&self.cfg.rea)) } else { "REA disabled".into() });
+                }
+                "hot-cold" | "full" => {
+                    Config::set(&self.paths, "config.toml", &["rea", "catalog"], toml::Value::String(arg.into()))?;
+                    self.reload_config()?;
+                    self.say(format!("REA catalog set to {arg}"));
+                }
+                p if p == "all" || crate::rea::pack_families(p).is_some() => {
+                    Config::edit(
+                        &self.paths,
+                        "config.toml",
+                        &[
+                            (&["rea", "enabled"], Some(toml::Value::Boolean(true))),
+                            (&["rea", "pack"], Some(toml::Value::String(p.into()))),
+                        ],
+                    )?;
+                    self.reload_config()?;
+                    self.say(format!("REA enabled with pack {p}"));
+                }
+                _ => anyhow::bail!("use /rea [on|off|all|native|web|android|dotnet|firmware|files|evidence|hot-cold|full]"),
+            },
             "prompt" => {
                 let scope_for = |s: &str| match s {
                     "chat" => Some(PromptScope::Chat),
@@ -381,7 +408,10 @@ impl App {
             }
             "tools" => {
                 let list = self.client.call("tools", json!({"scope": self.reach()})).await?;
-                let row = |t: &Value| format!("{:<16} {:<6} {}\n", t["name"].as_str().unwrap_or(""), t["permission"].as_str().unwrap_or(""), t["about"].as_str().unwrap_or(""));
+                let row = |t: &Value| {
+                    let about = t["about"].as_str().unwrap_or("").lines().next().unwrap_or("");
+                    format!("{:<16} {:<6} {about}\n", t["name"].as_str().unwrap_or(""), t["permission"].as_str().unwrap_or(""))
+                };
                 let text = list.as_array().into_iter().flatten().map(row).collect();
                 self.overlay = Overlay::Text { title: format!("Tools in {} mode", format!("{:?}", self.mode).to_lowercase()), text, scroll: 0 };
             }

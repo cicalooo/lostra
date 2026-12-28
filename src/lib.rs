@@ -9,6 +9,7 @@ pub mod mcp;
 pub mod media;
 pub mod model;
 pub mod proto;
+pub mod rea;
 pub mod setup;
 pub mod store;
 pub mod tools;

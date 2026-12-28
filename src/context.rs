@@ -324,6 +324,7 @@ pub fn system_prompt(
     session_prompt: &str,
     cwd: Option<&std::path::Path>,
     mode: Mode,
+    rea_guidance: Option<&str>,
 ) -> anyhow::Result<String> {
     let mut system = active_prompt(cfg, profile, session_prompt)?.0;
     if let Ok(rules) = std::fs::read_to_string(paths.config.join("RULES.md"))
@@ -333,6 +334,9 @@ pub fn system_prompt(
     }
     for (name, rules) in project_rules(cfg, cwd) {
         system.push_str(&format!("\n\n# Project instructions ({name})\n{rules}"));
+    }
+    if let Some(guidance) = rea_guidance.filter(|g| !g.trim().is_empty()) {
+        system.push_str(&format!("\n\n# Reverse engineering (REA)\n{guidance}"));
     }
     if let Some(start) = cfg.tools.roots.first() {
         system.push_str(&format!("\n\n# Files\nRelative paths start in {start}."));
@@ -392,8 +396,8 @@ mod tests {
         assert_eq!(base_prompt(&cfg, &prof).unwrap(), "own file");
         let (chat_text, source) = active_prompt(&cfg, &prof, "chat override text").unwrap();
         assert_eq!((chat_text.as_str(), source.as_str()), ("chat override text", "chat override"));
-        let plan = system_prompt(&cfg, &p, &prof, "", None, Mode::Plan).unwrap();
-        assert!(plan.contains("~/Projects") && plan.contains("plan mode") && !system_prompt(&cfg, &p, &prof, "", None, Mode::Default).unwrap().contains("plan mode"));
+        let plan = system_prompt(&cfg, &p, &prof, "", None, Mode::Plan, None).unwrap();
+        assert!(plan.contains("~/Projects") && plan.contains("plan mode") && !system_prompt(&cfg, &p, &prof, "", None, Mode::Default, None).unwrap().contains("plan mode"));
         let open_dir = dir.path().join("open");
         let closed_dir = dir.path().join("closed");
         std::fs::create_dir_all(&open_dir).unwrap();
@@ -406,8 +410,10 @@ mod tests {
         assert_eq!(loaded.len(), 1, "outside symlink must be refused");
         assert_eq!((loaded[0].0.as_str(), loaded[0].1.as_str()), ("AGENTS.md", "OPEN_RULE"));
         assert!(project_rules(&cfg, Some(&closed_dir)).is_empty(), "unopened dir must be refused");
-        let full = system_prompt(&cfg, &p, &prof, "", Some(&open_dir), Mode::Default).unwrap();
-        assert!(full.contains("Project instructions (AGENTS.md)") && full.contains("OPEN_RULE"));
+        let full = system_prompt(&cfg, &p, &prof, "", Some(&open_dir), Mode::Default, None).unwrap();
+        assert!(full.contains("Project instructions (AGENTS.md)") && full.contains("OPEN_RULE") && !full.contains("# Reverse engineering (REA)"));
+        let with_rea = system_prompt(&cfg, &p, &prof, "", Some(&open_dir), Mode::Default, Some("Use rea__discover_tools.")).unwrap();
+        assert!(with_rea.contains("# Reverse engineering (REA)\nUse rea__discover_tools."));
         prof.system_prompt_file = Some("/nonexistent/x.md".into());
         assert!(base_prompt(&cfg, &prof).is_err(), "a missing file is reported, not skipped");
     }

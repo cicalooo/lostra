@@ -156,6 +156,18 @@ const WEB_SETTINGS: &[Field] = &[
     f("Media", "Whisper model", &["media", "whisper_model"], Kind::File, "Path to a whisper.cpp model to transcribe video audio."),
 ];
 
+const REA_SETTINGS: &[Field] = &[
+    f("REA", "Enable REA", &["rea", "enabled"], Kind::Switch, "Connect native REA (reverse-engineer-anything) MCP tools automatically."),
+    f("REA", "Permission", &["rea", "permission"], Kind::Choice(PERM_CHOICES), "Default permission for REA tools (discover_tools stays allowed unless denied)."),
+    f("REA", "Catalog mode", &["rea", "catalog"], Kind::Choice(&[("hot-cold", "loads tools on demand, saves context"), ("full", "advertises all selected tools upfront")]), "Hot-cold loads schemas only when discovered, keeping prompts small."),
+    f("REA", "Tool pack", &["rea", "pack"], Kind::Choice(crate::rea::PACKS), "Limits which REA tool families are advertised."),
+    f("REA", "Custom families", &["rea", "families"], Kind::Words, "Comma-less space-separated REA family IDs used when Tool pack is custom."),
+    f("REA", "Command", &["rea", "command"], Kind::Program, "Path to rea binary or rea.mjs. Empty: bundled lostra-rea, $PATH, then npx."),
+    f("REA", "Ghidra folder", &["rea", "ghidra_home"], Kind::Text, "Optional GHIDRA_INSTALL_DIR path for native binary decompilation."),
+    f("REA", "Call timeout (sec)", &["rea", "timeout_seconds"], Kind::Steps(&[60, 120, 300, 450, 600, 900, 1800]), "Per-call timeout for REA tools. Cold Ghidra starts need ~330 s."),
+    f("REA", "Start timeout (sec)", &["rea", "startup_timeout_seconds"], Kind::Steps(&[15, 30, 60, 90, 120]), "Startup timeout when spawning REA (npx uses at least 60 s)."),
+];
+
 const ENGINE_SETTINGS: &[Field] = &[
     f("Model folders", "Model folders", &["models", "dirs"], Kind::Words, "Where model files are looked for, in this order. Separate folders with spaces and put quotes around a name with spaces."),
     f("Engine binaries", "NInfer", &["engines", "ninfer"], Kind::Program, "Path of the program. Empty: the bundled one, then the one in $PATH."),
@@ -170,6 +182,7 @@ const SETTINGS_PAGES: &[(&str, &str, &[Field])] = &[
     ("security", "Security", SECURITY_SETTINGS),
     ("tools", "Tools & access", TOOL_SETTINGS),
     ("web", "Web & media", WEB_SETTINGS),
+    ("rea", "REA", REA_SETTINGS),
     ("engines", "Models & engines", ENGINE_SETTINGS),
 ];
 
@@ -1022,6 +1035,8 @@ fn parse(f: &Field, text: &str) -> Result<Option<Value>> {
                 ["tools", "timeout_seconds"] => 1..=3600,
                 ["media", "max_frames"] => 1..=512,
                 ["media", "tokens_per_frame"] => 64..=10_000,
+                ["rea", "timeout_seconds"] => 1..=3600,
+                ["rea", "startup_timeout_seconds"] => 1..=600,
                 _ => 0..=1000,
             };
             if !range.contains(&n) {
@@ -1762,6 +1777,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
             (Kind::Model, None) => "Choose a file".into(),
             (Kind::Profile, None) => if s.names.is_empty() { "none yet".into() } else { "none".into() },
             (Kind::Editor, None) => format!("auto ({})", super::chosen_editor(&app.cfg).map_or_else(|| "none".into(), |e| e.cmd)),
+            (Kind::Program, None) if f.key.eq_slice(&["rea", "command"]) => crate::rea::detect_summary(&app.cfg.rea),
             (Kind::Program, None) => EngineKind::ALL.into_iter().find(|k| f.key.parts().last().copied() == Some(k.name())).and_then(|k| engine::engine_binary(&app.cfg, k).ok()).map_or("not installed".into(), |p| format!("found: {}", p.display())),
             (Kind::Slide(..) | Kind::Steps(_), None) => "the engine decides".into(),
             _ => "none".into(),

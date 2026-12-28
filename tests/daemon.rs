@@ -24,12 +24,18 @@ impl Drop for Rig {
 }
 
 fn spawn(dir: &Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_lostrad"))
-        .env("XDG_CONFIG_HOME", dir.join("c"))
+    spawn_env(dir, &[])
+}
+
+fn spawn_env(dir: &Path, extra: &[(&str, &str)]) -> Child {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_lostrad"));
+    cmd.env("XDG_CONFIG_HOME", dir.join("c"))
         .env("XDG_DATA_HOME", dir.join("d"))
-        .env("XDG_RUNTIME_DIR", dir.join("r"))
-        .spawn()
-        .unwrap()
+        .env("XDG_RUNTIME_DIR", dir.join("r"));
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    cmd.spawn().unwrap()
 }
 
 async fn connect(paths: &Paths) -> (Client, UnboundedReceiver<Event>) {
@@ -431,4 +437,60 @@ async fn bulk_delete_removes_target_sessions_and_emits_events() {
     let remaining = r.call("sessions", json!({})).await;
     let ids: Vec<&str> = remaining.as_array().unwrap().iter().filter_map(|s| s["id"].as_str()).collect();
     assert_eq!(ids, [s3.as_str()]);
+}
+
+#[tokio::test]
+async fn native_rea_hot_cold_pagination_timeout_and_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let paths = Paths { config: d.join("c/lostra"), data: d.join("d/lostra"), runtime: d.join("r/lostra") };
+    std::fs::create_dir_all(paths.config.join("profiles")).unwrap();
+    std::fs::create_dir_all(d.join("root")).unwrap();
+    std::fs::create_dir_all(d.join("r")).unwrap();
+    std::fs::write(d.join("fake.ninfer"), "").unwrap();
+    let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_engine.py");
+    let mcp = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_mcp.py");
+    let base_cfg = format!(
+        "[session]\ndefault_profile = \"fake\"\n[security]\nunlock = [\"passphrase\"]\n[tools]\nroots = [{:?}]\ntimeout_seconds = 1\n[models]\ndirs = [{d:?}]\n[engines]\nninfer = {engine:?}\n[rea]\nenabled = true\ncommand = {mcp:?}\npermission = \"allow\"\ncatalog = \"hot-cold\"\npack = \"native\"\ntimeout_seconds = 10\n",
+        d.join("root")
+    );
+    std::fs::write(paths.config.join("config.toml"), &base_cfg).unwrap();
+    let profile = "engine = \"ninfer\"\nmodel = \"fake.ninfer\"\nctx = 32768\nvision = true\n[sampling.thinking]\ntemperature = 1.0\n[sampling.direct]\ntemperature = 0.7\n";
+    std::fs::write(paths.config.join("profiles/fake.toml"), profile).unwrap();
+    let daemon = spawn_env(d, &[("FAKE_MCP_MODE", "rea")]);
+    let (client, events) = connect(&paths).await;
+    let mut r = Rig { dir, paths, daemon, client: Some(client), events };
+    let id = r.session().await;
+
+    // 1. Paginated tools/list loads page 1 and page 2 without cold tools.
+    let list = r.call("tools", json!({})).await;
+    let names: Vec<&str> = list.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"rea__discover_tools"), "{names:?}");
+    assert!(names.contains(&"rea__binary_session"), "{names:?}");
+    assert!(!names.contains(&"rea__inspect_artifact"), "{names:?}");
+
+    // 2. Single-turn hot/cold discovery refreshes tools via list_changed and returns structuredContent.
+    assert_eq!(r.say(&id, &tool("rea__discover_tools", json!({"query": "artifact"}))).await, None);
+    let v = r.call("session.get", json!({"session": id})).await;
+    let results: Vec<&Value> = v["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| &m["parts"][0]).collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results[1]["ok"], true);
+    let inspect_text = results[1]["text"].as_str().unwrap();
+    assert!(inspect_text.contains("ELF") && !inspect_text.contains("MISSING_TOOLS"), "{inspect_text}");
+
+    let reqs = std::fs::read_to_string(r.dir.path().join("requests.jsonl")).unwrap();
+    assert!(reqs.contains("# Reverse engineering (REA)"), "system prompt missing REA section");
+    assert!(reqs.contains("REA test server ready"), "system prompt missing server instructions");
+
+    // 3. Per-server timeout_seconds overrides tools.timeout_seconds = 1.
+    assert_eq!(r.say(&id, &tool("rea__slow_op", json!({}))).await, None);
+    let v = r.call("session.get", json!({"session": id})).await;
+    let last_tool = v["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| &m["parts"][0]).next_back().unwrap();
+    assert_eq!((&last_tool["ok"], &last_tool["text"]), (&json!(true), &json!("slow ok")));
+
+    // 4. Disabling [rea] live reloads and drops rea__* tools without restarting lostrad.
+    std::fs::write(r.paths.config.join("config.toml"), base_cfg.replace("enabled = true", "enabled = false")).unwrap();
+    let list_after = r.call("tools", json!({})).await;
+    let names_after: Vec<&str> = list_after.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(!names_after.iter().any(|n| n.starts_with("rea__")), "{names_after:?}");
 }

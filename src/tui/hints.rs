@@ -203,8 +203,19 @@ impl App {
                 ("security", "unlock method, idle lock, clipboard clearing"),
                 ("tools", "roots, deny list, limits, and all tool permissions"),
                 ("web", "SearXNG, Firecrawl, video frames and Whisper"),
+                ("rea", "native REA reverse-engineering tools, pack, catalog and Ghidra"),
                 ("engines", "model folders, engine binaries and MCP servers"),
             ]),
+            "rea" => {
+                let mut v = fixed(&[
+                    ("on", "enable native REA tools"),
+                    ("off", "disable native REA tools"),
+                    ("hot-cold", "load REA tools on demand"),
+                    ("full", "advertise all selected REA tools upfront"),
+                ]);
+                v.extend(crate::rea::PACKS.iter().filter(|(p, _)| *p != "custom").map(|(p, about)| (p.to_string(), format!("enable REA with {about}"))));
+                v
+            }
             "model" | "compare" => profiles(),
             "prompt" if rest.starts_with("use ") => presets().into_iter().map(|(n, a)| (format!("use {n}"), a)).collect(),
             "prompt" if rest.starts_with("edit ") => fixed(&[("edit chat", "this chat override in external editor"), ("edit profile", "profile prompt in external editor"), ("edit shared", "shared prompt in external editor"), ("edit rules", "RULES.md in external editor")]),

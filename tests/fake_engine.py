@@ -63,6 +63,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.delta(tool_calls=[{"index": i, "id": f"c{i}", "function": {"name": call["name"], "arguments": ""}}])
                 self.delta(tool_calls=[{"index": i, "function": {"arguments": json.dumps(call["args"])}}])
             out, finish = "", "tool_calls"
+        elif last["role"] == "tool" and "NEXT_TOOL " in ask:
+            advertised = {t["function"]["name"] for t in body.get("tools", [])}
+            calls = json.loads(ask.split("NEXT_TOOL ", 1)[1])
+            missing = [c["name"] for c in calls if c["name"] not in advertised]
+            if missing:
+                out = f"MISSING_TOOLS {missing}"
+            else:
+                for i, call in enumerate(calls):
+                    self.delta(tool_calls=[{"index": i, "id": f"n{i}", "function": {"name": call["name"], "arguments": ""}}])
+                    self.delta(tool_calls=[{"index": i, "function": {"arguments": json.dumps(call["args"])}}])
+                out, finish = "", "tool_calls"
         elif "SLOW" in ask:
             for _ in range(400):
                 self.delta(content="tick ")

@@ -1,5 +1,5 @@
 //! lostrad: the one process that holds keys, writes the store, starts engines and runs tools.
-use crate::config::{Config, Mode, Paths, Permission, Profile, Scope, private_dir, write_private};
+use crate::config::{Config, McpServer, Mode, Paths, Permission, Profile, Scope, private_dir, write_private};
 use crate::context::{self, Active, SUMMARY_TOKENS, View};
 use crate::engine::{self, Delta, Reply, Supervisor};
 use crate::mcp::Mcp;
@@ -11,16 +11,17 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, prelude::BASE64_STANDARD as B64};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{OnceCell, broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 type Db = Arc<Mutex<Store>>;
+type McpState = (BTreeMap<String, McpServer>, Arc<Mcp>);
 
 struct Decision {
     allow: bool,
@@ -63,7 +64,7 @@ pub struct Daemon {
     undos: Mutex<HashMap<String, Vec<FileUndo>>>,
     clients: Mutex<Clients>,
     background: Mutex<CancellationToken>,
-    mcp: OnceCell<Arc<Mcp>>,
+    mcp: tokio::sync::Mutex<Option<McpState>>,
     active: Mutex<Instant>,
     unlocking: tokio::sync::Mutex<()>,
 }
@@ -116,7 +117,7 @@ pub async fn serve(paths: Paths) -> Result<()> {
         undos: Mutex::default(),
         clients: Mutex::default(),
         background: Mutex::default(),
-        mcp: OnceCell::new(),
+        mcp: tokio::sync::Mutex::new(None),
         active: Mutex::new(Instant::now()),
         unlocking: Default::default(),
     });
@@ -652,16 +653,23 @@ impl Daemon {
     }
 
     async fn mcp(&self, cfg: &Config) -> Arc<Mcp> {
-        self.mcp
-            .get_or_init(|| async {
-                let mcp = Mcp::connect(cfg).await;
-                for problem in &mcp.problems {
-                    self.emit(Event::Notice { text: problem.clone() });
-                }
-                Arc::new(mcp)
-            })
-            .await
-            .clone()
+        let (desired, mut problems) = crate::rea::effective_mcp(cfg);
+        let mut slot = self.mcp.lock().await;
+        if let Some((current, mcp)) = slot.as_ref()
+            && *current == desired
+        {
+            return mcp.clone();
+        }
+        // Drop old servers before starting replacements.
+        *slot = None;
+        let mcp = Mcp::connect_servers(&desired).await;
+        problems.extend(mcp.problems.iter().cloned());
+        for problem in problems {
+            self.emit(Event::Notice { text: problem });
+        }
+        let mcp = Arc::new(mcp);
+        *slot = Some((desired, mcp.clone()));
+        mcp
     }
 
     // Turns
@@ -747,7 +755,8 @@ impl Daemon {
             let specs = tools::specs(&cfg, profile.vision, &mcp, now.mode);
             let opened = lock(&self.opened).get(id).cloned().unwrap_or_default();
             let scoped = tools::scoped(&cfg, &now, &opened);
-            let system = context::system_prompt(&scoped, &self.paths, &profile, &sess.system_prompt, now.cwd.as_deref(), now.mode)?;
+            let rea = mcp.has_server("rea").then(|| crate::rea::prompt_guidance(&cfg.rea, mcp.instructions("rea")));
+            let system = context::system_prompt(&scoped, &self.paths, &profile, &sess.system_prompt, now.cwd.as_deref(), now.mode, rea.as_deref())?;
             let reply = {
                 let _gpu = self.gpu.lock().await;
                 let mut retried = false;
@@ -1201,7 +1210,8 @@ impl Daemon {
         let mcp = self.mcp(&cfg).await;
         let specs = tools::specs(&cfg, profile.vision, &mcp, now.mode);
         let tools_tokens = context::rough_tokens(&json!(specs).to_string());
-        let system = context::system_prompt(&scoped, &self.paths, &profile, &s.system_prompt, now.cwd.as_deref(), now.mode)?;
+        let rea = mcp.has_server("rea").then(|| crate::rea::prompt_guidance(&cfg.rea, mcp.instructions("rea")));
+        let system = context::system_prompt(&scoped, &self.paths, &profile, &s.system_prompt, now.cwd.as_deref(), now.mode, rea.as_deref())?;
         let system_tokens = context::rough_tokens(&system);
         let fixed = system_tokens + tools_tokens;
         let start = a.summary.as_ref().map_or(0, |s| s.0);

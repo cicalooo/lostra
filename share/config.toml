@@ -68,6 +68,17 @@ llama = ""
 strata = ""
 basalt = ""
 
+[rea]
+enabled = false
+command = ""                  # empty: bundled lostra-rea, $PATH (rea/rea-agents), then npx
+permission = "ask"            # allow, ask or deny (discover_tools defaults to allow)
+catalog = "hot-cold"          # "hot-cold" (on-demand) or "full"
+pack = "all"                  # all, native, web, android, dotnet, firmware, files, evidence, or custom
+families = []                 # used when pack = "custom"
+timeout_seconds = 450         # per REA tool call (cold Ghidra starts take ~330 s)
+startup_timeout_seconds = 30
+ghidra_home = ""              # optional GHIDRA_INSTALL_DIR for native decompilation
+
 # [mcp.example]
 # command = "example-mcp"
 # args = []

@@ -71,15 +71,24 @@ pub fn specs(cfg: &Config, vision: bool, mcp: &Mcp, mode: Mode) -> Vec<Value> {
     if vision {
         all.push(spec("video_frames", "Look at frames of a video file.", &["path"], json!({"path": s("Video path"), "start": n("From second"), "end": n("To second")})));
     }
-    all.extend(mcp.tools.iter().cloned());
+    all.extend(mcp.tools());
     all.retain(|t| permission(cfg, mode, t["function"]["name"].as_str().unwrap_or(""), &Value::Null) != Permission::Deny);
     all
 }
 
 pub fn permission(cfg: &Config, mode: Mode, tool: &str, args: &Value) -> Permission {
-    let set = match tool.split_once("__").and_then(|(server, _)| cfg.mcp.get(server)) {
-        Some(server) => cfg.tools.permissions.get(tool).copied().unwrap_or(server.permission),
-        None => cfg.permission(tool),
+    let set = match tool.split_once("__") {
+        Some((server, _)) if cfg.mcp.contains_key(server) => {
+            cfg.tools.permissions.get(tool).copied().unwrap_or(cfg.mcp[server].permission)
+        }
+        Some(("rea", _)) if cfg.rea.enabled => cfg.tools.permissions.get(tool).copied().unwrap_or_else(|| {
+            if tool == "rea__discover_tools" && cfg.rea.permission != Permission::Deny {
+                Permission::Allow
+            } else {
+                cfg.rea.permission
+            }
+        }),
+        _ => cfg.permission(tool),
     };
     match (mode, tool) {
         _ if set == Permission::Deny => Permission::Deny,
@@ -87,6 +96,8 @@ pub fn permission(cfg: &Config, mode: Mode, tool: &str, args: &Value) -> Permiss
         (Mode::Plan, "write_file" | "edit_file") => Permission::Deny,
         // Read-only and offline, a command can do no more than read_file and grep.
         (Mode::Plan, "shell") if args["network"] != json!(true) => Permission::Allow,
+        // Loading schemas is read-only catalog discovery.
+        (Mode::Plan, "rea__discover_tools") => Permission::Allow,
         // What an MCP tool changes is unknown.
         (Mode::Plan, _) if tool.contains("__") => Permission::Ask,
         _ => set,
@@ -538,7 +549,13 @@ async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<(String, bool, 
 
 /// Run one approved call. Errors become text for the model; a long result goes to a blob with a handle.
 pub async fn run(ctx: &Ctx, name: &str, args: &Value) -> Output {
-    let limit = Duration::from_secs(if name == "shell" { 3700 } else { ctx.cfg.tools.timeout_seconds.max(1) });
+    let limit = Duration::from_secs(if name == "shell" {
+        3700
+    } else if let Some(secs) = ctx.mcp.timeout_seconds(name) {
+        secs.max(1)
+    } else {
+        ctx.cfg.tools.timeout_seconds.max(1)
+    });
     let (text, ok, images) = match tokio::time::timeout(limit, dispatch(ctx, name, args)).await {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => (format!("Error: {e:#}"), false, vec![]),
@@ -644,6 +661,18 @@ mod tests {
         assert_eq!(ask(&cfg, Mode::Yeet, "edit_file", json!({})), Permission::Allow);
         cfg.tools.permissions.insert("shell".into(), Permission::Deny);
         assert_eq!(ask(&cfg, Mode::Yeet, "shell", json!({})), Permission::Deny, "a tool that is turned off stays off");
+
+        cfg.rea.enabled = true;
+        cfg.rea.permission = Permission::Ask;
+        assert_eq!(ask(&cfg, Mode::Default, "rea__discover_tools", json!({})), Permission::Allow);
+        assert_eq!(ask(&cfg, Mode::Plan, "rea__discover_tools", json!({})), Permission::Allow);
+        assert_eq!(ask(&cfg, Mode::Default, "rea__inspect_artifact", json!({})), Permission::Ask);
+        assert_eq!(ask(&cfg, Mode::Plan, "rea__inspect_artifact", json!({})), Permission::Ask);
+        cfg.rea.permission = Permission::Deny;
+        assert_eq!(ask(&cfg, Mode::Default, "rea__discover_tools", json!({})), Permission::Deny);
+        cfg.rea.permission = Permission::Ask;
+        cfg.tools.permissions.insert("rea__discover_tools".into(), Permission::Deny);
+        assert_eq!(ask(&cfg, Mode::Plan, "rea__discover_tools", json!({})), Permission::Deny);
     }
 
     #[tokio::test]
