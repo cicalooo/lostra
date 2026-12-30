@@ -5,6 +5,7 @@ pub mod context;
 pub mod daemon;
 pub mod engine;
 pub mod export;
+pub mod extensions;
 pub mod mcp;
 pub mod media;
 pub mod model;

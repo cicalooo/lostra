@@ -207,6 +207,7 @@ impl App {
                 }
             },
             "verbosity" => fixed(&[("low", "a light touch, short replies"), ("medium", "in character, as long as the task needs"), ("high", "vivid, with comments on every step")]),
+            "extensions" => self.extension_items().into_iter().map(|i| (i.value, i.detail)).collect(),
             "skill" => self.skills().into_iter().map(|s| (s.name, s.about)).collect(),
             "mode" => fixed(&[("default", "asks before it changes anything"), ("plan", "looks at everything, changes nothing"), ("yeet", "full access, never asks")]),
             "think" => fixed(&[("high", "as long as the profile allows"), ("low", "briefly"), ("off", "answers straight away, with the direct sampling")]),

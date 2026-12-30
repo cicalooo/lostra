@@ -1,0 +1,25 @@
+[[extension]]
+id = "code-care"
+name = "Code care"
+version = "1.0.0"
+about = "Skills to review changes, find bugs and write commit messages."
+author = "cicalooo"
+license = "Apache-2.0"
+
+[extension.files]
+"skills/code-review/SKILL.md" = "e3d2684af74773d10e91810a7121d9886f53a1c31dc6ad4ab94fe77d093cd822"
+"skills/commit-message/SKILL.md" = "429cfa14227a62c6be17635c75eef52001eeb48778d6075118c052e5d313f4a7"
+"skills/find-the-bug/SKILL.md" = "0b48a7fab1b679f64c69c15e2c27c5ce6bfb4a23aec9e566565648080c656ceb"
+
+[[extension]]
+id = "companions"
+name = "Companions"
+version = "1.0.0"
+about = "Personalities: a ship's captain, a butler and a patient mentor."
+author = "cicalooo"
+license = "Apache-2.0"
+
+[extension.files]
+"personalities/butler.toml" = "17f2b0fe51ede863024173fed85652fffe47c6b03d14d13faf13d5051cf5ec3d"
+"personalities/captain.toml" = "a6a3b159714e625431caee75fcc53a457f0b9231e6a4bc61ebde4e7450053f8c"
+"personalities/mentor.toml" = "d9faba9cb8035e93910eaa196b7354d16d0297ca65a60f0cd33bc762d9ac9b48"

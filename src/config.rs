@@ -76,6 +76,7 @@ pub struct Config {
     pub security: Security,
     pub tools: Tools,
     pub skills: Skills,
+    pub extensions: Extensions,
     pub web: Web,
     pub media: Media,
     pub models: Models,
@@ -154,6 +155,12 @@ pub struct Tools {
 pub struct Skills {
     pub dirs: Vec<String>,
     pub off: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Extensions {
+    pub index: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

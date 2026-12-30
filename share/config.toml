@@ -55,6 +55,9 @@ skill = "allow"
 dirs = ["~/.agents/skills"]
 off = []                      # names the model is not told about; /skill NAME still works
 
+[extensions]                  # the store behind /extensions; an https:// address, or a file for a list of your own
+index = "https://raw.githubusercontent.com/cicalooo/lostra/main/extensions/index.toml"
+
 [web]
 searxng_url = "http://127.0.0.1:8888"
 firecrawl_url = "http://127.0.0.1:3002"

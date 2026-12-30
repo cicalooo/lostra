@@ -1,0 +1,6 @@
+id = "code-care"
+name = "Code care"
+version = "1.0.0"
+about = "Skills to review changes, find bugs and write commit messages."
+author = "cicalooo"
+license = "Apache-2.0"

@@ -13,6 +13,7 @@ use crate::client::Client;
 use crate::clipboard::{self, Clip};
 use crate::config::{Config, Mode, Paths, Scope as Reach, write_private};
 use crate::engine::State;
+use crate::extensions::{self, Extension};
 use crate::proto::{Approval, Event};
 use crate::store::{Compaction, Hit, Message, Part, Role, Session, now};
 use anyhow::{Context, Result};
@@ -164,6 +165,12 @@ enum Done {
     PickedFile(Option<PathBuf>),
     Edited { what: Outside, result: Result<String> },
     Said(Result<String>),
+    /// What the extension store offers.
+    Store(Result<Vec<Extension>>),
+    /// An extension was added, so settings and themes may differ.
+    Extended(Result<String>),
+    /// A title and a text to read.
+    Show(Result<(String, String)>),
     Reload,
 }
 
@@ -280,6 +287,7 @@ struct App {
     /// The chat to go back to after unlocking.
     resume: Option<String>,
     pending_delete: Vec<String>,
+    store: Vec<Extension>,
     find_query: String,
     find_hits: Vec<(usize, usize, usize)>,
     find_index: usize,
@@ -384,6 +392,7 @@ impl App {
             open_editor: None,
             resume: None,
             pending_delete: vec![],
+            store: vec![],
             find_query: String::new(),
             find_hits: vec![],
             find_index: 0,
@@ -413,6 +422,46 @@ impl App {
             Ok(p) => format!("{default}{} verbosity: {}", p.verbosity.name(), p.prompt.lines().next().unwrap_or("")),
             Err(e) => format!("{e:#}"),
         }
+    }
+    /// Installed extensions, then what else the store has.
+    fn extension_items(&self) -> Vec<Item> {
+        let here = extensions::installed(&self.paths);
+        let row = |e: &Extension, state: String| Item { label: e.name.clone(), detail: format!("{state}{}", e.about), value: e.id.clone() };
+        let mut items: Vec<Item> = here
+            .iter()
+            .map(|e| match self.store.iter().find(|s| s.id == e.id) {
+                Some(s) if s.files != e.files => row(e, format!("update to {}: ", s.version)),
+                _ => row(e, "installed: ".into()),
+            })
+            .collect();
+        items.extend(self.store.iter().filter(|s| !here.iter().any(|h| h.id == s.id)).map(|s| row(s, String::new())));
+        items
+    }
+    /// Install, remove, or read a file of an extension.
+    fn extension_action(&mut self, action: &str, id: &str, path: &str) -> Result<()> {
+        if action == "remove" {
+            let text = extensions::remove(&self.paths, id)?;
+            self.reload_config()?;
+            self.say(text);
+            return Ok(());
+        }
+        let Some(ext) = self.store.iter().find(|e| e.id == id).cloned() else {
+            // No longer in the store, or not loaded: the installed copy is what there is to read.
+            let text = std::fs::read_to_string(self.paths.config.join(path)).with_context(|| format!("read {path}"))?;
+            self.overlay = Overlay::Text { title: path.into(), text, scroll: 0 };
+            return Ok(());
+        };
+        let (paths, cfg, done, path) = (self.paths.clone(), self.cfg.clone(), self.done.clone(), path.to_string());
+        self.say(if action == "add" { format!("Installing {}", ext.name) } else { format!("Loading {path}") });
+        let add = action == "add";
+        tokio::spawn(async move {
+            let _ = done.send(if add {
+                Done::Extended(extensions::add(&paths, &cfg, &ext).await)
+            } else {
+                Done::Show(extensions::file(&cfg, &ext, &path).await.map(|b| (path, String::from_utf8_lossy(&b).into_owned())))
+            });
+        });
+        Ok(())
     }
     fn skills(&self) -> Vec<crate::skills::Skill> {
         let cfg = crate::tools::scoped(&self.cfg, &self.reach(), &[]);
@@ -1091,6 +1140,30 @@ impl App {
                 }
             }
             Done::Said(Err(e)) => return Err(e),
+            Done::Store(result) => {
+                let failed = result.map(|list| self.store = list).err();
+                let items = self.extension_items();
+                if let Overlay::Pick(p) = &mut self.overlay
+                    && p.kind == "extension"
+                {
+                    p.title = if failed.is_some() { "Extensions (the store did not load)" } else { "Extensions" }.into();
+                    p.shown = fuzzy(&p.query.text, &items);
+                    p.index = p.index.min(p.shown.len().saturating_sub(1));
+                    p.items = items;
+                }
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+            }
+            Done::Extended(result) => {
+                let text = result?;
+                self.reload_config()?;
+                self.say(text);
+            }
+            Done::Show(result) => {
+                let (title, text) = result?;
+                self.overlay = Overlay::Text { title, text, scroll: 0 };
+            }
             Done::Reload => {
                 if let Some(id) = self.session_id() {
                     self.open(&id, None).await?;
@@ -1742,6 +1815,12 @@ impl App {
             "model" => Box::pin(self.act("model", &value)).await?,
             "personality" => Box::pin(self.act("personality", &value)).await?,
             "skill" => Box::pin(self.act("skill", &value)).await?,
+            "extension" => Box::pin(self.act("extensions", &value)).await?,
+            "extension-card" => {
+                let mut words = value.splitn(3, ' ');
+                let mut next = || words.next().unwrap_or("");
+                self.extension_action(next(), next(), next())?;
+            }
             "profile" => profiles::answered(self, value)?,
             "prompt-preset" => {
                 let text = Config::read_preset(&self.paths, &value)?;

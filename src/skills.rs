@@ -53,6 +53,11 @@ fn split(text: &str) -> Option<(HashMap<String, String>, String)> {
     Some((keys.into_iter().map(|(k, v)| (k, plain(v))).collect(), body.split_once('\n').map_or("", |b| b.1).into()))
 }
 
+/// Whether a SKILL.md says when to use it.
+pub fn described(text: &str) -> bool {
+    split(text).is_some_and(|(head, _)| head.get("description").is_some_and(|d| !d.is_empty()))
+}
+
 /// Every skill: Lostra's own folder, the configured ones, then the working folder if `cfg` (already scoped) opens it.
 /// The first of a name wins, so a project cannot replace one of the user's skills.
 pub fn find(cfg: &Config, paths: &Paths, cwd: Option<&Path>) -> Vec<Skill> {

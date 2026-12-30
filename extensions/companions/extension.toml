@@ -1,0 +1,6 @@
+id = "companions"
+name = "Companions"
+version = "1.0.0"
+about = "Personalities: a ship's captain, a butler and a patient mentor."
+author = "cicalooo"
+license = "Apache-2.0"

@@ -134,6 +134,7 @@ const TOOL_SETTINGS: &[Field] = &[
     f("Sandbox & limits", "Timeout (sec)", &["tools", "timeout_seconds"], Kind::Steps(&[15, 30, 60, 120, 300, 600]), "Maximum seconds a single tool call may run."),
     f("Skills", "Skill folders", &["skills", "dirs"], Kind::Words, "Where skills are looked for, besides ~/.config/lostra/skills and .agents/skills in the working folder."),
     f("Skills", "Turned off", &["skills", "off"], Kind::Words, "Skills the model is not told about. /skills ticks them in a list."),
+    f("Extensions", "Store address", &["extensions", "index"], Kind::Text, "The list /extensions shows. An https:// address, or a file for a list of your own."),
     f("Tool permissions", "web_search", &["tools", "permissions", "web_search"], Kind::Choice(PERM_CHOICES), "Search the web through SearXNG."),
     f("Tool permissions", "web_fetch", &["tools", "permissions", "web_fetch"], Kind::Choice(PERM_CHOICES), "Fetch and read a web page."),
     f("Tool permissions", "web_map", &["tools", "permissions", "web_map"], Kind::Choice(PERM_CHOICES), "List URLs on a site through Firecrawl."),

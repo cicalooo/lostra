@@ -50,6 +50,7 @@ pub const ACTIONS: &[Action] = &[
     c("verbosity", "", "[low|medium|high]", "Set how much of the personality shows", "Saved with the personality. Without a word after it, /verbosity steps to the next level."),
     c("skill", "", "<name> [message]", "Use a skill for the next message", "Its instructions go along with your message. The model can also load the skills it knows about by itself."),
     c("skills", "", "", "Turn skills on or off for the model", "Skills are folders with a SKILL.md: in ~/.config/lostra/skills, ~/.agents/skills, or .agents/skills of the working folder."),
+    c("extensions", "", "[id]", "Browse the store for skills, personalities, templates and themes", "Extensions are text only and start nothing by themselves. Lostra asks the store only when you open it here."),
     c("context", "", "", "Show what fills the context window", "Breaks token usage down across prompts, rules, tools, summaries, images and messages."),
     c("compare", "", "[profile]", "Answer this turn again with another profile", "Writes a sibling branch so you can compare two models side by side with [ and ]."),
     c("undo", "", "", "Revert the last file change made by a tool", "Restores the file as it was before write_file or edit_file ran."),

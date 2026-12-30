@@ -4,7 +4,7 @@ use lostra::client::Client;
 use lostra::config::{Config, DEFAULT_CONFIG, Mode, Paths, Scope};
 use lostra::proto::Event;
 use lostra::store::{Message, Part, Session};
-use lostra::{setup, tui};
+use lostra::{extensions, setup, tui};
 use serde_json::json;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -54,6 +54,13 @@ enum Cmd {
         action: String,
         /// Profile name, default all for list
         name: Option<String>,
+    },
+    /// Manage extensions: list, add, remove or pack
+    Ext {
+        #[arg(default_value = "list")]
+        action: String,
+        /// Ids from the store, or folders with an extension.toml
+        names: Vec<String>,
     },
     /// Check the machine, engines, tools and services
     Doctor,
@@ -129,6 +136,7 @@ async fn run() -> Result<()> {
         Cmd::Setup { models, config_only } => setup::setup(&paths, models, config_only).await?,
         Cmd::Ask { prompt, r#continue, think, file } => ask(&paths, cli.profile, prompt.join(" "), r#continue, think, file).await?,
         Cmd::Models { action, name } => models(&paths, &action, name.or(cli.profile)).await?,
+        Cmd::Ext { action, names } => ext(&paths, &action, &names).await?,
         Cmd::Doctor => {
             if !setup::doctor(&paths).await? {
                 std::process::exit(1);
@@ -204,6 +212,45 @@ async fn run() -> Result<()> {
                 client.call(if matches!(command, Cmd::Lock) { "lock" } else { "engine.stop" }, json!({})).await?;
             }
         }
+    }
+    Ok(())
+}
+
+async fn ext(paths: &Paths, action: &str, names: &[String]) -> Result<()> {
+    let cfg = Config::load(paths)?;
+    if action != "list" && names.is_empty() {
+        bail!("name an extension, for example `lostra ext {action} companions`");
+    }
+    match action {
+        "list" => {
+            let here = extensions::installed(paths);
+            here.iter().for_each(|e| println!("{:<20} {:<9} installed  {}", e.id, e.version, e.about));
+            for e in extensions::store(&cfg).await? {
+                match here.iter().find(|h| h.id == e.id) {
+                    None => println!("{:<20} {:<9} in store   {}", e.id, e.version, e.about),
+                    Some(h) if h.files != e.files => println!("{:<20} {:<9} update     lostra ext add {}", e.id, e.version, e.id),
+                    Some(_) => {}
+                }
+            }
+        }
+        "add" => {
+            for name in names {
+                let folder = lostra::config::expand(name);
+                println!("{}", if folder.join("extension.toml").is_file() {
+                    extensions::add_folder(paths, &folder)?
+                } else {
+                    let ext = extensions::store(&cfg).await?.into_iter().find(|e| e.id == *name).with_context(|| format!("the store has no extension {name:?}"))?;
+                    extensions::add(paths, &cfg, &ext).await?
+                });
+            }
+        }
+        "remove" => {
+            for name in names {
+                println!("{}", extensions::remove(paths, name)?);
+            }
+        }
+        "pack" => print!("{}", extensions::pack(names)?),
+        _ => bail!("use list, add, remove or pack"),
     }
     Ok(())
 }

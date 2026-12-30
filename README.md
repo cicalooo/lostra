@@ -91,6 +91,7 @@ The folder where you start `lostra` is open for that window (unless it is `$HOME
 - `/prompt`, `/notes`, `/template` — edit chat/profile/shared prompts or `RULES.md` (inline or external editor), scratchpad notes, and reusable templates.
 - `/personality [name|new|edit|default|off]`, `/verbosity [low|medium|high]` — choose who answers in this chat or in new ones, and how much of the character shows. Saving an empty text deletes a personality.
 - `/skill <name> [message]`, `/skills` — send a skill's instructions with a message, or choose which skills the model may load by itself.
+- `/extensions` — browse the store for bundles of skills, personalities, templates and themes ([how it works](docs/extension-store.md)).
 - `/context` — inspect token usage across prompts, rules, tools, summaries, images, and messages.
 - `/compare [profile]`, `/undo`, `/find [words]` — generate a sibling reply with another model, revert the last `write_file`/`edit_file` change, or search inside the chat.
 - `/compact [on|off]`, `/summary` — manage or view history compaction.
@@ -101,6 +102,7 @@ The folder where you start `lostra` is open for that window (unless it is `$HOME
 
 - `lostra ask [-c] [-f FILE] [--think high|low|off] "prompt"` — one-shot query (reads stdin too; denies actions requiring approval when non-interactive).
 - `lostra doctor`, `lostra bench [--tokens N]`, `lostra models list|pull|verify|rm [profile]`
+- `lostra ext list|add|remove|pack [id or folder]`
 - `lostra sessions`, `lostra export <id> <path> [--plain] [--branch]`, `lostra import <path>`
 - `lostra config show|check|default`, `lostra passwd`, `lostra keyring`, `lostra lock`, `lostra stop`
 
@@ -110,11 +112,12 @@ Use `/settings` or `Ctrl+P` to edit every setting with inline explanations; them
 
 Files under `~/.config/lostra/`:
 
-- `config.toml` — settings overrides (`[ui]`, `[session]`, `[security]`, `[tools]`, `[tools.permissions]`, `[skills]`, `[web]`, `[media]`, `[models]`, `[engines]`, `[rea]`, `[mcp.NAME]`).
+- `config.toml` — settings overrides (`[ui]`, `[session]`, `[security]`, `[tools]`, `[tools.permissions]`, `[skills]`, `[extensions]`, `[web]`, `[media]`, `[models]`, `[engines]`, `[rea]`, `[mcp.NAME]`).
 - `profiles/NAME.toml` — model profiles created via `Ctrl+P` or by hand.
 - `prompts/NAME.md` — reusable prompt templates.
 - `personalities/NAME.toml` — saved personalities (`prompt` and `verbosity`).
 - `skills/NAME/SKILL.md` — [Agent Skills](https://agentskills.io). Skills in `~/.agents/skills` and in `.agents/skills` of an open working folder are found too; the first of a name wins, in that order.
+- `extensions/ID.toml` — which files an installed extension added.
 - `themes/NAME.toml` — custom themes (Lostra roles or Base16 `base00`–`base0F`).
 - `keymap.toml` — key overrides under `[global]`, `[transcript]`, and `[sidebar]`.
 - `RULES.md` — standing instructions appended to the system prompt.

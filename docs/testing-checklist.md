@@ -56,6 +56,8 @@ Each item says what should happen. `nvidia-smi` in a second terminal shows the V
 - [ ] Ask for something one of your skills covers, without naming it: the model loads it with the `skill` tool first.
 - [ ] `/skill NAME do something`: the skill shows as a folded section above your message.
 
+- [ ] `/extensions`: install Companions, pick one of its personalities, then remove the extension again.
+
 ## Profile editor (Ctrl+P)
 
 - [ ] Press `n`, pick "From a model file…", choose a model file, and confirm the profile shows "ready" and becomes the default.

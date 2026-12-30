@@ -3,6 +3,7 @@ use super::select::{files_below, text_between, tree_items};
 use super::{App, Chip, Focus, Item, Outside, Overlay, PromptScope, WriteTarget, markdown, opens, profiles, theme, view};
 use crate::clipboard::{self, Clip};
 use crate::config::{Config, Mode, Verbosity, expand};
+use crate::extensions;
 use crate::store::{Message, Part, Role};
 use crate::tui::keys::{ACTIONS, Scope};
 use anyhow::{Context, Result};
@@ -269,6 +270,31 @@ impl App {
                     let items = skills.into_iter().map(|s| Item { label: s.name.clone(), detail: s.about, value: s.name }).collect();
                     self.pick_multi("Skills the model knows about", "skills", items, on);
                 }
+            }
+            "extensions" if arg.is_empty() => {
+                self.pick("Extensions (loading the store)", "extension", self.extension_items());
+                let (cfg, done) = (self.cfg.clone(), self.done.clone());
+                tokio::spawn(async move {
+                    let _ = done.send(super::Done::Store(extensions::store(&cfg).await));
+                });
+            }
+            "extensions" => {
+                let here = extensions::installed(&self.paths).into_iter().find(|e| e.id == arg);
+                let there = self.store.iter().find(|e| e.id == arg);
+                let e = there.or(here.as_ref()).with_context(|| format!("no extension called {arg}; /extensions loads the list"))?;
+                let mut items = Vec::new();
+                let mut row = |label: String, detail: &str, value: String| items.push(Item { label, detail: detail.into(), value });
+                match (&here, there) {
+                    (None, Some(_)) => row("Install".into(), &e.about, format!("add {arg}")),
+                    (Some(h), Some(t)) if h.files != t.files => row(format!("Update {} to {}", h.version, t.version), &e.about, format!("add {arg}")),
+                    _ => {}
+                }
+                if here.is_some() {
+                    row("Remove".into(), "files you changed stay", format!("remove {arg}"));
+                }
+                e.files.keys().for_each(|f| row(f.clone(), "read it", format!("show {arg} {f}")));
+                let title = format!("{} {} by {}, {}", e.name, e.version, e.author, e.license);
+                self.pick(&title, "extension-card", items);
             }
             "context" => {
                 let info = self.client.call("context", json!({"session": id, "profile": self.profile_name(), "scope": self.reach()})).await?;
