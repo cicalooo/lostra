@@ -7,6 +7,7 @@ An encrypted terminal chat for local LLMs on Arch Linux. It manages your local i
 - **Full Settings page.** Configure appearance, chats, compaction, prompts, security, tool permissions, web/media services, engines, and MCP servers directly in the app (`/settings` or `Ctrl+P`).
 - **Three modes.** `default` (ask before changes), `plan` (read-only planning), and `yeet` (full access).
 - **Rich chat workflow.** Foldable thinking and tool cards, entry history (`↑`/`↓`), bulk session cleanup in Settings, branching and side-by-side model comparison, file-edit undo, in-chat and cross-chat search, `@file` mentions, reusable prompt templates, and mouse selection/copying in both the transcript and message box.
+- **Skills and personalities.** Folders with a `SKILL.md` teach the model special tasks when it needs them, and saved personalities decide who answers and how much of the character shows, while code and tool calls stay plain.
 - **Files, web, media, and MCP.** Images, PDFs, video frames (plus optional Whisper transcripts), local web search/scraping, sandboxed shell commands, stdio MCP servers, and native [REA](https://github.com/morluto/rea) reverse-engineering support.
 - **Long chats.** Automatic compaction summarises older turns when context fills up while keeping full history on disk.
 - **Themes & transparency.** Fifteen built-in themes plus `terminal` and custom TOML or Base16 schemes, previewed live, with configurable transparency per surface (`canvas`, `sidebar`, `status`, `cards`, `popups`) and surface tint opacity.
@@ -88,6 +89,8 @@ The folder where you start `lostra` is open for that window (unless it is `$HOME
 - `/rea [on|off|pack|hot-cold|full]` — toggle native REA reverse-engineering tools, pick a tool pack (`all`, `native`, `web`, `android`, `dotnet`, `firmware`, `files`, `evidence`), or switch between `hot-cold` and `full` catalogs.
 - `/model [profile]` — switch model; persists across restarts and chat switches.
 - `/prompt`, `/notes`, `/template` — edit chat/profile/shared prompts or `RULES.md` (inline or external editor), scratchpad notes, and reusable templates.
+- `/personality [name|new|edit|default|off]`, `/verbosity [low|medium|high]` — choose who answers in this chat or in new ones, and how much of the character shows. Saving an empty text deletes a personality.
+- `/skill <name> [message]`, `/skills` — send a skill's instructions with a message, or choose which skills the model may load by itself.
 - `/context` — inspect token usage across prompts, rules, tools, summaries, images, and messages.
 - `/compare [profile]`, `/undo`, `/find [words]` — generate a sibling reply with another model, revert the last `write_file`/`edit_file` change, or search inside the chat.
 - `/compact [on|off]`, `/summary` — manage or view history compaction.
@@ -107,9 +110,11 @@ Use `/settings` or `Ctrl+P` to edit every setting with inline explanations; them
 
 Files under `~/.config/lostra/`:
 
-- `config.toml` — settings overrides (`[ui]`, `[session]`, `[security]`, `[tools]`, `[tools.permissions]`, `[web]`, `[media]`, `[models]`, `[engines]`, `[rea]`, `[mcp.NAME]`).
+- `config.toml` — settings overrides (`[ui]`, `[session]`, `[security]`, `[tools]`, `[tools.permissions]`, `[skills]`, `[web]`, `[media]`, `[models]`, `[engines]`, `[rea]`, `[mcp.NAME]`).
 - `profiles/NAME.toml` — model profiles created via `Ctrl+P` or by hand.
 - `prompts/NAME.md` — reusable prompt templates.
+- `personalities/NAME.toml` — saved personalities (`prompt` and `verbosity`).
+- `skills/NAME/SKILL.md` — [Agent Skills](https://agentskills.io). Skills in `~/.agents/skills` and in `.agents/skills` of an open working folder are found too; the first of a name wins, in that order.
 - `themes/NAME.toml` — custom themes (Lostra roles or Base16 `base00`–`base0F`).
 - `keymap.toml` — key overrides under `[global]`, `[transcript]`, and `[sidebar]`.
 - `RULES.md` — standing instructions appended to the system prompt.
@@ -117,7 +122,7 @@ Files under `~/.config/lostra/`:
 ## Security & encryption
 
 - **Sandboxing.** File tools stay within open folders, never follow symlinks outside them, and block `tools.deny` globs (`.env`, private keys). Shell commands run in `bubblewrap` with no network unless requested. Web tools block localhost and private LAN addresses.
-- **Prompt-injection note.** `read_file` and `web_fetch` default to `allow`; set them to `ask` in `/settings tools` if your open folders contain sensitive data. `yeet` mode disables sandboxing (though `sudo` is still blocked and `deny` rules still apply).
+- **Prompt-injection note.** `read_file` and `web_fetch` default to `allow`; set them to `ask` in `/settings tools` if your open folders contain sensitive data. Skills and project rules are instructions the model follows, so only open projects and add skills you trust. `yeet` mode disables sandboxing (though `sudo` is still blocked and `deny` rules still apply).
 - **Encryption.** Chats are stored in SQLCipher and attachments in XChaCha20-Poly1305 under a random master key wrapped by your passphrase/recovery code (Argon2id) and optionally the desktop keyring. Only `lostrad` holds the key in locked memory and auto-locks after `security.idle_lock_minutes` (default 30). Run `lostra doctor` to check for unencrypted swap.
 
 ## Licence

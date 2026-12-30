@@ -6,7 +6,7 @@ use crate::mcp::Mcp;
 use crate::proto::{self, Approval, Event};
 use crate::store::{Compaction, Message, Part, Role, Session, Stats, Store, new_id, now};
 use crate::vault::{Cost, Key, Vault};
-use crate::{export, media, tools};
+use crate::{export, media, skills, tools};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, prelude::BASE64_STANDARD as B64};
 use futures_util::future::join_all;
@@ -335,8 +335,9 @@ impl Daemon {
                 bail!("no model profile yet; press Ctrl+P to add one from a model file");
             }
             Config::profile(&self.paths, &profile)?;
-            let s = lock(&db).create_session(&profile, "high", cfg.session.auto_compact)?;
-            self.changed(s)
+            let store = lock(&db);
+            let s = store.create_session(&profile, "high", cfg.session.auto_compact)?;
+            self.changed(store.update_session(&s.id, |s| s.personality = cfg.session.default_personality)?)
         }
             "session.get" => {
                 let store = lock(&db);
@@ -363,6 +364,10 @@ impl Daemon {
                 if let Some(profile) = profile {
                     Config::profile(&self.paths, profile)?;
                 }
+                let personality = p["personality"].as_str();
+                if let Some(name) = personality.filter(|n| !n.is_empty()) {
+                    Config::personality(&self.paths, name)?;
+                }
                 if think.is_some_and(|t| !["high", "low", "off"].contains(&t)) {
                     bail!("thinking is high, low or off");
                 }
@@ -372,6 +377,7 @@ impl Daemon {
                     set(&mut s.title, title);
                     set(&mut s.profile, profile);
                     set(&mut s.think, think);
+                    set(&mut s.personality, personality);
                     set(&mut s.notes, p["notes"].as_str());
                     set(&mut s.system_prompt, p["system_prompt"].as_str());
                     s.tags = tags.unwrap_or(std::mem::take(&mut s.tags));
@@ -577,8 +583,10 @@ impl Daemon {
             "tools" => {
                 let cfg = Config::load(&self.paths)?;
                 let mcp = self.mcp(&cfg).await;
-                let mode = scope(p).mode;
-                let names: Vec<Value> = tools::specs(&cfg, true, &mcp, mode)
+                let now = scope(p);
+                let mode = now.mode;
+                let skills = skills::offered(&tools::scoped(&cfg, &now, &[]), &self.paths, now.cwd.as_deref());
+                let names: Vec<Value> = tools::specs(&cfg, true, &mcp, &skills, mode)
                     .iter()
                     .map(|t| &t["function"])
                     .map(|f| json!({"name": f["name"], "about": f["description"], "permission": tools::permission(&cfg, mode, f["name"].as_str().unwrap_or(""), &Value::Null)}))
@@ -752,11 +760,12 @@ impl Daemon {
             let name = profile_override.clone().unwrap_or_else(|| sess.profile.clone());
             let profile = Config::profile(&self.paths, &name)?;
             let now = lock(&scope).clone();
-            let specs = tools::specs(&cfg, profile.vision, &mcp, now.mode);
             let opened = lock(&self.opened).get(id).cloned().unwrap_or_default();
             let scoped = tools::scoped(&cfg, &now, &opened);
+            let skills = Arc::new(skills::offered(&scoped, &self.paths, now.cwd.as_deref()));
+            let specs = tools::specs(&cfg, profile.vision, &mcp, &skills, now.mode);
             let rea = mcp.has_server("rea").then(|| crate::rea::prompt_guidance(&cfg.rea, mcp.instructions("rea")));
-            let system = context::system_prompt(&scoped, &self.paths, &profile, &sess.system_prompt, now.cwd.as_deref(), now.mode, rea.as_deref())?;
+            let system = context::system_prompt(&scoped, &self.paths, &profile, &sess, now.cwd.as_deref(), now.mode, rea.as_deref())?;
             let reply = {
                 let _gpu = self.gpu.lock().await;
                 let mut retried = false;
@@ -818,6 +827,7 @@ impl Daemon {
                 store: db.clone(),
                 session: id.into(),
                 mcp: mcp.clone(),
+                skills,
                 budget_px: profile.image_budget_px,
                 vision: profile.vision,
                 max_frames: (room / cfg.media.tokens_per_frame.max(1) / 2).max(1),
@@ -1208,10 +1218,11 @@ impl Daemon {
         let project_files: Vec<String> = proj_rules.iter().map(|(n, _)| n.clone()).collect();
         let rules_project_tokens: usize = proj_rules.iter().map(|(_, t)| context::rough_tokens(t)).sum();
         let mcp = self.mcp(&cfg).await;
-        let specs = tools::specs(&cfg, profile.vision, &mcp, now.mode);
+        let skills = skills::offered(&scoped, &self.paths, now.cwd.as_deref());
+        let specs = tools::specs(&cfg, profile.vision, &mcp, &skills, now.mode);
         let tools_tokens = context::rough_tokens(&json!(specs).to_string());
         let rea = mcp.has_server("rea").then(|| crate::rea::prompt_guidance(&cfg.rea, mcp.instructions("rea")));
-        let system = context::system_prompt(&scoped, &self.paths, &profile, &s.system_prompt, now.cwd.as_deref(), now.mode, rea.as_deref())?;
+        let system = context::system_prompt(&scoped, &self.paths, &profile, &s, now.cwd.as_deref(), now.mode, rea.as_deref())?;
         let system_tokens = context::rough_tokens(&system);
         let fixed = system_tokens + tools_tokens;
         let start = a.summary.as_ref().map_or(0, |s| s.0);

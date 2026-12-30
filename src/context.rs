@@ -1,5 +1,5 @@
 //! Decides what the model sees. The store keeps every message; compaction only changes this view.
-use crate::config::{Config, Mode};
+use crate::config::{Config, Mode, Verbosity};
 use crate::store::{Compaction, Message, Part, Role};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -261,6 +261,7 @@ pub fn request(profile: &crate::config::Profile, think: &str, messages: Vec<Valu
     body
 }
 
+const IN_CHARACTER: &str = "This is how you talk, not what you may do. Tool calls and their arguments, code, files, commands and quoted text stay exact and out of character. Facts, warnings and failed steps are always said clearly. Never let the character skip or invent work.";
 const PLAN_PROMPT: &str = "You are in plan mode: look at anything you need, but change nothing. Explore first. Then reply with a plan the user can approve: what you will change, file by file and in order, and how you will check it. Ask about anything whose answer would change the plan.";
 const YEET_PROMPT: &str = "You have full access to this computer as the user, without a sandbox and without confirmations. Work on your own until the task is done, and check your work. Look at a target before you delete or overwrite it.";
 
@@ -321,12 +322,12 @@ pub fn system_prompt(
     cfg: &Config,
     paths: &crate::config::Paths,
     profile: &crate::config::Profile,
-    session_prompt: &str,
+    session: &crate::store::Session,
     cwd: Option<&std::path::Path>,
     mode: Mode,
     rea_guidance: Option<&str>,
 ) -> anyhow::Result<String> {
-    let mut system = active_prompt(cfg, profile, session_prompt)?.0;
+    let mut system = active_prompt(cfg, profile, &session.system_prompt)?.0;
     if let Ok(rules) = std::fs::read_to_string(paths.config.join("RULES.md"))
         && !rules.trim().is_empty()
     {
@@ -337,6 +338,15 @@ pub fn system_prompt(
     }
     if let Some(guidance) = rea_guidance.filter(|g| !g.trim().is_empty()) {
         system.push_str(&format!("\n\n# Reverse engineering (REA)\n{guidance}"));
+    }
+    if !session.personality.is_empty() {
+        let who = Config::personality(paths, &session.personality)?;
+        let amount = match who.verbosity {
+            Verbosity::Low => "Show it lightly: a word or a short phrase here and there. Keep replies as short as the task allows, and say nothing between tool calls.",
+            Verbosity::Medium => "Stay in character in every reply, at the length the task needs. One short line in character between tool calls is enough.",
+            Verbosity::High => "Play it fully: a vivid voice, reactions and asides, longer replies, and a comment in character on each step of a task.",
+        };
+        system.push_str(&format!("\n\n# Your personality\n{}\n\n{amount}\n{IN_CHARACTER}", who.prompt.trim()));
     }
     if let Some(start) = cfg.tools.roots.first() {
         system.push_str(&format!("\n\n# Files\nRelative paths start in {start}."));
@@ -396,8 +406,9 @@ mod tests {
         assert_eq!(base_prompt(&cfg, &prof).unwrap(), "own file");
         let (chat_text, source) = active_prompt(&cfg, &prof, "chat override text").unwrap();
         assert_eq!((chat_text.as_str(), source.as_str()), ("chat override text", "chat override"));
-        let plan = system_prompt(&cfg, &p, &prof, "", None, Mode::Plan, None).unwrap();
-        assert!(plan.contains("~/Projects") && plan.contains("plan mode") && !system_prompt(&cfg, &p, &prof, "", None, Mode::Default, None).unwrap().contains("plan mode"));
+        let mut plain = crate::store::Session::default();
+        let plan = system_prompt(&cfg, &p, &prof, &plain, None, Mode::Plan, None).unwrap();
+        assert!(plan.contains("~/Projects") && plan.contains("plan mode") && !system_prompt(&cfg, &p, &prof, &plain, None, Mode::Default, None).unwrap().contains("plan mode"));
         let open_dir = dir.path().join("open");
         let closed_dir = dir.path().join("closed");
         std::fs::create_dir_all(&open_dir).unwrap();
@@ -410,10 +421,17 @@ mod tests {
         assert_eq!(loaded.len(), 1, "outside symlink must be refused");
         assert_eq!((loaded[0].0.as_str(), loaded[0].1.as_str()), ("AGENTS.md", "OPEN_RULE"));
         assert!(project_rules(&cfg, Some(&closed_dir)).is_empty(), "unopened dir must be refused");
-        let full = system_prompt(&cfg, &p, &prof, "", Some(&open_dir), Mode::Default, None).unwrap();
+        let full = system_prompt(&cfg, &p, &prof, &plain, Some(&open_dir), Mode::Default, None).unwrap();
         assert!(full.contains("Project instructions (AGENTS.md)") && full.contains("OPEN_RULE") && !full.contains("# Reverse engineering (REA)"));
-        let with_rea = system_prompt(&cfg, &p, &prof, "", Some(&open_dir), Mode::Default, Some("Use rea__discover_tools.")).unwrap();
+        let with_rea = system_prompt(&cfg, &p, &prof, &plain, Some(&open_dir), Mode::Default, Some("Use rea__discover_tools.")).unwrap();
         assert!(with_rea.contains("# Reverse engineering (REA)\nUse rea__discover_tools."));
+        plain.personality = "pirate".into();
+        assert!(system_prompt(&cfg, &p, &prof, &plain, None, Mode::Plan, None).is_err(), "a missing personality is reported, not skipped");
+        std::fs::create_dir_all(p.config.join("personalities")).unwrap();
+        std::fs::write(p.config.join("personalities/pirate.toml"), "verbosity = \"high\"\nprompt = \"Salty captain.\"\n").unwrap();
+        let salty = system_prompt(&cfg, &p, &prof, &plain, None, Mode::Plan, None).unwrap();
+        let at = |t: &str| salty.find(t).unwrap_or_else(|| panic!("{t} is missing"));
+        assert!(at("Salty captain.") < at("Play it fully") && at("Play it fully") < at("out of character") && at("out of character") < at("plan mode"));
         prof.system_prompt_file = Some("/nonexistent/x.md".into());
         assert!(base_prompt(&cfg, &prof).is_err(), "a missing file is reported, not skipped");
     }

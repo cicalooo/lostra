@@ -118,6 +118,7 @@ enum WriteTarget {
     ProfileNamed(String),
     Notes,
     Template(String),
+    Personality(String),
 }
 
 /// A text of several lines, such as a system prompt or chat notes.
@@ -402,6 +403,21 @@ impl App {
     fn profile_name(&self) -> String {
         self.view.as_ref().map_or_else(|| self.profile.clone(), |v| v.session.profile.clone())
     }
+    /// Who answers here, or in the next new chat. Empty: nobody in particular.
+    fn personality_name(&self) -> String {
+        self.view.as_ref().map_or_else(|| self.cfg.session.default_personality.clone(), |v| v.session.personality.clone())
+    }
+    fn personality_about(&self, name: &str) -> String {
+        let default = if self.cfg.session.default_personality == name { "default, " } else { "" };
+        match Config::personality(&self.paths, name) {
+            Ok(p) => format!("{default}{} verbosity: {}", p.verbosity.name(), p.prompt.lines().next().unwrap_or("")),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+    fn skills(&self) -> Vec<crate::skills::Skill> {
+        let cfg = crate::tools::scoped(&self.cfg, &self.reach(), &[]);
+        crate::skills::find(&cfg, &self.paths, Some(&self.cwd))
+    }
     fn session_id(&self) -> Option<String> {
         self.view.as_ref().map(|v| v.session.id.clone())
     }
@@ -495,6 +511,12 @@ impl App {
                 let text = Config::read_preset(&self.paths, name).unwrap_or_default();
                 Ok((format!("Template · {name}"), format!("Ctrl+S saves · Ctrl+E opens in {ed} · Esc cancels"), text))
             }
+            WriteTarget::Personality(name) => {
+                // Checked before the user writes a text that could not be saved.
+                let exists = self.paths.config.join(Config::personality_file(name)?).exists();
+                let text = if exists { Config::personality(&self.paths, name)?.prompt } else { String::new() };
+                Ok((format!("Personality · {name}"), format!("Who is it, how does it talk, what does it call you? Ctrl+S saves · Ctrl+E opens in {ed} · Empty deletes"), text))
+            }
         }
     }
     fn open_write(&mut self, target: WriteTarget) -> Result<()> {
@@ -561,6 +583,30 @@ impl App {
             WriteTarget::Template(name) => {
                 Config::save_preset(&self.paths, &name, &trimmed)?;
                 self.say(format!("Saved template {name}"));
+            }
+            WriteTarget::Personality(name) => {
+                let file = Config::personality_file(&name)?;
+                let path = self.paths.config.join(&file);
+                let exists = path.exists();
+                if !trimmed.is_empty() {
+                    Config::set(&self.paths, &file, &["prompt"], toml::Value::String(trimmed))?;
+                    self.say(format!("Saved {name}"));
+                    if !exists {
+                        Box::pin(self.act("personality", &name)).await?;
+                    }
+                } else if exists {
+                    std::fs::remove_file(&path)?;
+                    if self.cfg.session.default_personality == name {
+                        Config::set(&self.paths, "config.toml", &["session", "default_personality"], toml::Value::String(String::new()))?;
+                        self.reload_config()?;
+                    }
+                    if let Some(v) = self.view.as_ref().filter(|v| v.session.personality == name) {
+                        self.client.call("session.update", json!({"session": v.session.id, "personality": ""})).await?;
+                    }
+                    self.say(format!("Deleted {name}"));
+                } else {
+                    self.say("Nothing was saved");
+                }
             }
         }
         if self.profiles.is_some() {
@@ -1661,6 +1707,16 @@ impl App {
                     profiles::reload(self);
                 }
             }
+            "skills" => {
+                // Names that are not listed here, such as another project's skills, stay as they are.
+                let listed: Vec<String> = self.skills().into_iter().map(|s| s.name).collect();
+                let mut off = self.cfg.skills.off.clone();
+                off.retain(|n| !listed.contains(n));
+                off.extend(listed.into_iter().filter(|n| !values.contains(n)));
+                Config::set(&self.paths, "config.toml", &["skills", "off"], toml::Value::Array(off.into_iter().map(Into::into).collect()))?;
+                self.reload_config()?;
+                self.say(format!("The model knows about {} skills from the next message", values.len()));
+            }
             _ => {}
         }
         Ok(())
@@ -1684,6 +1740,8 @@ impl App {
                 }
             }
             "model" => Box::pin(self.act("model", &value)).await?,
+            "personality" => Box::pin(self.act("personality", &value)).await?,
+            "skill" => Box::pin(self.act("skill", &value)).await?,
             "profile" => profiles::answered(self, value)?,
             "prompt-preset" => {
                 let text = Config::read_preset(&self.paths, &value)?;
@@ -1744,6 +1802,7 @@ impl App {
                     }
                 }
             }
+            "personality-new" if !text.trim().is_empty() => self.open_write(WriteTarget::Personality(text.trim().into()))?,
             "pages" if !text.trim().is_empty() => self.attach(Path::new(about), &text).await?,
             "rename" if !text.trim().is_empty() => self.send("session.update", json!({"session": id, "title": text.trim()}), ""),
             "delete" if text.trim() == "delete" => self.send("session.delete", json!({"session": id}), "Deleted"),
@@ -2307,6 +2366,7 @@ fn editor_temp_path(paths: &Paths, what: &Outside) -> PathBuf {
             WriteTarget::Prompt(_) | WriteTarget::ProfileNamed(_) => ("system-prompt", "md"),
             WriteTarget::Notes => ("chat-notes", "md"),
             WriteTarget::Template(_) => ("template", "md"),
+            WriteTarget::Personality(_) => ("personality", "md"),
         },
     };
     paths.runtime.join(format!("{prefix}-{short}.{ext}"))

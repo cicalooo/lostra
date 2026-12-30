@@ -56,6 +56,7 @@ enum Kind {
     Table,
     Projector,
     Profile,
+    Personality,
     /// A list of words or folders.
     Words,
     Program,
@@ -108,6 +109,7 @@ const UI_SETTINGS: &[Field] = &[
 
 const CHAT_SETTINGS: &[Field] = &[
     f("Chats", "Default profile", &["session", "default_profile"], Kind::Profile, "Active model profile for new chats and restarts."),
+    f("Chats", "Default personality", &["session", "default_personality"], Kind::Personality, "Who answers in new chats. /personality writes one or changes it for one chat, and /verbosity sets how much of it shows."),
     f("Compaction", "Compact by itself", &["session", "auto_compact"], Kind::Switch, "Shortens old turns for the model when the context fills up. You keep the whole chat."),
     f("Compaction", "Compact at", &["session", "compact_at"], Kind::CompactAt, "Three increasing context fractions where old tool output, summaries and final trimming run."),
     f("Compaction", "Keep recent turns", &["session", "keep_recent_turns"], Kind::Steps(&[2, 4, 6, 8, 12, 16, 24, 32]), "Recent turns kept untouched during compaction."),
@@ -130,6 +132,8 @@ const TOOL_SETTINGS: &[Field] = &[
     f("Sandbox & limits", "Denied paths", &["tools", "deny"], Kind::Words, "File names or globs file tools can never read or write, even inside an open folder."),
     f("Sandbox & limits", "Max tool rounds", &["tools", "max_rounds"], Kind::Steps(&[5, 10, 15, 25, 40, 60, 100]), "Maximum tool call rounds per turn before Lostra pauses and asks."),
     f("Sandbox & limits", "Timeout (sec)", &["tools", "timeout_seconds"], Kind::Steps(&[15, 30, 60, 120, 300, 600]), "Maximum seconds a single tool call may run."),
+    f("Skills", "Skill folders", &["skills", "dirs"], Kind::Words, "Where skills are looked for, besides ~/.config/lostra/skills and .agents/skills in the working folder."),
+    f("Skills", "Turned off", &["skills", "off"], Kind::Words, "Skills the model is not told about. /skills ticks them in a list."),
     f("Tool permissions", "web_search", &["tools", "permissions", "web_search"], Kind::Choice(PERM_CHOICES), "Search the web through SearXNG."),
     f("Tool permissions", "web_fetch", &["tools", "permissions", "web_fetch"], Kind::Choice(PERM_CHOICES), "Fetch and read a web page."),
     f("Tool permissions", "web_map", &["tools", "permissions", "web_map"], Kind::Choice(PERM_CHOICES), "List URLs on a site through Firecrawl."),
@@ -145,6 +149,7 @@ const TOOL_SETTINGS: &[Field] = &[
     f("Tool permissions", "session_search", &["tools", "permissions", "session_search"], Kind::Choice(PERM_CHOICES), "Search your saved chat history."),
     f("Tool permissions", "notes", &["tools", "permissions", "notes"], Kind::Choice(PERM_CHOICES), "Read and update this chat's scratchpad."),
     f("Tool permissions", "read_result", &["tools", "permissions", "read_result"], Kind::Choice(PERM_CHOICES), "Read stored output from earlier tool calls."),
+    f("Tool permissions", "skill", &["tools", "permissions", "skill"], Kind::Choice(PERM_CHOICES), "Load the instructions of a skill."),
 ];
 
 const WEB_SETTINGS: &[Field] = &[
@@ -785,6 +790,13 @@ fn step(app: &mut App, up: bool) -> Result<()> {
             let to = if up { at + 1 } else { at + names.len() - 1 } % names.len();
             names[to].clone().into()
         }
+        Kind::Personality => {
+            let mut names = Config::personality_names(&app.paths);
+            names.insert(0, String::new());
+            let at = names.iter().position(|n| Some(n.as_str()) == now.as_ref().and_then(Value::as_str)).unwrap_or(0);
+            let to = if up { at + 1 } else { at + names.len() - 1 } % names.len();
+            names[to].clone().into()
+        }
         Kind::Action(_) | Kind::Surfaces => return Ok(()),
         _ => return enter(app),
     };
@@ -911,6 +923,15 @@ fn enter(app: &mut App) -> Result<()> {
             }
             let items = names.into_iter().map(|n| Item { label: n.clone(), detail: String::new(), value: n });
             app.pick(&f.label, "profile", items.collect());
+        }
+        Kind::Personality => {
+            let mut items: Vec<Item> = Config::personality_names(&app.paths).into_iter().map(|n| Item { label: n.clone(), detail: app.personality_about(&n), value: n }).collect();
+            if items.is_empty() {
+                app.say("No personalities yet. /personality new NAME writes one");
+                return Ok(());
+            }
+            items.push(Item { label: "None".into(), detail: "answers plainly".into(), value: CLEAR_FIELD.into() });
+            app.pick(&f.label, "profile", items);
         }
         Kind::Model | Kind::Table | Kind::Projector => {
             let mut items: Vec<Item> = model_files(&app.cfg, engine, f.kind)

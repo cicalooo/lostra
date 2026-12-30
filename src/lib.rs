@@ -11,6 +11,7 @@ pub mod model;
 pub mod proto;
 pub mod rea;
 pub mod setup;
+pub mod skills;
 pub mod store;
 pub mod tools;
 pub mod tui;

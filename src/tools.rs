@@ -4,6 +4,7 @@ use crate::context::{CUT, clip};
 use crate::engine::Group;
 use crate::mcp::Mcp;
 use crate::media;
+use crate::skills::Skill;
 use crate::store::{Part, Store};
 use crate::web;
 use anyhow::{Context, Result, anyhow, bail};
@@ -24,6 +25,7 @@ pub struct Ctx {
     pub store: Arc<Mutex<Store>>,
     pub session: String,
     pub mcp: Arc<Mcp>,
+    pub skills: Arc<Vec<Skill>>,
     pub budget_px: u32,
     pub vision: bool,
     pub max_frames: usize,
@@ -44,7 +46,7 @@ fn spec(name: &str, description: &str, required: &[&str], properties: Value) -> 
 }
 
 /// Tool definitions for the engine, without the ones the user denied.
-pub fn specs(cfg: &Config, vision: bool, mcp: &Mcp, mode: Mode) -> Vec<Value> {
+pub fn specs(cfg: &Config, vision: bool, mcp: &Mcp, skills: &[Skill], mode: Mode) -> Vec<Value> {
     let s = |d: &str| json!({"type": "string", "description": d});
     let n = |d: &str| json!({"type": "integer", "description": d});
     let mut all = vec![
@@ -70,6 +72,12 @@ pub fn specs(cfg: &Config, vision: bool, mcp: &Mcp, mode: Mode) -> Vec<Value> {
     ];
     if vision {
         all.push(spec("video_frames", "Look at frames of a video file.", &["path"], json!({"path": s("Video path"), "start": n("From second"), "end": n("To second")})));
+    }
+    if !skills.is_empty() {
+        let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+        let list: String = skills.iter().map(|s| format!("\n- {}: {}", s.name, s.about)).collect();
+        all.push(spec("skill", &format!("Load instructions for a special kind of task. If the task fits one of these, load it before you start:{list}"), &["name"],
+            json!({"name": {"type": "string", "enum": names}, "file": s("A file the skill's instructions mention, relative to its folder. Leave it out for the instructions")})));
     }
     all.extend(mcp.tools());
     all.retain(|t| permission(cfg, mode, t["function"]["name"].as_str().unwrap_or(""), &Value::Null) != Permission::Deny);
@@ -480,6 +488,16 @@ fn file_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
             std::fs::set_permissions(&path, mode)?;
             Ok(format!("Wrote {} ({} lines).\n{}", path.display(), new.lines().count(), clip(&diff(&old, &new), 1500)))
         }
+        "skill" => {
+            let name = arg(args, "name")?;
+            let skill = ctx.skills.iter().find(|s| s.name == name).with_context(|| format!("there is no skill named {name:?}"))?;
+            let Some(file) = args["file"].as_str().filter(|f| !f.is_empty()) else { return skill.text() };
+            let real = skill.dir.join(file).canonicalize().with_context(|| format!("the skill {name} has no file {file}"))?;
+            if !real.starts_with(&skill.dir) || !real.is_file() || denied(cfg, &real) {
+                bail!("{file} is not a readable file of the skill {name}");
+            }
+            read_text(&real)
+        }
         "session_search" => {
             let hits = ctx.store.lock().unwrap().search(arg(args, "query")?, None, 12)?;
             let rows: Vec<String> = hits.iter().map(|h| format!("[{}] {}", h.title, h.snippet)).collect();
@@ -595,6 +613,7 @@ mod tests {
             store: Arc::new(Mutex::new(store)),
             session,
             mcp: Arc::default(),
+            skills: Arc::default(),
             budget_px: 1_000_000,
             vision: true,
             max_frames: 8,
@@ -719,6 +738,27 @@ mod tests {
         let more = run(&c, "read_result", &json!({"handle": out.handle.unwrap(), "offset": 24_000})).await;
         assert!(more.text.contains("END"));
         assert!(!run(&c, "nonsense", &json!({})).await.ok);
+    }
+
+    #[tokio::test]
+    async fn skills_load_and_keep_to_their_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ctx(dir.path());
+        let named = |c: &Ctx| specs(&c.cfg, false, &c.mcp, &c.skills, Mode::Plan).iter().any(|t| t["function"]["name"] == "skill");
+        assert!(!named(&c), "without skills there is no tool");
+        let home = dir.path().canonicalize().unwrap().join("deploy");
+        std::fs::create_dir_all(home.join("docs")).unwrap();
+        std::fs::write(home.join("SKILL.md"), "---\ndescription: Ship it\n---\nRead docs/a.md").unwrap();
+        std::fs::write(home.join("docs/a.md"), "step one").unwrap();
+        std::fs::write(home.join(".env"), "KEY").unwrap();
+        std::fs::write(dir.path().join("outside"), "x").unwrap();
+        c.skills = Arc::new(vec![Skill { name: "deploy".into(), about: "Ship it".into(), dir: home, manual: false }]);
+        assert!(named(&c));
+        assert!(run(&c, "skill", &json!({"name": "deploy"})).await.text.ends_with("Read docs/a.md"));
+        assert_eq!(run(&c, "skill", &json!({"name": "deploy", "file": "docs/a.md"})).await.text, "step one");
+        for bad in [json!({"name": "nope"}), json!({"name": "deploy", "file": "../outside"}), json!({"name": "deploy", "file": "/etc/passwd"}), json!({"name": "deploy", "file": ".env"})] {
+            assert!(!run(&c, "skill", &bad).await.ok, "{bad}");
+        }
     }
 
     #[tokio::test]

@@ -191,7 +191,23 @@ impl App {
                 .map(|(n, _)| (n, "template".to_string()))
                 .collect::<Vec<_>>()
         };
-        let found = match name {
+        let people = || Config::personality_names(&self.paths);
+        let mut found = match name {
+            "personality" => match rest.split_once(' ') {
+                Some((word @ ("edit" | "default"), _)) => people().into_iter().map(|n| (format!("{word} {n}"), self.personality_about(&n))).collect(),
+                _ => {
+                    let mut v: Vec<_> = people().into_iter().map(|n| (n.clone(), self.personality_about(&n))).collect();
+                    v.extend(fixed(&[
+                        ("off", "answer plainly in this chat"),
+                        ("new", "write a new one"),
+                        ("edit", "change this chat's personality"),
+                        ("default", "use this chat's personality in new chats"),
+                    ]));
+                    v
+                }
+            },
+            "verbosity" => fixed(&[("low", "a light touch, short replies"), ("medium", "in character, as long as the task needs"), ("high", "vivid, with comments on every step")]),
+            "skill" => self.skills().into_iter().map(|s| (s.name, s.about)).collect(),
             "mode" => fixed(&[("default", "asks before it changes anything"), ("plan", "looks at everything, changes nothing"), ("yeet", "full access, never asks")]),
             "think" => fixed(&[("high", "as long as the profile allows"), ("low", "briefly"), ("off", "answers straight away, with the direct sampling")]),
             "compact" => fixed(&[("on", "shorten this chat by itself when it gets long"), ("off", "only when you run /compact")]),
@@ -238,6 +254,8 @@ impl App {
             "cd" | "allow" => paths(rest, true),
             _ => vec![],
         };
+        // Enter takes the first one, so what was typed in full comes before names that only contain it.
+        found.sort_by_key(|(v, _)| v != rest);
         let is_path = ["attach", "import", "export", "cd", "allow"].contains(&name);
         let list = found
             .into_iter()

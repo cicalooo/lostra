@@ -63,7 +63,7 @@ async fn rig(ctx: usize) -> Rig {
     std::fs::write(
         paths.config.join("config.toml"),
         format!(
-            "[session]\ndefault_profile = \"fake\"\n[security]\nunlock = [\"passphrase\"]\n[tools]\nroots = [{:?}]\n[models]\ndirs = [{d:?}]\n[engines]\nninfer = {engine:?}\n[mcp.demo]\ncommand = {mcp:?}\npermission = \"allow\"\n",
+            "[session]\ndefault_profile = \"fake\"\n[security]\nunlock = [\"passphrase\"]\n[tools]\nroots = [{:?}]\n[models]\ndirs = [{d:?}]\n[engines]\nninfer = {engine:?}\n[mcp.demo]\ncommand = {mcp:?}\npermission = \"allow\"\n[skills]\ndirs = []\n",
             d.join("root")
         ),
     )
@@ -413,6 +413,37 @@ async fn undo_compare_prompt_notes_and_context() {
 }
 
 #[tokio::test]
+async fn skills_and_personalities_reach_the_model() {
+    let mut r = rig(32_768).await;
+    let config = r.paths.config.clone();
+    std::fs::create_dir_all(config.join("skills/deploy")).unwrap();
+    std::fs::write(config.join("skills/deploy/SKILL.md"), "---\nname: deploy\ndescription: Ship a release\n---\nTAG_FIRST").unwrap();
+    std::fs::create_dir_all(config.join("personalities")).unwrap();
+    std::fs::write(config.join("personalities/pirate.toml"), "prompt = \"SALTY_CAPTAIN\"\n").unwrap();
+    let settings = std::fs::read_to_string(config.join("config.toml")).unwrap();
+    std::fs::write(config.join("config.toml"), settings.replace("[session]", "[session]\ndefault_personality = \"pirate\"")).unwrap();
+
+    let id = r.session().await;
+    let (error, asked) = {
+        r.call("send", json!({"session": id, "text": tool("skill", json!({"name": "deploy"}))})).await;
+        r.turn_end(false).await
+    };
+    assert_eq!((error, asked.len()), (None, 0), "loading a skill does not ask");
+    assert!(r.last(&id).await.contains("TAG_FIRST"));
+    let log = r.dir.path().join("requests.jsonl");
+    let first: Value = serde_json::from_str(std::fs::read_to_string(&log).unwrap().lines().next().unwrap()).unwrap();
+    assert!(first["messages"][0]["content"].as_str().unwrap().contains("SALTY_CAPTAIN"), "new chats use the default");
+    let spec = first["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "skill").unwrap();
+    assert!(spec["function"]["description"].as_str().unwrap().contains("deploy: Ship a release"));
+
+    assert!(r.client().call("session.update", json!({"session": id, "personality": "nobody"})).await.is_err());
+    r.call("session.update", json!({"session": id, "personality": ""})).await;
+    std::fs::remove_file(&log).unwrap();
+    assert_eq!(r.say(&id, "plain").await, None);
+    assert!(!std::fs::read_to_string(&log).unwrap().contains("SALTY_CAPTAIN"));
+}
+
+#[tokio::test]
 async fn bulk_delete_removes_target_sessions_and_emits_events() {
     let mut r = rig(32_768).await;
     let s1 = r.session().await;
@@ -451,7 +482,7 @@ async fn native_rea_hot_cold_pagination_timeout_and_reload() {
     let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_engine.py");
     let mcp = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_mcp.py");
     let base_cfg = format!(
-        "[session]\ndefault_profile = \"fake\"\n[security]\nunlock = [\"passphrase\"]\n[tools]\nroots = [{:?}]\ntimeout_seconds = 1\n[models]\ndirs = [{d:?}]\n[engines]\nninfer = {engine:?}\n[rea]\nenabled = true\ncommand = {mcp:?}\npermission = \"allow\"\ncatalog = \"hot-cold\"\npack = \"native\"\ntimeout_seconds = 10\n",
+        "[session]\ndefault_profile = \"fake\"\n[security]\nunlock = [\"passphrase\"]\n[tools]\nroots = [{:?}]\ntimeout_seconds = 1\n[models]\ndirs = [{d:?}]\n[engines]\nninfer = {engine:?}\n[rea]\nenabled = true\ncommand = {mcp:?}\npermission = \"allow\"\ncatalog = \"hot-cold\"\npack = \"native\"\ntimeout_seconds = 10\n[skills]\ndirs = []\n",
         d.join("root")
     );
     std::fs::write(paths.config.join("config.toml"), &base_cfg).unwrap();

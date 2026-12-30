@@ -1319,6 +1319,10 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     {
         left.push(Span::styled(format!("  {rule_file}"), Style::new().fg(t.tool)));
     }
+    let who = app.personality_name();
+    if !who.is_empty() {
+        left.push(Span::styled(format!("  {who}"), Style::new().fg(t.accent)));
+    }
     if app.view.as_ref().is_some_and(|v| !v.session.system_prompt.trim().is_empty()) {
         left.push(Span::styled("  chat prompt", Style::new().fg(t.accent)));
     }

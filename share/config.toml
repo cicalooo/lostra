@@ -13,6 +13,7 @@ editor = ""                   # external editor command; empty picks a desktop e
 
 [session]
 default_profile = ""
+default_personality = ""      # a name from personalities/, used by new chats; empty answers plainly
 auto_compact = true
 compact_at = [0.60, 0.75, 0.85]
 keep_recent_turns = 12
@@ -48,6 +49,11 @@ pdf_pages = "allow"
 session_search = "allow"
 notes = "allow"
 read_result = "allow"
+skill = "allow"
+
+[skills]                      # folders with a SKILL.md, also read from skills/ here and .agents/skills in the working folder
+dirs = ["~/.agents/skills"]
+off = []                      # names the model is not told about; /skill NAME still works
 
 [web]
 searxng_url = "http://127.0.0.1:8888"

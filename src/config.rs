@@ -75,6 +75,7 @@ pub struct Config {
     pub session: Session,
     pub security: Security,
     pub tools: Tools,
+    pub skills: Skills,
     pub web: Web,
     pub media: Media,
     pub models: Models,
@@ -114,6 +115,7 @@ fn one() -> f64 {
 #[serde(deny_unknown_fields)]
 pub struct Session {
     pub default_profile: String,
+    pub default_personality: String,
     pub auto_compact: bool,
     pub compact_at: [f64; 3],
     pub keep_recent_turns: usize,
@@ -145,6 +147,13 @@ pub struct Tools {
     pub max_rounds: usize,
     pub timeout_seconds: u64,
     pub permissions: BTreeMap<String, Permission>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Skills {
+    pub dirs: Vec<String>,
+    pub off: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -324,6 +333,35 @@ pub struct Measured {
     pub vram_peak_mib: u64,
 }
 
+/// How much of a personality shows in its replies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verbosity {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl Verbosity {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Who answers: a saved character in personalities/NAME.toml.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Personality {
+    #[serde(default)]
+    pub verbosity: Verbosity,
+    pub prompt: String,
+}
+
 fn merge(base: &mut Table, over: Table) {
     for (key, value) in over {
         match (base.get_mut(&key), value) {
@@ -417,8 +455,16 @@ impl Config {
     }
 
     pub fn profile_names(paths: &Paths) -> Vec<String> {
+        Self::names_in(paths, "profiles")
+    }
+
+    pub fn personality_names(paths: &Paths) -> Vec<String> {
+        Self::names_in(paths, "personalities")
+    }
+
+    fn names_in(paths: &Paths, folder: &str) -> Vec<String> {
         let mut names = Vec::new();
-        for entry in std::fs::read_dir(paths.config.join("profiles")).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(paths.config.join(folder)).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "toml")
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
@@ -475,6 +521,25 @@ impl Config {
     pub fn profile(paths: &Paths, name: &str) -> Result<Profile> {
         let table = Self::profile_table(paths, name)?;
         table.try_into().with_context(|| format!("invalid profile {name}"))
+    }
+
+    /// Where a personality is saved, below the config folder. The words /personality uses itself cannot be names.
+    pub fn personality_file(name: &str) -> Result<String> {
+        if name.is_empty() || name.starts_with('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)) {
+            bail!("use letters, digits, dots and dashes for the personality name");
+        }
+        if ["new", "edit", "default", "off"].contains(&name) {
+            bail!("{name} is a command of /personality; choose another name");
+        }
+        Ok(format!("personalities/{name}.toml"))
+    }
+
+    pub fn personality(paths: &Paths, name: &str) -> Result<Personality> {
+        let table = read_table(&paths.config.join(Self::personality_file(name)?))?;
+        if table.is_empty() {
+            bail!("no personality named {name:?}; choose another with /personality");
+        }
+        table.try_into().with_context(|| format!("invalid personality {name}"))
     }
 
     pub fn find_model(&self, file: &str) -> Result<PathBuf> {
@@ -671,6 +736,23 @@ mod tests {
         for bad in ["", "../x", "a/b", ".hidden", "a\\b"] {
             assert!(Config::read_preset(&p, bad).is_err(), "read {bad:?}");
             assert!(Config::save_preset(&p, bad, "x").is_err(), "save {bad:?}");
+        }
+    }
+
+    #[test]
+    fn personalities_save_and_change_verbosity() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = test_paths(dir.path());
+        assert!(Config::personality(&p, "pirate").is_err());
+        let file = Config::personality_file("pirate").unwrap();
+        let text = "Salty \"captain\".\nCalls you matey.";
+        Config::set(&p, &file, &["prompt"], Value::String(text.into())).unwrap();
+        assert_eq!(Config::personality(&p, "pirate").unwrap(), Personality { verbosity: Verbosity::Medium, prompt: text.into() });
+        Config::set(&p, &file, &["verbosity"], Value::String("high".into())).unwrap();
+        assert_eq!(Config::personality(&p, "pirate").unwrap(), Personality { verbosity: Verbosity::High, prompt: text.into() });
+        assert_eq!(Config::personality_names(&p), ["pirate"]);
+        for bad in ["", "../x", "a b", ".hidden", "off", "new"] {
+            assert!(Config::personality_file(bad).is_err(), "{bad:?}");
         }
     }
 

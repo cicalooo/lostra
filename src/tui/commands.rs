@@ -2,7 +2,7 @@
 use super::select::{files_below, text_between, tree_items};
 use super::{App, Chip, Focus, Item, Outside, Overlay, PromptScope, WriteTarget, markdown, opens, profiles, theme, view};
 use crate::clipboard::{self, Clip};
-use crate::config::{Config, Mode, expand};
+use crate::config::{Config, Mode, Verbosity, expand};
 use crate::store::{Message, Part, Role};
 use crate::tui::keys::{ACTIONS, Scope};
 use anyhow::{Context, Result};
@@ -12,6 +12,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
+
+const NO_SKILLS: &str = "No skills yet. Put one in ~/.config/lostra/skills/NAME/SKILL.md";
 
 impl App {
     pub(super) async fn act(&mut self, name: &str, arg: &str) -> Result<()> {
@@ -185,6 +187,87 @@ impl App {
                     self.draft_dirty = Some(Instant::now());
                     self.focus = Focus::Input;
                     self.say(format!("Inserted template {arg}"));
+                }
+            }
+            "personality" => {
+                let now = self.personality_name();
+                match arg.split_once(' ').map_or((arg, ""), |(a, b)| (a, b.trim())) {
+                    ("", _) => {
+                        let mut items: Vec<Item> = Config::personality_names(&self.paths)
+                            .into_iter()
+                            .map(|n| Item { label: if n == now { format!("{n}  (current)") } else { n.clone() }, detail: self.personality_about(&n), value: n })
+                            .collect();
+                        items.push(Item { label: "None".into(), detail: "answers plainly".into(), value: "off".into() });
+                        items.push(Item { label: "New personality…".into(), detail: "write who answers you".into(), value: "new".into() });
+                        self.pick("Personality for this chat", "personality", items);
+                    }
+                    ("new", "") => self.prompt("New personality name", "Letters, digits, dots and dashes.", "personality-new", "", "", false),
+                    ("edit", "") if now.is_empty() => anyhow::bail!("this chat has no personality; use /personality edit NAME"),
+                    ("edit", "") => self.open_write(WriteTarget::Personality(now))?,
+                    ("new" | "edit", name) => self.open_write(WriteTarget::Personality(name.into()))?,
+                    ("default", name) => {
+                        let name = match name {
+                            "" => now,
+                            "off" => String::new(),
+                            name => name.into(),
+                        };
+                        if !name.is_empty() {
+                            Config::personality(&self.paths, &name)?;
+                        }
+                        Config::set(&self.paths, "config.toml", &["session", "default_personality"], toml::Value::String(name.clone()))?;
+                        self.reload_config()?;
+                        self.say(if name.is_empty() { "New chats answer plainly".into() } else { format!("New chats start with {name}") });
+                    }
+                    (name, "") => {
+                        let name = if name == "off" { "" } else { name };
+                        let id = self.ensure_session().await?;
+                        let said = if name.is_empty() { "This chat answers plainly".into() } else { format!("{name} answers from the next reply") };
+                        self.send("session.update", json!({"session": id, "personality": name}), &said);
+                    }
+                    _ => anyhow::bail!("use /personality [NAME|new|edit|default|off]"),
+                }
+            }
+            "verbosity" => {
+                let name = self.personality_name();
+                anyhow::ensure!(!name.is_empty(), "choose a personality first with /personality");
+                let next = match (arg, Config::personality(&self.paths, &name)?.verbosity) {
+                    ("", Verbosity::Low) | ("medium", _) => Verbosity::Medium,
+                    ("", Verbosity::Medium) | ("high", _) => Verbosity::High,
+                    ("", Verbosity::High) | ("low", _) => Verbosity::Low,
+                    _ => anyhow::bail!("use /verbosity low, medium or high"),
+                };
+                Config::set(&self.paths, &Config::personality_file(&name)?, &["verbosity"], toml::Value::String(next.name().into()))?;
+                self.say(format!("{name} has {} verbosity from the next reply", next.name()));
+            }
+            "skill" if arg.is_empty() => {
+                let items: Vec<Item> = self.skills().into_iter().map(|s| Item { label: s.name.clone(), detail: s.about, value: s.name }).collect();
+                if items.is_empty() {
+                    self.say(NO_SKILLS);
+                } else {
+                    self.pick("Use a skill", "skill", items);
+                }
+            }
+            "skill" => {
+                let (name, message) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(n, m)| (n, m.trim()));
+                let text = self.skills().into_iter().find(|s| s.name == name).with_context(|| format!("there is no skill called {name}"))?.text()?;
+                let label = format!("skill {name}");
+                self.chips.push(Chip { label: label.clone(), tokens: crate::context::rough_tokens(&text), parts: vec![Part::Document { name: label, text }], path: None });
+                self.focus = Focus::Input;
+                if message.is_empty() {
+                    self.say(format!("The skill {name} goes with your next message"));
+                } else {
+                    self.input.set(message.into());
+                    Box::pin(self.submit_inner(false)).await?;
+                }
+            }
+            "skills" => {
+                let skills: Vec<_> = self.skills().into_iter().filter(|s| !s.manual).collect();
+                if skills.is_empty() {
+                    self.say(NO_SKILLS);
+                } else {
+                    let on = skills.iter().enumerate().filter(|(_, s)| !self.cfg.skills.off.contains(&s.name)).map(|(i, _)| i).collect();
+                    let items = skills.into_iter().map(|s| Item { label: s.name.clone(), detail: s.about, value: s.name }).collect();
+                    self.pick_multi("Skills the model knows about", "skills", items, on);
                 }
             }
             "context" => {

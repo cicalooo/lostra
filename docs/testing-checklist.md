@@ -48,6 +48,14 @@ Each item says what should happen. `nvidia-smi` in a second terminal shows the V
 - [ ] `lostra yeet` in a test folder: the model works through a task without asking and can use your own tools (cargo, git).
 - [ ] Switch to yeet with `Shift+Tab` or `/yeet` while a question is open: that question still waits for you.
 
+## Skills and personalities
+
+- [ ] `/personality new NAME`, describe someone, `Ctrl+S`: the next reply is in character. `/verbosity low` and `high` make a clear difference.
+- [ ] In character, ask for a change to a file: the file, the commands and the approval card stay plain.
+- [ ] `/personality default`, then `Ctrl+N`: the new chat answers in character. `/personality off` answers plainly.
+- [ ] Ask for something one of your skills covers, without naming it: the model loads it with the `skill` tool first.
+- [ ] `/skill NAME do something`: the skill shows as a folded section above your message.
+
 ## Profile editor (Ctrl+P)
 
 - [ ] Press `n`, pick "From a model file…", choose a model file, and confirm the profile shows "ready" and becomes the default.
