@@ -107,7 +107,9 @@ impl Editor {
         self.anchor = None;
     }
     fn delete_selection(&mut self) -> bool {
-        let Some((a, b)) = self.selection() else { return false };
+        let Some((a, b)) = self.selection() else {
+            return false;
+        };
         self.cut(a, b);
         true
     }
@@ -126,16 +128,28 @@ impl Editor {
         self.cursor += clean.len();
     }
     fn before(&self) -> usize {
-        self.text[..self.cursor].graphemes(true).next_back().map_or(self.cursor, |g| self.cursor - g.len())
+        self.text[..self.cursor]
+            .graphemes(true)
+            .next_back()
+            .map_or(self.cursor, |g| self.cursor - g.len())
     }
     fn after(&self) -> usize {
-        self.text[self.cursor..].graphemes(true).next().map_or(self.cursor, |g| self.cursor + g.len())
+        self.text[self.cursor..]
+            .graphemes(true)
+            .next()
+            .map_or(self.cursor, |g| self.cursor + g.len())
     }
     fn word_before(&self) -> usize {
-        self.text[..self.cursor].unicode_word_indices().next_back().map_or(0, |w| w.0)
+        self.text[..self.cursor]
+            .unicode_word_indices()
+            .next_back()
+            .map_or(0, |w| w.0)
     }
     fn word_after(&self) -> usize {
-        self.text[self.cursor..].unicode_word_indices().next().map_or(self.text.len(), |w| self.cursor + w.0 + w.1.len())
+        self.text[self.cursor..]
+            .unicode_word_indices()
+            .next()
+            .map_or(self.text.len(), |w| self.cursor + w.0 + w.1.len())
     }
     pub fn left(&mut self, select: bool) {
         if !select && let Some((a, _)) = self.selection() {
@@ -156,10 +170,18 @@ impl Editor {
         self.step(self.word_after(), select);
     }
     pub fn home(&mut self, select: bool) {
-        self.step(self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1), select);
+        self.step(
+            self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1),
+            select,
+        );
     }
     pub fn end(&mut self, select: bool) {
-        self.step(self.text[self.cursor..].find('\n').map_or(self.text.len(), |i| self.cursor + i), select);
+        self.step(
+            self.text[self.cursor..]
+                .find('\n')
+                .map_or(self.text.len(), |i| self.cursor + i),
+            select,
+        );
     }
     pub fn backspace(&mut self) {
         if self.delete_selection() {
@@ -222,14 +244,19 @@ impl Editor {
     }
 
     fn display_width(&self, s: &str) -> usize {
-        s.graphemes(true).map(|g| if g == "\t" { 1 } else { g.width() }).sum()
+        s.graphemes(true)
+            .map(|g| if g == "\t" { 1 } else { g.width() })
+            .sum()
     }
 
     /// Cursor position as (column, line) at this width.
     pub fn position(&self, width: usize) -> (usize, usize) {
         let lines = self.lines(width);
         let row = lines.iter().rposition(|l| l.0 <= self.cursor).unwrap_or(0);
-        (self.display_width(&self.text[lines[row].0..self.cursor]), row)
+        (
+            self.display_width(&self.text[lines[row].0..self.cursor]),
+            row,
+        )
     }
 
     fn offset_in(&self, from: usize, to: usize, column: usize) -> usize {
@@ -253,15 +280,26 @@ impl Editor {
     pub fn word_range(&self, at: usize) -> Option<(usize, usize)> {
         let inside = |c: char| c.is_alphanumeric() || "_-./~:@".contains(c);
         let ch = self.text[at..].chars().next().filter(|c| inside(*c))?;
-        let start = self.text[..at].char_indices().rev().take_while(|(_, c)| inside(*c)).last().map_or(at, |(i, _)| i);
+        let start = self.text[..at]
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| inside(*c))
+            .last()
+            .map_or(at, |(i, _)| i);
         let after = at + ch.len_utf8();
-        let end = self.text[after..].char_indices().take_while(|(_, c)| inside(*c)).last().map_or(after, |(i, c)| after + i + c.len_utf8());
+        let end = self.text[after..]
+            .char_indices()
+            .take_while(|(_, c)| inside(*c))
+            .last()
+            .map_or(after, |(i, c)| after + i + c.len_utf8());
         Some((start, end))
     }
 
     pub fn line_range(&self, at: usize) -> (usize, usize) {
         let start = self.text[..at].rfind('\n').map_or(0, |i| i + 1);
-        let end = self.text[at..].find('\n').map_or(self.text.len(), |i| at + i);
+        let end = self.text[at..]
+            .find('\n')
+            .map_or(self.text.len(), |i| at + i);
         (start, end)
     }
 
@@ -269,12 +307,18 @@ impl Editor {
     pub fn vertical(&mut self, width: usize, down: bool, select: bool) -> bool {
         let lines = self.lines(width);
         let (column, row) = self.position(width);
-        let Some(&(from, to)) = (if down { lines.get(row + 1) } else { row.checked_sub(1).and_then(|r| lines.get(r)) }) else {
+        let Some(&(from, to)) = (if down {
+            lines.get(row + 1)
+        } else {
+            row.checked_sub(1).and_then(|r| lines.get(r))
+        }) else {
             return false;
         };
         let mut target = self.offset_in(from, to, column);
         // On a soft-wrapped line, `to == lines[row].0` maps back to the start of `row` in `position()`.
-        if !down && target == lines[row].0 && from < target
+        if !down
+            && target == lines[row].0
+            && from < target
             && let Some((prev_i, _)) = self.text[from..target].grapheme_indices(true).next_back()
         {
             target = from + prev_i;
@@ -307,7 +351,11 @@ mod tests {
         assert!(e.text.starts_with("a\nb"));
         let mut e = Editor::default();
         e.set("some words here and averyverylongword".into());
-        let shown: Vec<&str> = e.lines(10).into_iter().map(|(a, b)| &e.text[a..b]).collect();
+        let shown: Vec<&str> = e
+            .lines(10)
+            .into_iter()
+            .map(|(a, b)| &e.text[a..b])
+            .collect();
         assert_eq!(shown, ["some words ", "here and ", "averyveryl", "ongword"]);
     }
 
@@ -319,7 +367,10 @@ mod tests {
         e.word_right(true);
         assert_eq!(e.selected(), Some("second"));
         e.right(false);
-        assert_eq!((e.selection(), e.cursor), (None, "héllo world\nsecond".len()));
+        assert_eq!(
+            (e.selection(), e.cursor),
+            (None, "héllo world\nsecond".len())
+        );
         e.word_left(true);
         assert_eq!(e.selected(), Some("second"));
         e.insert("2nd");
@@ -330,7 +381,11 @@ mod tests {
         assert_eq!(e.text, "héllo world\n");
 
         e.set("héllo world\nfoo/bar baz".into());
-        assert_eq!(e.word_range(e.offset_at(20, 0, 1)).map(|(a, b)| &e.text[a..b]), Some("héllo"));
+        assert_eq!(
+            e.word_range(e.offset_at(20, 0, 1))
+                .map(|(a, b)| &e.text[a..b]),
+            Some("héllo")
+        );
         assert_eq!(e.word_range(e.offset_at(20, 0, 5)), None);
         let p = e.offset_at(20, 1, 2);
         assert_eq!(e.word_range(p).map(|(a, b)| &e.text[a..b]), Some("foo/bar"));
@@ -380,7 +435,24 @@ mod tests {
         for i in 0..(MAX_HISTORY + 5) {
             h.push(&format!("entry {i}"));
         }
-        assert_eq!(h.up(""), Some(format!("entry {}", MAX_HISTORY + 4).as_str()));
+        assert_eq!(
+            h.up(""),
+            Some(format!("entry {}", MAX_HISTORY + 4).as_str())
+        );
         assert_eq!(h.position(), Some((MAX_HISTORY, MAX_HISTORY)));
+    }
+
+    #[test]
+    fn vertical_up_escapes_soft_wrapped_row() {
+        let mut ed = Editor::default();
+        ed.set("abcd efghijklm".into());
+        assert_eq!(ed.lines(10).len(), 2);
+        ed.cursor = ed.text.len();
+        assert!(ed.vertical(10, false, false));
+        assert_eq!(
+            ed.position(10).1,
+            0,
+            "up arrow must land on row 0, not stay on row 1"
+        );
     }
 }

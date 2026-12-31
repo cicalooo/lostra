@@ -23,23 +23,70 @@ pub struct Approval {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event {
-    Engine { state: State },
+    Engine {
+        state: State,
+    },
     Locked,
     Unlocked,
-    Session { data: Session },
-    Deleted { session: String },
-    TurnStart { session: String },
-    Text { session: String, text: String },
-    Reasoning { session: String, text: String },
-    Progress { session: String, done: u64, total: u64 },
-    ToolName { session: String, name: String },
-    Message { session: String, data: Message },
-    Approval { data: Approval },
-    ApprovalDone { id: String },
-    Compacting { session: String },
-    Compacted { session: String, what: String, turns: usize, saved: usize },
-    TurnEnd { session: String, error: Option<String> },
-    Notice { text: String },
+    Session {
+        data: Session,
+    },
+    Deleted {
+        session: String,
+    },
+    TurnStart {
+        session: String,
+    },
+    Text {
+        session: String,
+        text: String,
+    },
+    Reasoning {
+        session: String,
+        text: String,
+    },
+    Progress {
+        session: String,
+        done: u64,
+        total: u64,
+    },
+    Metrics {
+        session: String,
+        tokens: u64,
+        tps: f64,
+        draft_n: u64,
+        draft_accepted: u64,
+    },
+    ToolName {
+        session: String,
+        name: String,
+    },
+    Message {
+        session: String,
+        data: Message,
+    },
+    Approval {
+        data: Approval,
+    },
+    ApprovalDone {
+        id: String,
+    },
+    Compacting {
+        session: String,
+    },
+    Compacted {
+        session: String,
+        what: String,
+        turns: usize,
+        saved: usize,
+    },
+    TurnEnd {
+        session: String,
+        error: Option<String>,
+    },
+    Notice {
+        text: String,
+    },
     /// Events were dropped because this client read too slowly; it should load its view again.
     Resync,
 }
@@ -76,7 +123,9 @@ pub fn request(id: u64, method: &str, params: Value) -> Value {
 pub fn response(id: &Value, result: Result<Value>) -> Value {
     match result {
         Ok(v) => json!({"jsonrpc": "2.0", "id": id, "result": v}),
-        Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": format!("{e:#}")}}),
+        Err(e) => {
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": format!("{e:#}")}})
+        }
     }
 }
 

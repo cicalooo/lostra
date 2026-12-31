@@ -56,11 +56,19 @@ pub fn inspect(path: &Path) -> ModelInfo {
         }
     });
     if parsed.is_none() || info.engine.is_none() {
-        info.engine = info.engine.or_else(|| match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
-            "ninfer" => Some(EngineKind::Ninfer),
-            "basalt" => Some(EngineKind::Basalt),
-            "gguf" => Some(EngineKind::Llama),
-            _ => None,
+        info.engine = info.engine.or_else(|| {
+            match path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase()
+                .as_str()
+            {
+                "ninfer" => Some(EngineKind::Ninfer),
+                "basalt" => Some(EngineKind::Basalt),
+                "gguf" => Some(EngineKind::Llama),
+                _ => None,
+            }
         });
     }
     info
@@ -72,7 +80,9 @@ fn inspect_ninfer(reader: &mut BufReader<File>, info: &mut ModelInfo) {
     if reader.read_exact(&mut len_buf).is_err() {
         return;
     }
-    let hdr_len = usize::try_from(u64::from_le_bytes(len_buf)).unwrap_or(8 << 20).min(8 << 20);
+    let hdr_len = usize::try_from(u64::from_le_bytes(len_buf))
+        .unwrap_or(8 << 20)
+        .min(8 << 20);
     if hdr_len <= 16 {
         return;
     }
@@ -83,39 +93,66 @@ fn inspect_ninfer(reader: &mut BufReader<File>, info: &mut ModelInfo) {
     let root = find_ninfer_json(&raw);
     let Some(root) = root else { return };
     info.name = root["metadata"]["name"].as_str().map(str::to_string);
-    let Some(components) = root["components"].as_object() else { return };
-    let text_cfg = components.get("text").and_then(|c| c.get("config")).and_then(Value::as_object);
+    let Some(components) = root["components"].as_object() else {
+        return;
+    };
+    let text_cfg = components
+        .get("text")
+        .and_then(|c| c.get("config"))
+        .and_then(Value::as_object);
     if let Some(cfg) = text_cfg {
         let has_experts = |obj: &serde_json::Map<String, Value>| {
-            ["num_experts", "num_local_experts", "n_routed_experts", "num_routed_experts"]
-                .into_iter()
-                .any(|k| obj.get(k).and_then(Value::as_u64).is_some_and(|n| n > 1))
+            [
+                "num_experts",
+                "num_local_experts",
+                "n_routed_experts",
+                "num_routed_experts",
+            ]
+            .into_iter()
+            .any(|k| obj.get(k).and_then(Value::as_u64).is_some_and(|n| n > 1))
         };
-        let moe = has_experts(cfg) || cfg.get("moe").and_then(Value::as_object).is_some_and(has_experts);
+        let moe = has_experts(cfg)
+            || cfg
+                .get("moe")
+                .and_then(Value::as_object)
+                .is_some_and(has_experts);
         info.is_moe = Some(moe);
-        info.max_ctx = cfg.get("max_position_embeddings").and_then(Value::as_u64).map(|n| n as usize);
-        let model_type = cfg.get("model_type").and_then(Value::as_str).unwrap_or("").to_lowercase();
+        info.max_ctx = cfg
+            .get("max_position_embeddings")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let model_type = cfg
+            .get("model_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
         info.needs_ngram = components.contains_key("ngram")
             || cfg.keys().any(|k| {
                 let k = k.to_lowercase();
                 k.contains("ngram") || k.contains("engram")
             })
-            || ["flash_next", "qwen4", "deepseek_v4"].iter().any(|p| model_type.contains(p));
+            || ["flash_next", "qwen4", "deepseek_v4"]
+                .iter()
+                .any(|p| model_type.contains(p));
     } else {
         info.needs_ngram = components.contains_key("ngram");
     }
     info.vision = Some(components.contains_key("vision"));
-    info.spec = ["dflash2", "dflash", "dspark", "dspine", "dfly2", "eagle3", "dmtp", "mtp"]
-        .into_iter()
-        .find(|k| components.contains_key(*k))
-        .map(str::to_string);
+    info.spec = [
+        "dflash2", "dflash", "dspark", "dspine", "dfly2", "eagle3", "dmtp", "mtp",
+    ]
+    .into_iter()
+    .find(|k| components.contains_key(*k))
+    .map(str::to_string);
 }
 
 fn find_ninfer_json(raw: &[u8]) -> Option<Value> {
     let mut pos = 0;
     while let Some(rel) = raw[pos..].iter().position(|b| *b == b'{') {
         let idx = pos + rel;
-        if let Some(Ok(v)) = serde_json::Deserializer::from_slice(&raw[idx..]).into_iter::<Value>().next()
+        if let Some(Ok(v)) = serde_json::Deserializer::from_slice(&raw[idx..])
+            .into_iter::<Value>()
+            .next()
             && v.get("components").is_some_and(Value::is_object)
         {
             return Some(v);
@@ -153,7 +190,12 @@ fn skip_gguf_value(r: &mut (impl Read + Seek), val_type: u32) -> Option<()> {
     skip_gguf_value_inner(r, val_type, 0, &mut budget)
 }
 
-fn skip_gguf_value_inner(r: &mut (impl Read + Seek), val_type: u32, depth: usize, budget: &mut usize) -> Option<()> {
+fn skip_gguf_value_inner(
+    r: &mut (impl Read + Seek),
+    val_type: u32,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<()> {
     if depth > 8 || *budget == 0 {
         return None;
     }
@@ -224,11 +266,15 @@ fn inspect_gguf(reader: &mut BufReader<File>, magic: &[u8; 8], info: &mut ModelI
     if !matches!(version, 2 | 3) {
         return;
     }
-    let (Some(_tensors), Some(kv_count)) = (read_u64(reader), read_u64(reader)) else { return };
+    let (Some(_tensors), Some(kv_count)) = (read_u64(reader), read_u64(reader)) else {
+        return;
+    };
     info.engine = Some(EngineKind::Llama);
     let mut saw_arch = false;
     for _ in 0..kv_count.min(4096) {
-        let (Some(key), Some(val_type)) = (read_gguf_string(reader, 4096), read_u32(reader)) else { break };
+        let (Some(key), Some(val_type)) = (read_gguf_string(reader, 4096), read_u32(reader)) else {
+            break;
+        };
         if key == "general.name" && val_type == 8 {
             info.name = read_gguf_string(reader, 4096);
         } else if key == "general.architecture" && val_type == 8 {
@@ -252,7 +298,9 @@ fn inspect_gguf(reader: &mut BufReader<File>, magic: &[u8; 8], info: &mut ModelI
 
 fn inspect_basalt(reader: &mut BufReader<File>, info: &mut ModelInfo) {
     info.engine = Some(EngineKind::Basalt);
-    let (Some(_version), Some(count)) = (read_u32(reader), read_u32(reader)) else { return };
+    let (Some(_version), Some(count)) = (read_u32(reader), read_u32(reader)) else {
+        return;
+    };
     let count = count.min(256);
     if reader.seek_relative(48).is_err() {
         return;
@@ -268,7 +316,11 @@ fn inspect_basalt(reader: &mut BufReader<File>, info: &mut ModelInfo) {
             names.push(name.to_string());
         }
     }
-    info.is_moe = Some(names.iter().any(|n| n == "experts" || n == "experts.layout"));
+    info.is_moe = Some(
+        names
+            .iter()
+            .any(|n| n == "experts" || n == "experts.layout"),
+    );
     info.vision = Some(names.iter().any(|n| n.starts_with("vision/")));
     info.needs_ngram = names.iter().any(|n| {
         let lower = n.to_lowercase();
@@ -288,12 +340,21 @@ pub fn sibling_aux(model: &Path, needle: &str, ext: &str) -> Option<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p != model && p.is_file())
         .filter(|p| {
-            let name = p.file_name().map_or_else(String::new, |n| n.to_string_lossy().to_lowercase());
-            name.contains(&needle) && p.extension().is_some_and(|e| e.to_string_lossy().to_lowercase() == ext)
+            let name = p
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().to_lowercase());
+            name.contains(&needle)
+                && p.extension()
+                    .is_some_and(|e| e.to_string_lossy().to_lowercase() == ext)
         })
         .max_by_key(|p| {
-            let other = p.file_stem().map_or_else(String::new, |n| n.to_string_lossy().to_lowercase());
-            stem.chars().zip(other.chars()).take_while(|(a, b)| a == b).count()
+            let other = p
+                .file_stem()
+                .map_or_else(String::new, |n| n.to_string_lossy().to_lowercase());
+            stem.chars()
+                .zip(other.chars())
+                .take_while(|(a, b)| a == b)
+                .count()
         })
 }
 
@@ -306,7 +367,14 @@ pub fn suggested_name(path: &Path, info: &ModelInfo) -> String {
         .or_else(|| path.file_stem().and_then(|s| s.to_str()))
         .unwrap_or("model");
     let mut slug = raw.to_lowercase();
-    for suffix in ["-ninferall-v4", "-ninferall-v3", "-ninferall", "-ninfer-v4", "-ninfer-v3", "-ninfer"] {
+    for suffix in [
+        "-ninferall-v4",
+        "-ninferall-v3",
+        "-ninferall",
+        "-ninfer-v4",
+        "-ninfer-v3",
+        "-ninfer",
+    ] {
         if let Some(s) = slug.strip_suffix(suffix) {
             slug = s.to_string();
         }
@@ -327,7 +395,11 @@ pub fn suggested_name(path: &Path, info: &ModelInfo) -> String {
     while clipped.ends_with(['-', '.', '_']) {
         clipped.pop();
     }
-    if clipped.is_empty() { "model".into() } else { clipped }
+    if clipped.is_empty() {
+        "model".into()
+    } else {
+        clipped
+    }
 }
 
 #[cfg(test)]
@@ -338,8 +410,14 @@ mod tests {
     #[test]
     fn clean_path_handles_file_urls_quotes_and_escapes() {
         let url = "file:///mnt/DATA/weights/ninfer/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer";
-        assert_eq!(clean_path(url), "/mnt/DATA/weights/ninfer/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer");
-        assert_eq!(clean_path("  'file:///tmp/my%20model.gguf'  "), "/tmp/my model.gguf");
+        assert_eq!(
+            clean_path(url),
+            "/mnt/DATA/weights/ninfer/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer"
+        );
+        assert_eq!(
+            clean_path("  'file:///tmp/my%20model.gguf'  "),
+            "/tmp/my model.gguf"
+        );
         assert_eq!(clean_path("/tmp/my\\ model.gguf"), "/tmp/my model.gguf");
         assert_eq!(clean_path("model.ninfer"), "model.ninfer");
     }
@@ -347,8 +425,14 @@ mod tests {
     #[test]
     fn suggested_name_strips_suffixes_and_limits_chars() {
         let p = Path::new("/tmp/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer");
-        assert_eq!(suggested_name(p, &ModelInfo::default()), "muse-glimmer-1.5-30b-uncensored-nvfp");
-        let named = ModelInfo { name: Some("Muse Glimmer 1.5 30B!".into()), ..Default::default() };
+        assert_eq!(
+            suggested_name(p, &ModelInfo::default()),
+            "muse-glimmer-1.5-30b-uncensored-nvfp"
+        );
+        let named = ModelInfo {
+            name: Some("Muse Glimmer 1.5 30B!".into()),
+            ..Default::default()
+        };
         assert_eq!(suggested_name(p, &named), "muse-glimmer-1.5-30b");
     }
 
@@ -371,7 +455,26 @@ mod tests {
             r#"{"components":{"dflash2":{"target":"text"},"text":{"config":{"model_type":"muse_glimmer","max_position_embeddings":1048576}},"vision":{"target":"text"}},"metadata":{"name":"Glimmer"}}"#,
         );
         let d = inspect(&dense);
-        assert_eq!((d.engine, d.name.as_deref(), d.is_moe, d.vision, d.spec.as_deref(), d.needs_ngram, d.max_ctx), (Some(EngineKind::Ninfer), Some("Glimmer"), Some(false), Some(true), Some("dflash2"), false, Some(1_048_576)));
+        assert_eq!(
+            (
+                d.engine,
+                d.name.as_deref(),
+                d.is_moe,
+                d.vision,
+                d.spec.as_deref(),
+                d.needs_ngram,
+                d.max_ctx
+            ),
+            (
+                Some(EngineKind::Ninfer),
+                Some("Glimmer"),
+                Some(false),
+                Some(true),
+                Some("dflash2"),
+                false,
+                Some(1_048_576)
+            )
+        );
 
         let moe = dir.path().join("qwen4.ninfer");
         write_ninfer(
@@ -379,7 +482,22 @@ mod tests {
             r#"{"components":{"mtp":{},"text":{"config":{"model_type":"qwen4_moe","num_experts":128,"max_position_embeddings":131072}}},"metadata":{"name":"Qwen4"}}"#,
         );
         let m = inspect(&moe);
-        assert_eq!((m.engine, m.is_moe, m.vision, m.spec.as_deref(), m.needs_ngram), (Some(EngineKind::Ninfer), Some(true), Some(false), Some("mtp"), true));
+        assert_eq!(
+            (
+                m.engine,
+                m.is_moe,
+                m.vision,
+                m.spec.as_deref(),
+                m.needs_ngram
+            ),
+            (
+                Some(EngineKind::Ninfer),
+                Some(true),
+                Some(false),
+                Some("mtp"),
+                true
+            )
+        );
 
         let mistral5 = dir.path().join("nemochonk.ninfer");
         write_ninfer(
@@ -387,7 +505,24 @@ mod tests {
             r#"{"components":{"mtp":{},"text":{"config":{"model_type":"mistral5","moe":{"num_experts":512},"max_position_embeddings":1048576}},"vision":{}},"metadata":{"name":"NemoChonk"}}"#,
         );
         let n = inspect(&mistral5);
-        assert_eq!((n.engine, n.is_moe, n.vision, n.spec.as_deref(), n.needs_ngram, n.max_ctx), (Some(EngineKind::Ninfer), Some(true), Some(true), Some("mtp"), false, Some(1_048_576)));
+        assert_eq!(
+            (
+                n.engine,
+                n.is_moe,
+                n.vision,
+                n.spec.as_deref(),
+                n.needs_ngram,
+                n.max_ctx
+            ),
+            (
+                Some(EngineKind::Ninfer),
+                Some(true),
+                Some(true),
+                Some("mtp"),
+                false,
+                Some(1_048_576)
+            )
+        );
     }
 
     fn push_str(out: &mut Vec<u8>, s: &str) {
@@ -425,12 +560,23 @@ mod tests {
         let dense = dir.path().join("dense.gguf");
         write_gguf(&dense, "llama", "Dense 8B", None, 32768);
         let d = inspect(&dense);
-        assert_eq!((d.engine, d.name.as_deref(), d.is_moe, d.max_ctx), (Some(EngineKind::Llama), Some("Dense 8B"), Some(false), Some(32768)));
+        assert_eq!(
+            (d.engine, d.name.as_deref(), d.is_moe, d.max_ctx),
+            (
+                Some(EngineKind::Llama),
+                Some("Dense 8B"),
+                Some(false),
+                Some(32768)
+            )
+        );
 
         let moe = dir.path().join("moe.gguf");
         write_gguf(&moe, "qwen3moe", "MoE 35B", Some(256), 131072);
         let m = inspect(&moe);
-        assert_eq!((m.engine, m.is_moe, m.max_ctx), (Some(EngineKind::Llama), Some(true), Some(131072)));
+        assert_eq!(
+            (m.engine, m.is_moe, m.max_ctx),
+            (Some(EngineKind::Llama), Some(true), Some(131072))
+        );
     }
 
     #[test]
@@ -448,6 +594,25 @@ mod tests {
         }
         std::fs::write(&path, buf).unwrap();
         let b = inspect(&path);
-        assert_eq!((b.engine, b.is_moe, b.vision, b.needs_ngram), (Some(EngineKind::Basalt), Some(true), Some(true), true));
+        assert_eq!(
+            (b.engine, b.is_moe, b.vision, b.needs_ngram),
+            (Some(EngineKind::Basalt), Some(true), Some(true), true)
+        );
+    }
+
+    #[test]
+    fn ninfer_json_handles_reordered_keys_and_gguf_caps_nesting() {
+        let reordered = br#"{"metadata":{"name":"Alt"},"components":{"dfly2":{},"text":{"config":{"model_type":"x"}}}}"#;
+        let v = find_ninfer_json(reordered).unwrap();
+        assert_eq!(v["metadata"]["name"], "Alt");
+
+        // Build deeply nested GGUF array (val_type=9, elem=9, count=1) x 12
+        let mut buf = Vec::new();
+        for _ in 0..12 {
+            buf.extend_from_slice(&9u32.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+        }
+        let mut cur = std::io::Cursor::new(buf);
+        assert!(skip_gguf_value(&mut cur, 9).is_none());
     }
 }

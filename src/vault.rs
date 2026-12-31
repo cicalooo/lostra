@@ -63,7 +63,9 @@ impl Key {
     }
     pub fn derive(&self, label: &str) -> Key {
         let mut out = [0u8; 32];
-        Hkdf::<Sha256>::new(None, self.bytes()).expand(label.as_bytes(), &mut out).expect("32 bytes is a valid HKDF length");
+        Hkdf::<Sha256>::new(None, self.bytes())
+            .expand(label.as_bytes(), &mut out)
+            .expect("32 bytes is a valid HKDF length");
         Key::new(out)
     }
 }
@@ -90,16 +92,23 @@ pub struct Cost {
 impl Cost {
     /// 256 MiB and at least 3 passes, raised until one unlock takes about a second here.
     pub fn tuned() -> Result<Self> {
-        let floor = Cost { m_kib: 256 * 1024, passes: 3 };
+        let floor = Cost {
+            m_kib: 256 * 1024,
+            passes: 3,
+        };
         let start = Instant::now();
         kdf(b"tune", &[0; 16], floor)?;
         let passes = (3.0 / start.elapsed().as_secs_f64().max(0.01)) as u32;
-        Ok(Cost { passes: passes.clamp(3, 16), ..floor })
+        Ok(Cost {
+            passes: passes.clamp(3, 16),
+            ..floor
+        })
     }
 }
 
 fn kdf(secret: &[u8], salt: &[u8], cost: Cost) -> Result<Key> {
-    let params = Params::new(cost.m_kib, cost.passes, 4, Some(32)).map_err(|e| anyhow!("argon2: {e}"))?;
+    let params =
+        Params::new(cost.m_kib, cost.passes, 4, Some(32)).map_err(|e| anyhow!("argon2: {e}"))?;
     let mut out = [0u8; 32];
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(secret, salt, &mut out)
@@ -130,26 +139,50 @@ fn seal(kek: &Key, master: &Key, kind: &str) -> Result<(String, String)> {
     let mut nonce = [0u8; 24];
     rand::rng().fill_bytes(&mut nonce);
     let ct = XChaCha20Poly1305::new(kek.bytes().into())
-        .encrypt(&nonce.into(), Payload { msg: master.bytes(), aad: kind.as_bytes() })
+        .encrypt(
+            &nonce.into(),
+            Payload {
+                msg: master.bytes(),
+                aad: kind.as_bytes(),
+            },
+        )
         .map_err(|_| anyhow!("could not wrap the master key"))?;
     Ok((B64.encode(nonce), B64.encode(ct)))
 }
 
 fn open(kek: &Key, wrap: &Wrap) -> Result<Key> {
-    let nonce: [u8; 24] = B64.decode(&wrap.nonce)?.try_into().map_err(|_| anyhow!("damaged vault nonce"))?;
+    let nonce: [u8; 24] = B64
+        .decode(&wrap.nonce)?
+        .try_into()
+        .map_err(|_| anyhow!("damaged vault nonce"))?;
     let plain = Zeroizing::new(
         XChaCha20Poly1305::new(kek.bytes().into())
-            .decrypt(&nonce.into(), Payload { msg: &B64.decode(&wrap.key)?, aad: wrap.kind.as_bytes() })
+            .decrypt(
+                &nonce.into(),
+                Payload {
+                    msg: &B64.decode(&wrap.key)?,
+                    aad: wrap.kind.as_bytes(),
+                },
+            )
             .map_err(|_| anyhow!("wrong passphrase"))?,
     );
-    Ok(Key::new(plain.as_slice().try_into().context("damaged vault key")?))
+    Ok(Key::new(
+        plain.as_slice().try_into().context("damaged vault key")?,
+    ))
 }
 
 fn secret_wrap(kind: &str, secret: &[u8], master: &Key, cost: Cost) -> Result<Wrap> {
     let mut salt = [0u8; 16];
     rand::rng().fill_bytes(&mut salt);
     let (nonce, key) = seal(&kdf(secret, &salt, cost)?, master, kind)?;
-    Ok(Wrap { kind: kind.into(), nonce, key, salt: B64.encode(salt), m_kib: cost.m_kib, passes: cost.passes })
+    Ok(Wrap {
+        kind: kind.into(),
+        nonce,
+        key,
+        salt: B64.encode(salt),
+        m_kib: cost.m_kib,
+        passes: cost.passes,
+    })
 }
 
 pub struct Vault {
@@ -158,20 +191,26 @@ pub struct Vault {
 
 impl Vault {
     pub fn new(data: &Path) -> Self {
-        Self { path: data.join("vault.toml") }
+        Self {
+            path: data.join("vault.toml"),
+        }
     }
     pub fn exists(&self) -> bool {
         self.path.exists()
     }
     fn load(&self) -> Result<File> {
-        let file: File = toml::from_str(&std::fs::read_to_string(&self.path).context("no vault yet")?)?;
+        let file: File =
+            toml::from_str(&std::fs::read_to_string(&self.path).context("no vault yet")?)?;
         if file.version != 1 {
             bail!("vault version {} is newer than this Lostra", file.version);
         }
         Ok(file)
     }
     fn save(&self, wrap: Vec<Wrap>) -> Result<()> {
-        write_private(&self.path, toml::to_string(&File { version: 1, wrap })?.as_bytes())
+        write_private(
+            &self.path,
+            toml::to_string(&File { version: 1, wrap })?.as_bytes(),
+        )
     }
 
     /// Returns the master key and the recovery code, which is shown once and never stored.
@@ -186,7 +225,12 @@ impl Vault {
         let mut raw = [0u8; 16];
         rand::rng().fill_bytes(&mut raw);
         let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-        let code = hex.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("-");
+        let code = hex
+            .as_bytes()
+            .chunks(4)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("-");
         self.save(vec![
             secret_wrap("passphrase", passphrase.as_bytes(), &master, cost)?,
             secret_wrap("recovery", hex.as_bytes(), &master, cost)?,
@@ -196,15 +240,30 @@ impl Vault {
 
     /// Accepts the passphrase or the recovery code.
     pub fn unlock(&self, secret: &str) -> Result<Key> {
-        let code: String = secret.chars().filter(char::is_ascii_hexdigit).collect::<String>().to_lowercase();
+        let code: String = secret
+            .chars()
+            .filter(char::is_ascii_hexdigit)
+            .collect::<String>()
+            .to_lowercase();
         for wrap in self.load()?.wrap {
             let secret = match wrap.kind.as_str() {
                 "passphrase" => secret.as_bytes(),
                 "recovery" if code.len() == 32 => code.as_bytes(),
                 _ => continue,
             };
-            let Ok(salt) = B64.decode(&wrap.salt) else { continue };
-            let Ok(kek) = kdf(secret, &salt, Cost { m_kib: wrap.m_kib, passes: wrap.passes }) else { continue };
+            let Ok(salt) = B64.decode(&wrap.salt) else {
+                continue;
+            };
+            let Ok(kek) = kdf(
+                secret,
+                &salt,
+                Cost {
+                    m_kib: wrap.m_kib,
+                    passes: wrap.passes,
+                },
+            ) else {
+                continue;
+            };
             if let Ok(key) = open(&kek, &wrap) {
                 return Ok(key);
             }
@@ -218,33 +277,58 @@ impl Vault {
         }
         let mut wraps = self.load()?.wrap;
         wraps.retain(|w| w.kind != "passphrase");
-        wraps.insert(0, secret_wrap("passphrase", passphrase.as_bytes(), master, cost)?);
+        wraps.insert(
+            0,
+            secret_wrap("passphrase", passphrase.as_bytes(), master, cost)?,
+        );
         self.save(wraps)
     }
 
     pub fn add_keyring(&self, master: &Key) -> Result<()> {
         let kek = Key::random();
         let mut child = Command::new("secret-tool")
-            .args(["store", "--label=Lostra vault", "service", "lostra", "vault"])
+            .args([
+                "store",
+                "--label=Lostra vault",
+                "service",
+                "lostra",
+                "vault",
+            ])
             .arg(&self.path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .context("secret-tool is missing (install libsecret)")?;
-        child.stdin.take().context("no stdin")?.write_all(Zeroizing::new(B64.encode(kek.bytes())).as_bytes())?;
+        child
+            .stdin
+            .take()
+            .context("no stdin")?
+            .write_all(Zeroizing::new(B64.encode(kek.bytes())).as_bytes())?;
         if !child.wait()?.success() {
             bail!("the desktop keyring refused the key");
         }
         let (nonce, key) = seal(&kek, master, "keyring")?;
         let mut wraps = self.load()?.wrap;
         wraps.retain(|w| w.kind != "keyring");
-        wraps.push(Wrap { kind: "keyring".into(), nonce, key, salt: String::new(), m_kib: 0, passes: 0 });
+        wraps.push(Wrap {
+            kind: "keyring".into(),
+            nonce,
+            key,
+            salt: String::new(),
+            m_kib: 0,
+            passes: 0,
+        });
         self.save(wraps)
     }
 
     pub fn unlock_keyring(&self) -> Result<Key> {
-        let wrap = self.load()?.wrap.into_iter().find(|w| w.kind == "keyring").context("no keyring wrapper")?;
+        let wrap = self
+            .load()?
+            .wrap
+            .into_iter()
+            .find(|w| w.kind == "keyring")
+            .context("no keyring wrapper")?;
         let out = Command::new("secret-tool")
             .args(["lookup", "service", "lostra", "vault"])
             .arg(&self.path)
@@ -255,7 +339,10 @@ impl Vault {
         }
         let text = Zeroizing::new(String::from_utf8(out.stdout)?);
         let raw = Zeroizing::new(B64.decode(text.trim())?);
-        open(&Key::new(raw.as_slice().try_into().context("damaged keyring entry")?), &wrap)
+        open(
+            &Key::new(raw.as_slice().try_into().context("damaged keyring entry")?),
+            &wrap,
+        )
     }
 }
 
@@ -263,12 +350,17 @@ const CHUNK: usize = 64 * 1024;
 const MAGIC: &[u8; 4] = b"LSB1";
 
 pub fn keyed_id(key: &Key, parts: &[&[u8]]) -> String {
-    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key.bytes()).expect("HMAC takes any key length");
+    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key.bytes())
+        .expect("HMAC takes any key length");
     for part in parts {
         mac.update(&(part.len() as u64).to_le_bytes());
         mac.update(part);
     }
-    mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 // Nonce = 19 random bytes, a chunk counter and a last-chunk flag, so chunks cannot be reordered or cut off.
@@ -289,26 +381,52 @@ pub fn encrypt_blob(key: &Key, id: &str, data: &[u8]) -> Result<Vec<u8>> {
     for i in 0..count {
         let msg = &data[i * CHUNK..data.len().min((i + 1) * CHUNK)];
         let nonce = chunk_nonce(&prefix, i as u32, i + 1 == count);
-        out.extend(cipher.encrypt(&nonce.into(), Payload { msg, aad: id.as_bytes() }).map_err(|_| anyhow!("encryption failed"))?);
+        out.extend(
+            cipher
+                .encrypt(
+                    &nonce.into(),
+                    Payload {
+                        msg,
+                        aad: id.as_bytes(),
+                    },
+                )
+                .map_err(|_| anyhow!("encryption failed"))?,
+        );
     }
     Ok(out)
 }
 
 pub fn decrypt_blob(key: &Key, id: &str, data: &[u8]) -> Result<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new(key.bytes().into());
-    let body = data.strip_prefix(MAGIC).filter(|b| b.len() >= 19 + 16).context("not a Lostra blob")?;
+    let body = data
+        .strip_prefix(MAGIC)
+        .filter(|b| b.len() >= 19 + 16)
+        .context("not a Lostra blob")?;
     let (prefix, body) = body.split_at(19);
     let mut out = Vec::with_capacity(body.len());
     let count = body.len().div_ceil(CHUNK + 16);
     for (i, msg) in body.chunks(CHUNK + 16).enumerate() {
         let nonce = chunk_nonce(prefix, i as u32, i + 1 == count);
-        out.extend(cipher.decrypt(&nonce.into(), Payload { msg, aad: id.as_bytes() }).map_err(|_| anyhow!("blob {id} is damaged"))?);
+        out.extend(
+            cipher
+                .decrypt(
+                    &nonce.into(),
+                    Payload {
+                        msg,
+                        aad: id.as_bytes(),
+                    },
+                )
+                .map_err(|_| anyhow!("blob {id} is damaged"))?,
+        );
     }
     Ok(out)
 }
 
 #[cfg(test)]
-pub const FAST: Cost = Cost { m_kib: 64, passes: 1 };
+pub const FAST: Cost = Cost {
+    m_kib: 64,
+    passes: 1,
+};
 
 #[cfg(test)]
 mod tests {
@@ -323,7 +441,10 @@ mod tests {
         assert_eq!(v.unlock("correct horse").unwrap().bytes(), mk.bytes());
         assert_eq!(v.unlock(&code.to_uppercase()).unwrap().bytes(), mk.bytes());
         assert!(v.unlock("wrong horse").is_err());
-        assert!(v.create("another one", FAST).is_err(), "must never overwrite a vault");
+        assert!(
+            v.create("another one", FAST).is_err(),
+            "must never overwrite a vault"
+        );
         v.change_passphrase(&mk, "new passphrase", FAST).unwrap();
         assert!(v.unlock("correct horse").is_err());
         assert_eq!(v.unlock("new passphrase").unwrap().bytes(), mk.bytes());
@@ -343,6 +464,26 @@ mod tests {
             assert!(decrypt_blob(&key, "a", &bad).is_err());
         }
         let sealed = encrypt_blob(&key, "a", &vec![7; 3 * CHUNK]).unwrap();
-        assert!(decrypt_blob(&key, "a", &sealed[..23 + 2 * (CHUNK + 16)]).is_err(), "truncation at a chunk edge");
+        assert!(
+            decrypt_blob(&key, "a", &sealed[..23 + 2 * (CHUNK + 16)]).is_err(),
+            "truncation at a chunk edge"
+        );
+    }
+
+    #[test]
+    fn key_pages_isolated_and_recovery_survives_bad_wrap() {
+        let live = Key::from_bytes([0x42; 32]);
+        let temp = live.derive("ephemeral");
+        assert_ne!(live.ptr, temp.ptr, "keys must occupy separate pages");
+        drop(temp);
+        assert_eq!(live.bytes(), &[0x42; 32]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let v = Vault::new(dir.path());
+        let (mk, code) = v.create("correct horse", FAST).unwrap();
+        let mut f = v.load().unwrap();
+        f.wrap[0].salt = "%%%not-base64%%%".into();
+        v.save(f.wrap).unwrap();
+        assert_eq!(v.unlock(&code).unwrap().bytes(), mk.bytes());
     }
 }

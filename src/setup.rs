@@ -16,7 +16,10 @@ const GIB: u64 = 1 << 30;
 /// (used, total) MiB of the first GPU.
 pub async fn vram() -> Option<(u64, u64)> {
     let out = tokio::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"])
+        .args([
+            "--query-gpu=memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
         .output()
         .await
         .ok()?;
@@ -27,7 +30,11 @@ pub async fn vram() -> Option<(u64, u64)> {
 
 fn ram_gib() -> u64 {
     let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let kib: u64 = info.lines().next().and_then(|l| l.split_whitespace().nth(1)?.parse().ok()).unwrap_or(0);
+    let kib: u64 = info
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+        .unwrap_or(0);
     // Round up: the kernel keeps a little of the installed memory for itself.
     kib.div_ceil(1 << 20)
 }
@@ -80,22 +87,38 @@ pub async fn unlock(client: &Client) -> Result<()> {
         return Ok(());
     }
     let passphrase = ask_secret("Passphrase: ")?;
-    client.call("unlock", json!({"passphrase": passphrase})).await?;
+    client
+        .call("unlock", json!({"passphrase": passphrase}))
+        .await?;
     Ok(())
 }
 
 // Models
 
 pub fn download_dir(cfg: &Config) -> Result<PathBuf> {
-    Ok(expand(cfg.models.dirs.first().context("models.dirs is empty")?))
+    Ok(expand(
+        cfg.models.dirs.first().context("models.dirs is empty")?,
+    ))
 }
 
 /// Size and SHA-256 that Hugging Face records for a file.
 async fn expected(http: &reqwest::Client, d: &Download) -> Result<(u64, String)> {
-    let url = format!("https://huggingface.co/api/models/{}/paths-info/main", d.repo);
-    let files: Value = http.post(url).json(&json!({"paths": [d.file]})).send().await?.error_for_status()?.json().await?;
+    let url = format!(
+        "https://huggingface.co/api/models/{}/paths-info/main",
+        d.repo
+    );
+    let files: Value = http
+        .post(url)
+        .json(&json!({"paths": [d.file]}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
     let f = &files[0];
-    let sha = f["lfs"]["oid"].as_str().with_context(|| format!("{} is not in {}", d.file, d.repo))?;
+    let sha = f["lfs"]["oid"]
+        .as_str()
+        .with_context(|| format!("{} is not in {}", d.file, d.repo))?;
     Ok((f["size"].as_u64().context("no size")?, sha.to_string()))
 }
 
@@ -118,10 +141,17 @@ pub async fn pull(cfg: &Config, d: &Download) -> Result<()> {
         return Ok(());
     }
     let rel = Path::new(&d.file);
-    if d.file.is_empty() || rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    if d.file.is_empty()
+        || rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         bail!("invalid download file path {:?}", d.file);
     }
-    let http = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(20)).build()?;
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .build()?;
     let (size, sha) = expected(&http, d).await?;
     let dir = download_dir(cfg)?;
     let dest = dir.join(rel);
@@ -129,15 +159,29 @@ pub async fn pull(cfg: &Config, d: &Download) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let part = dir.join(format!("{}.part", d.file));
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&part)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&part)?;
     let mut have = file.metadata()?.len();
     if have < size {
         let free = free_bytes(&dir)?;
         if free < size - have {
-            bail!("{} needs {:.1} GiB but {} has {:.1} GiB free", d.file, (size - have) as f64 / GIB as f64, dir.display(), free as f64 / GIB as f64);
+            bail!(
+                "{} needs {:.1} GiB but {} has {:.1} GiB free",
+                d.file,
+                (size - have) as f64 / GIB as f64,
+                dir.display(),
+                free as f64 / GIB as f64
+            );
         }
         let url = format!("https://huggingface.co/{}/resolve/main/{}", d.repo, d.file);
-        let response = http.get(url).header("Range", format!("bytes={have}-")).send().await?.error_for_status()?;
+        let response = http
+            .get(url)
+            .header("Range", format!("bytes={have}-"))
+            .send()
+            .await?
+            .error_for_status()?;
         if have > 0 && response.status() != 206 {
             file.set_len(0)?; // the server ignored the range and sends everything
             have = 0;
@@ -150,7 +194,13 @@ pub async fn pull(cfg: &Config, d: &Download) -> Result<()> {
             have += chunk.len() as u64;
             if have * 1000 / size != shown {
                 shown = have * 1000 / size;
-                eprint!("\r{}  {:.1}%  {:.1}/{:.1} GiB ", d.file, shown as f64 / 10.0, have as f64 / GIB as f64, size as f64 / GIB as f64);
+                eprint!(
+                    "\r{}  {:.1}%  {:.1}/{:.1} GiB ",
+                    d.file,
+                    shown as f64 / 10.0,
+                    have as f64 / GIB as f64,
+                    size as f64 / GIB as f64
+                );
             }
         }
         eprintln!();
@@ -160,7 +210,10 @@ pub async fn pull(cfg: &Config, d: &Download) -> Result<()> {
     let hashed = part.clone();
     if tokio::task::spawn_blocking(move || hash(&hashed)).await?? != sha {
         std::fs::remove_file(&part)?;
-        bail!("{} did not match its checksum and was removed; run the command again", d.file);
+        bail!(
+            "{} did not match its checksum and was removed; run the command again",
+            d.file
+        );
     }
     std::fs::rename(&part, dest)?;
     Ok(())
@@ -190,7 +243,11 @@ fn free_bytes(dir: &Path) -> Result<u64> {
 
 /// Files a profile needs, from its own settings (they can differ from its download list).
 pub fn needed(p: &Profile) -> Vec<&String> {
-    std::iter::once(&p.model).chain(&p.ngram_table).chain(p.mmproj.as_ref().filter(|_| p.vision)).collect()
+    std::iter::once(&p.model)
+        .chain(p.ngram_table.as_ref().filter(|s| !s.is_empty()))
+        .chain(p.draft_model.as_ref().filter(|s| !s.is_empty()))
+        .chain(p.mmproj.as_ref().filter(|s| p.vision && !s.is_empty()))
+        .collect()
 }
 
 /// Download list for a profile, substituting its chosen n-gram table when set.
@@ -213,9 +270,18 @@ pub fn downloads(p: &Profile) -> Vec<Download> {
 
 pub async fn setup(paths: &Paths, models: Option<PathBuf>, config_only: bool) -> Result<()> {
     if let Some(dir) = models {
-        let dir = dir.canonicalize().with_context(|| format!("{} does not exist", dir.display()))?;
+        let dir = dir
+            .canonicalize()
+            .with_context(|| format!("{} does not exist", dir.display()))?;
         let mut dirs = vec![Toml::String(dir.display().to_string())];
-        dirs.extend(Config::load(paths)?.models.dirs.into_iter().filter(|d| expand(d) != dir).map(Toml::String));
+        dirs.extend(
+            Config::load(paths)?
+                .models
+                .dirs
+                .into_iter()
+                .filter(|d| expand(d) != dir)
+                .map(Toml::String),
+        );
         Config::set(paths, "config.toml", &["models", "dirs"], Toml::Array(dirs))?;
     }
     let cfg = Config::load(paths)?;
@@ -258,13 +324,20 @@ pub async fn setup(paths: &Paths, models: Option<PathBuf>, config_only: bool) ->
     }
     let (client, _events) = Client::connect(paths).await?;
     if client.call("status", json!({})).await?["vault"] == json!(false) {
-        println!("\nEverything Lostra stores is encrypted. Choose a passphrase of at least 8 characters.");
+        println!(
+            "\nEverything Lostra stores is encrypted. Choose a passphrase of at least 8 characters."
+        );
         let first = ask_secret("Passphrase: ")?;
         if first != ask_secret("Again: ")? {
             bail!("the two passphrases differ");
         }
-        let made = client.call("vault.create", json!({"passphrase": first})).await?;
-        println!("\nRecovery code: {}\nWrite it down. Without the passphrase and this code, your chats cannot be recovered.", made["recovery"].as_str().unwrap_or(""));
+        let made = client
+            .call("vault.create", json!({"passphrase": first}))
+            .await?;
+        println!(
+            "\nRecovery code: {}\nWrite it down. Without the passphrase and this code, your chats cannot be recovered.",
+            made["recovery"].as_str().unwrap_or("")
+        );
         if ask_yes("Also unlock through the desktop keyring at login?")? {
             client.call("vault.keyring", json!({})).await?;
         }
@@ -286,14 +359,32 @@ pub async fn setup(paths: &Paths, models: Option<PathBuf>, config_only: bool) ->
     Ok(())
 }
 
-pub async fn bench(paths: &Paths, client: &Client, profile: &str, tokens: Option<u64>) -> Result<()> {
+pub async fn bench(
+    paths: &Paths,
+    client: &Client,
+    profile: &str,
+    tokens: Option<u64>,
+) -> Result<()> {
     let full = tokens.is_none();
-    let r = client.call("bench", json!({"profile": profile, "tokens": tokens})).await?;
+    let r = client
+        .call("bench", json!({"profile": profile, "tokens": tokens}))
+        .await?;
     let n = |k: &str| r[k].as_f64().unwrap_or(0.0);
-    println!("{profile}: {} prompt tokens, read {:.0} tok/s, wrote {:.1} tok/s, VRAM peak {} MiB", r["prompt_tokens"], n("prefill_tps"), n("decode_tps"), r["vram_peak_mib"]);
+    println!(
+        "{profile}: {} prompt tokens, read {:.0} tok/s, wrote {:.1} tok/s, VRAM peak {} MiB",
+        r["prompt_tokens"],
+        n("prefill_tps"),
+        n("decode_tps"),
+        r["vram_peak_mib"]
+    );
     if full {
         let measured = Toml::try_from(serde_json::from_value::<crate::config::Measured>(r)?)?;
-        Config::set(paths, &format!("profiles/{profile}.toml"), &["measured"], measured)?;
+        Config::set(
+            paths,
+            &format!("profiles/{profile}.toml"),
+            &["measured"],
+            measured,
+        )?;
     }
     Ok(())
 }
@@ -301,21 +392,36 @@ pub async fn bench(paths: &Paths, client: &Client, profile: &str, tokens: Option
 // Doctor
 
 fn have(program: &str) -> bool {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join(program).is_file())
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .any(|d| d.join(program).is_file())
 }
 
 /// Swap areas that can hold readable text after shutdown. zram lives in RAM and dm-crypt is encrypted.
 fn plain_swap() -> Vec<String> {
     let swaps = std::fs::read_to_string("/proc/swaps").unwrap_or_default();
-    let run = |c: &str, a: &[&str]| Command::new(c).args(a).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let run = |c: &str, a: &[&str]| {
+        Command::new(c)
+            .args(a)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    };
     swaps
         .lines()
         .skip(1)
         .filter_map(|l| l.split_whitespace().next())
         .filter(|s| !s.starts_with("/dev/zram"))
         .filter(|s| {
-            let source = if s.starts_with("/dev/") { s.to_string() } else { run("findmnt", &["-nvo", "SOURCE", "-T", s]).trim().to_string() };
-            !run("lsblk", &["-snro", "TYPE", &source]).lines().any(|t| t == "crypt")
+            let source = if s.starts_with("/dev/") {
+                s.to_string()
+            } else {
+                run("findmnt", &["-nvo", "SOURCE", "-T", s])
+                    .trim()
+                    .to_string()
+            };
+            !run("lsblk", &["-snro", "TYPE", &source])
+                .lines()
+                .any(|t| t == "crypt")
         })
         .map(str::to_string)
         .collect()
@@ -325,7 +431,16 @@ pub async fn doctor(paths: &Paths) -> Result<bool> {
     let mut fine = true;
     let mut line = |ok: bool, what: &str, detail: String, required: bool| {
         fine &= ok || !required;
-        println!("{}  {what:<14} {detail}", if ok { "ok  " } else if required { "FAIL" } else { "warn" });
+        println!(
+            "{}  {what:<14} {detail}",
+            if ok {
+                "ok  "
+            } else if required {
+                "FAIL"
+            } else {
+                "warn"
+            }
+        );
     };
     let cfg = match Config::load(paths) {
         Ok(cfg) => cfg,
@@ -334,16 +449,38 @@ pub async fn doctor(paths: &Paths) -> Result<bool> {
             return Ok(false);
         }
     };
-    line(true, "config", paths.config.join("config.toml").display().to_string(), true);
+    line(
+        true,
+        "config",
+        paths.config.join("config.toml").display().to_string(),
+        true,
+    );
     match vram().await {
-        Some((used, total)) => line(true, "GPU", format!("{used} of {total} MiB in use; what the desktop uses is not free for the expert cache"), true),
+        Some((used, total)) => line(
+            true,
+            "GPU",
+            format!(
+                "{used} of {total} MiB in use; what the desktop uses is not free for the expert cache"
+            ),
+            true,
+        ),
         None => line(false, "GPU", "nvidia-smi found no card".into(), true),
     }
     let ram = ram_gib();
-    line(ram >= 47, "RAM", format!("{ram} GiB (48 GiB or more keeps the n-gram table in memory)"), false);
+    line(
+        ram >= 47,
+        "RAM",
+        format!("{ram} GiB (48 GiB or more keeps the n-gram table in memory)"),
+        false,
+    );
     let names = Config::profile_names(paths);
     if names.is_empty() {
-        line(false, "profiles", "none yet; start lostra and press Ctrl+P to add one from a model file".into(), false);
+        line(
+            false,
+            "profiles",
+            "none yet; start lostra and press Ctrl+P to add one from a model file".into(),
+            false,
+        );
     }
     for name in names {
         let main = name == cfg.session.default_profile;
@@ -354,7 +491,13 @@ pub async fn doctor(paths: &Paths) -> Result<bool> {
                 cfg.find_model(file)?;
             }
             Ok(match &p.measured {
-                Some(m) => format!("{}; measured {:.1} tok/s at {} tokens, {} MiB", bin.display(), m.decode_tps, m.prompt_tokens, m.vram_peak_mib),
+                Some(m) => format!(
+                    "{}; measured {:.1} tok/s at {} tokens, {} MiB",
+                    bin.display(),
+                    m.decode_tps,
+                    m.prompt_tokens,
+                    m.vram_peak_mib
+                ),
                 None => format!("{}; not measured yet (lostra bench)", bin.display()),
             })
         };
@@ -373,33 +516,85 @@ pub async fn doctor(paths: &Paths) -> Result<bool> {
         line(have(program), program, why.into(), required);
     }
     let copy = ["wl-copy", "xclip"].into_iter().find(|p| have(p));
-    line(copy.is_some(), "clipboard", copy.unwrap_or("only OSC 52; install wl-clipboard or xclip").into(), false);
+    line(
+        copy.is_some(),
+        "clipboard",
+        copy.unwrap_or("only OSC 52; install wl-clipboard or xclip")
+            .into(),
+        false,
+    );
     let swap = plain_swap();
-    let advice = if swap.is_empty() { "none that keeps readable text".into() } else { format!("{} is not encrypted; chat text can end up there", swap.join(", ")) };
+    let advice = if swap.is_empty() {
+        "none that keeps readable text".into()
+    } else {
+        format!(
+            "{} is not encrypted; chat text can end up there",
+            swap.join(", ")
+        )
+    };
     line(swap.is_empty(), "swap", advice, false);
     let search = crate::web::search(&cfg, "arch linux", 1).await;
-    line(search.is_ok(), "web search", search.map_or_else(|e| format!("{e:#}"), |_| cfg.web.searxng_url.clone()), false);
-    let http = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(4)).build()?;
+    line(
+        search.is_ok(),
+        "web search",
+        search.map_or_else(|e| format!("{e:#}"), |_| cfg.web.searxng_url.clone()),
+        false,
+    );
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(4))
+        .build()?;
     let scrape = http.get(&cfg.web.firecrawl_url).send().await.is_ok();
-    let detail = if scrape { "reachable" } else { "not reachable; pages are read over plain HTTP instead" };
-    line(scrape, "firecrawl", format!("{} {detail}", cfg.web.firecrawl_url), false);
+    let detail = if scrape {
+        "reachable"
+    } else {
+        "not reachable; pages are read over plain HTTP instead"
+    };
+    line(
+        scrape,
+        "firecrawl",
+        format!("{} {detail}", cfg.web.firecrawl_url),
+        false,
+    );
     if cfg.rea.enabled {
         let ghidra_ok = cfg.rea.ghidra_home.is_empty() || expand(&cfg.rea.ghidra_home).is_dir();
         match (crate::rea::resolve_launcher(&cfg.rea), ghidra_ok) {
             (Ok(_), true) => {
-                let ghidra = if cfg.rea.ghidra_home.is_empty() { "auto".into() } else { cfg.rea.ghidra_home.clone() };
+                let ghidra = if cfg.rea.ghidra_home.is_empty() {
+                    "auto".into()
+                } else {
+                    cfg.rea.ghidra_home.clone()
+                };
                 line(
                     true,
                     "rea",
-                    format!("{}; catalog {}, pack {}, ghidra {ghidra}", crate::rea::detect_summary(&cfg.rea), cfg.rea.catalog, cfg.rea.pack),
+                    format!(
+                        "{}; catalog {}, pack {}, ghidra {ghidra}",
+                        crate::rea::detect_summary(&cfg.rea),
+                        cfg.rea.catalog,
+                        cfg.rea.pack
+                    ),
                     false,
                 );
             }
             (Err(e), _) => line(false, "rea", format!("{e:#}"), false),
-            (Ok(_), false) => line(false, "rea", format!("ghidra_home {} does not exist", cfg.rea.ghidra_home), false),
+            (Ok(_), false) => line(
+                false,
+                "rea",
+                format!("ghidra_home {} does not exist", cfg.rea.ghidra_home),
+                false,
+            ),
         }
     } else {
-        line(true, "rea", format!("disabled (enable with /rea on; {})", crate::rea::detect_summary(&cfg.rea)), false);
+        line(
+            true,
+            "rea",
+            format!(
+                "disabled (enable with /rea on; {})",
+                crate::rea::detect_summary(&cfg.rea)
+            ),
+            false,
+        );
     }
     Ok(fine)
 }
@@ -410,10 +605,15 @@ mod tests {
 
     #[test]
     fn downloads_follow_chosen_ngram_table() {
-        let mut prof: Profile = Config::template(crate::config::EngineKind::Ninfer).try_into().unwrap();
+        let mut prof: Profile = Config::template(crate::config::EngineKind::Ninfer)
+            .try_into()
+            .unwrap();
         let q8 = "Qwen4-35B-A3B-ngram-table-Q8_0-ninfer-v3.ninfer";
         let bf16 = "Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer";
-        prof.download = vec![Download { repo: "example/repo".into(), file: q8.into() }];
+        prof.download = vec![Download {
+            repo: "example/repo".into(),
+            file: q8.into(),
+        }];
         prof.ngram_table = Some(bf16.into());
         assert!(downloads(&prof).iter().any(|d| d.file == bf16));
         assert!(!downloads(&prof).iter().any(|d| d.file == q8));

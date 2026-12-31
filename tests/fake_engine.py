@@ -89,7 +89,8 @@ class Handler(BaseHTTPRequestHandler):
             out = f"echo: {ask[:200]}"
         for word in re.findall(r"\S+\s*", out):
             self.delta(content=word)
-        self.event({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
+        self.event({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                    "timings": {"predicted_n": tokens(out), "predicted_ms": 250.0, "predicted_per_second": 48.5, "draft_n": 20, "draft_n_accepted": 15}})
         self.event({"choices": [], "usage": {"prompt_tokens": tokens(prompt), "completion_tokens": tokens(out)}})
         self.wfile.write(b"data: [DONE]\n\n")
 

@@ -1,3 +1,4 @@
+pub mod character;
 pub mod client;
 pub mod clipboard;
 pub mod config;

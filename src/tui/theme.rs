@@ -5,21 +5,81 @@ use std::str::FromStr;
 use toml::Table;
 
 const BUILT_IN: [(&str, &str, &str); 15] = [
-    ("lostra-dusk", "warm twilight dark", include_str!("../../share/themes/lostra-dusk.toml")),
-    ("lostra-dawn", "warm parchment light", include_str!("../../share/themes/lostra-dawn.toml")),
-    ("obsidian", "minimal monochrome dark", include_str!("../../share/themes/obsidian.toml")),
-    ("paper", "minimal monochrome light", include_str!("../../share/themes/paper.toml")),
-    ("catppuccin-mocha", "soft pastel dark", include_str!("../../share/themes/catppuccin-mocha.toml")),
-    ("catppuccin-latte", "soft pastel light", include_str!("../../share/themes/catppuccin-latte.toml")),
-    ("tokyo-night", "crisp indigo night", include_str!("../../share/themes/tokyo-night.toml")),
-    ("nord", "calm polar frost", include_str!("../../share/themes/nord.toml")),
-    ("gruvbox-dark", "warm earthy dark", include_str!("../../share/themes/gruvbox-dark.toml")),
-    ("rose-pine", "muted plum and rose", include_str!("../../share/themes/rose-pine.toml")),
-    ("kanagawa", "sumi ink and wave", include_str!("../../share/themes/kanagawa.toml")),
-    ("ember", "charcoal and copper", include_str!("../../share/themes/ember.toml")),
-    ("glacier", "deep slate and ice", include_str!("../../share/themes/glacier.toml")),
-    ("phosphor", "classic green CRT", include_str!("../../share/themes/phosphor.toml")),
-    ("high-contrast", "pure black, max contrast", include_str!("../../share/themes/high-contrast.toml")),
+    (
+        "lostra-dusk",
+        "warm twilight dark",
+        include_str!("../../share/themes/lostra-dusk.toml"),
+    ),
+    (
+        "lostra-dawn",
+        "warm parchment light",
+        include_str!("../../share/themes/lostra-dawn.toml"),
+    ),
+    (
+        "obsidian",
+        "minimal monochrome dark",
+        include_str!("../../share/themes/obsidian.toml"),
+    ),
+    (
+        "paper",
+        "minimal monochrome light",
+        include_str!("../../share/themes/paper.toml"),
+    ),
+    (
+        "catppuccin-mocha",
+        "soft pastel dark",
+        include_str!("../../share/themes/catppuccin-mocha.toml"),
+    ),
+    (
+        "catppuccin-latte",
+        "soft pastel light",
+        include_str!("../../share/themes/catppuccin-latte.toml"),
+    ),
+    (
+        "tokyo-night",
+        "crisp indigo night",
+        include_str!("../../share/themes/tokyo-night.toml"),
+    ),
+    (
+        "nord",
+        "calm polar frost",
+        include_str!("../../share/themes/nord.toml"),
+    ),
+    (
+        "gruvbox-dark",
+        "warm earthy dark",
+        include_str!("../../share/themes/gruvbox-dark.toml"),
+    ),
+    (
+        "rose-pine",
+        "muted plum and rose",
+        include_str!("../../share/themes/rose-pine.toml"),
+    ),
+    (
+        "kanagawa",
+        "sumi ink and wave",
+        include_str!("../../share/themes/kanagawa.toml"),
+    ),
+    (
+        "ember",
+        "charcoal and copper",
+        include_str!("../../share/themes/ember.toml"),
+    ),
+    (
+        "glacier",
+        "deep slate and ice",
+        include_str!("../../share/themes/glacier.toml"),
+    ),
+    (
+        "phosphor",
+        "classic green CRT",
+        include_str!("../../share/themes/phosphor.toml"),
+    ),
+    (
+        "high-contrast",
+        "pure black, max contrast",
+        include_str!("../../share/themes/high-contrast.toml"),
+    ),
 ];
 
 pub const SURFACE_NAMES: [(&str, &str); 5] = [
@@ -42,9 +102,23 @@ pub struct Surfaces {
 impl Surfaces {
     pub fn from_config(mode: &str, custom: &[String]) -> Self {
         match mode {
-            "canvas" => Self { canvas: true, ..Self::default() },
-            "panels" => Self { canvas: true, sidebar: true, status: true, ..Self::default() },
-            "full" => Self { canvas: true, sidebar: true, status: true, cards: true, popups: true },
+            "canvas" => Self {
+                canvas: true,
+                ..Self::default()
+            },
+            "panels" => Self {
+                canvas: true,
+                sidebar: true,
+                status: true,
+                ..Self::default()
+            },
+            "full" => Self {
+                canvas: true,
+                sidebar: true,
+                status: true,
+                cards: true,
+                popups: true,
+            },
             "custom" => {
                 let has = |name: &str| custom.iter().any(|s| s == name);
                 Self {
@@ -84,7 +158,10 @@ pub struct Appearance {
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { transparent: Surfaces::default(), surface_opacity: 1.0 }
+        Self {
+            transparent: Surfaces::default(),
+            surface_opacity: 1.0,
+        }
     }
 }
 
@@ -110,6 +187,7 @@ pub struct Theme {
     pub thinking: Color,
     pub warning: Color,
     pub error: Color,
+    pub success: Option<Color>,
     /// keyword, string, comment, number, function, type
     pub code: [Color; 6],
     pub appearance: Appearance,
@@ -119,14 +197,28 @@ pub fn describe(name: &str) -> &'static str {
     if name == "terminal" {
         return "uses your terminal palette";
     }
-    BUILT_IN.iter().find(|t| t.0 == name).map_or("custom theme", |t| t.1)
+    BUILT_IN
+        .iter()
+        .find(|t| t.0 == name)
+        .map_or("custom theme", |t| t.1)
 }
 
 pub fn names(paths: &Paths) -> Vec<String> {
-    let mut names: Vec<String> = BUILT_IN.iter().map(|t| t.0.to_string()).chain(["terminal".into()]).collect();
-    for entry in std::fs::read_dir(paths.config.join("themes")).into_iter().flatten().flatten() {
+    let mut names: Vec<String> = BUILT_IN
+        .iter()
+        .map(|t| t.0.to_string())
+        .chain(["terminal".into()])
+        .collect();
+    for entry in std::fs::read_dir(paths.config.join("themes"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         let path = entry.path();
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()).filter(|_| path.extension().is_some_and(|e| e == "toml"))
+        if let Some(stem) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|_| path.extension().is_some_and(|e| e == "toml"))
             && !names.iter().any(|n| n == stem)
         {
             names.push(stem.into());
@@ -142,7 +234,10 @@ pub fn load(paths: &Paths, name: &str) -> Result<Theme> {
 
 pub fn load_with(paths: &Paths, name: &str, appearance: Appearance) -> Result<Theme> {
     if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
-        return Ok(Theme { appearance, ..uniform(Color::Reset) });
+        return Ok(Theme {
+            appearance,
+            ..uniform(Color::Reset)
+        });
     }
     if name == "terminal" {
         return Ok(Theme {
@@ -155,13 +250,25 @@ pub fn load_with(paths: &Paths, name: &str, appearance: Appearance) -> Result<Th
             thinking: Color::DarkGray,
             warning: Color::Yellow,
             error: Color::Red,
-            code: [Color::Magenta, Color::Green, Color::DarkGray, Color::Yellow, Color::Blue, Color::Cyan],
+            success: Some(Color::Green),
+            code: [
+                Color::Magenta,
+                Color::Green,
+                Color::DarkGray,
+                Color::Yellow,
+                Color::Blue,
+                Color::Cyan,
+            ],
             appearance,
             ..uniform(Color::Reset)
         });
     }
-    let custom = std::fs::read_to_string(paths.config.join("themes").join(format!("{name}.toml"))).ok();
-    let text = custom.as_deref().or(BUILT_IN.iter().find(|t| t.0 == name).map(|t| t.2)).with_context(|| format!("no theme named {name:?}"))?;
+    let custom =
+        std::fs::read_to_string(paths.config.join("themes").join(format!("{name}.toml"))).ok();
+    let text = custom
+        .as_deref()
+        .or(BUILT_IN.iter().find(|t| t.0 == name).map(|t| t.2))
+        .with_context(|| format!("no theme named {name:?}"))?;
     let truecolor = std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit");
     let mut theme = parse(text, truecolor).with_context(|| format!("theme {name}"))?;
     theme.appearance = appearance;
@@ -170,7 +277,11 @@ pub fn load_with(paths: &Paths, name: &str, appearance: Appearance) -> Result<Th
 
 impl Theme {
     pub fn canvas_bg(&self) -> Color {
-        if self.appearance.transparent.canvas { Color::Reset } else { self.background }
+        if self.appearance.transparent.canvas {
+            Color::Reset
+        } else {
+            self.background
+        }
     }
 
     pub fn tinted_surface(&self) -> Color {
@@ -182,23 +293,43 @@ impl Theme {
     }
 
     pub fn sidebar_bg(&self) -> Color {
-        if self.appearance.transparent.sidebar { Color::Reset } else { self.tinted_surface() }
+        if self.appearance.transparent.sidebar {
+            Color::Reset
+        } else {
+            self.tinted_surface()
+        }
     }
 
     pub fn status_bg(&self) -> Color {
-        if self.appearance.transparent.status { Color::Reset } else { self.tinted_surface() }
+        if self.appearance.transparent.status {
+            Color::Reset
+        } else {
+            self.tinted_surface()
+        }
     }
 
     pub fn popup_bg(&self) -> Color {
-        if self.appearance.transparent.popups { Color::Reset } else { self.background }
+        if self.appearance.transparent.popups {
+            Color::Reset
+        } else {
+            self.background
+        }
     }
 
     pub fn hint_bg(&self) -> Color {
-        if self.appearance.transparent.popups { Color::Reset } else { self.tinted_surface() }
+        if self.appearance.transparent.popups {
+            Color::Reset
+        } else {
+            self.tinted_surface()
+        }
     }
 
     pub fn chip_bg(&self) -> Color {
-        if self.appearance.transparent.cards { Color::Reset } else { self.tinted_surface() }
+        if self.appearance.transparent.cards {
+            Color::Reset
+        } else {
+            self.tinted_surface()
+        }
     }
 
     /// Card colors are made from the theme's own, so they fit every theme and light ones too.
@@ -216,7 +347,11 @@ impl Theme {
             Fill::Head => mix(self.background, self.text, 0.10 * op),
             Fill::Body => mix(self.background, self.text, 0.045 * op),
         };
-        if made == self.background && fill != Fill::Body { self.tinted_surface() } else { made }
+        if made == self.background && fill != Fill::Body {
+            self.tinted_surface()
+        } else {
+            made
+        }
     }
 
     pub fn selected_style(&self) -> Style {
@@ -233,28 +368,85 @@ impl Theme {
         if self.warning == self.background {
             Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
         } else if self.background == Color::Reset {
-            Style::new().bg(self.warning).fg(Color::Black).add_modifier(Modifier::BOLD)
+            Style::new()
+                .bg(self.warning)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD)
         } else {
-            Style::new().bg(self.warning).fg(self.background).add_modifier(Modifier::BOLD)
+            Style::new()
+                .bg(self.warning)
+                .fg(self.background)
+                .add_modifier(Modifier::BOLD)
         }
     }
 
     pub fn selection_style(&self, base: Style) -> Style {
         let chosen = mix(self.background, self.accent, 0.38);
-        if chosen == self.background { base.add_modifier(Modifier::REVERSED) } else { base.bg(chosen) }
+        if chosen == self.background {
+            base.add_modifier(Modifier::REVERSED)
+        } else {
+            base.bg(chosen)
+        }
     }
 
     pub fn cursor_bg(&self) -> Color {
         let here = mix(self.background, self.accent, 0.22);
-        if here == self.background { self.surface } else { here }
+        if here == self.background {
+            self.surface
+        } else {
+            here
+        }
     }
 
-    pub fn active_row_style(&self) -> Style {
-        let sb = self.sidebar_bg();
-        if sb != self.canvas_bg() {
-            Style::new().bg(sb).fg(self.text).add_modifier(Modifier::BOLD)
+    pub fn success(&self) -> Color {
+        self.success.unwrap_or(self.code[1])
+    }
+
+    pub fn border(&self) -> Color {
+        let made = mix(self.background, self.muted, 0.45);
+        if made == self.background {
+            self.muted
         } else {
-            Style::new().fg(self.text).add_modifier(Modifier::BOLD)
+            made
+        }
+    }
+
+    pub fn border_focus(&self) -> Color {
+        let made = mix(self.muted, self.accent, 0.80);
+        if made == self.background {
+            self.accent
+        } else {
+            made
+        }
+    }
+
+    pub fn header_bg(&self) -> Color {
+        if self.appearance.transparent.status {
+            Color::Reset
+        } else {
+            self.tinted_surface()
+        }
+    }
+
+    pub fn badge_style(&self, fg: Color) -> Style {
+        if self.appearance.transparent.cards || !matches!(self.background, Color::Rgb(..)) {
+            Style::new().fg(fg).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new()
+                .fg(fg)
+                .bg(mix(self.background, fg, 0.16))
+                .add_modifier(Modifier::BOLD)
+        }
+    }
+
+    pub fn find_inactive_style(&self) -> Style {
+        let bg = mix(self.background, self.warning, 0.35);
+        if bg == self.background || !matches!(self.background, Color::Rgb(..)) {
+            Style::new()
+                .fg(self.warning)
+                .add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
+        } else {
+            Style::new().bg(bg)
         }
     }
 }
@@ -267,7 +459,13 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
             let m = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
             Color::Rgb(m(ar, br), m(ag, bg), m(ab, bb))
         }
-        _ => if t > 0.5 { b } else { a },
+        _ => {
+            if t > 0.5 {
+                b
+            } else {
+                a
+            }
+        }
     }
 }
 
@@ -284,6 +482,7 @@ fn uniform(c: Color) -> Theme {
         thinking: c,
         warning: c,
         error: c,
+        success: None,
         code: [c; 6],
         appearance: Appearance::default(),
     }
@@ -292,14 +491,25 @@ fn uniform(c: Color) -> Theme {
 fn parse(text: &str, truecolor: bool) -> Result<Theme> {
     let t: Table = text.parse()?;
     let get = |table: &Table, key: &str| -> Result<Color> {
-        let raw = table.get(key).and_then(|v| v.as_str()).with_context(|| format!("{key} is missing"))?;
-        let hex = if raw.len() == 6 && raw.chars().all(|c| c.is_ascii_hexdigit()) { format!("#{raw}") } else { raw.to_string() };
-        let color = Color::from_str(&hex).ok().with_context(|| format!("{key}: {raw:?} is not a color"))?;
+        let raw = table
+            .get(key)
+            .and_then(|v| v.as_str())
+            .with_context(|| format!("{key} is missing"))?;
+        let hex = if raw.len() == 6 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+            format!("#{raw}")
+        } else {
+            raw.to_string()
+        };
+        let color = Color::from_str(&hex)
+            .ok()
+            .with_context(|| format!("{key}: {raw:?} is not a color"))?;
         Ok(if truecolor { color } else { indexed(color) })
     };
     // A Base16 scheme: base00 to base0F instead of named roles.
     if t.contains_key("base00") {
-        let b = |n: &str| get(&t, &format!("base{n}")).or_else(|_| get(&t, &format!("base{}", n.to_lowercase())));
+        let b = |n: &str| {
+            get(&t, &format!("base{n}")).or_else(|_| get(&t, &format!("base{}", n.to_lowercase())))
+        };
         return Ok(Theme {
             background: b("00")?,
             surface: b("01")?,
@@ -312,11 +522,20 @@ fn parse(text: &str, truecolor: bool) -> Result<Theme> {
             thinking: b("04")?,
             warning: b("0A")?,
             error: b("08")?,
+            success: Some(b("0B")?),
             code: [b("0E")?, b("0B")?, b("03")?, b("09")?, b("0D")?, b("0A")?],
             appearance: Appearance::default(),
         });
     }
-    let code = t.get("code").and_then(|c| c.as_table()).context("[code] is missing")?;
+    let code = t
+        .get("code")
+        .and_then(|c| c.as_table())
+        .context("[code] is missing")?;
+    let success = if t.contains_key("success") {
+        Some(get(&t, "success")?)
+    } else {
+        None
+    };
     Ok(Theme {
         background: get(&t, "background")?,
         surface: get(&t, "surface")?,
@@ -329,7 +548,15 @@ fn parse(text: &str, truecolor: bool) -> Result<Theme> {
         thinking: get(&t, "thinking")?,
         warning: get(&t, "warning")?,
         error: get(&t, "error")?,
-        code: [get(code, "keyword")?, get(code, "string")?, get(code, "comment")?, get(code, "number")?, get(code, "function")?, get(code, "type")?],
+        success,
+        code: [
+            get(code, "keyword")?,
+            get(code, "string")?,
+            get(code, "comment")?,
+            get(code, "number")?,
+            get(code, "function")?,
+            get(code, "type")?,
+        ],
         appearance: Appearance::default(),
     })
 }
@@ -337,9 +564,19 @@ fn parse(text: &str, truecolor: bool) -> Result<Theme> {
 /// The nearest color of the 256-color cube or gray ramp.
 fn indexed(c: Color) -> Color {
     let Color::Rgb(r, g, b) = c else { return c };
-    let level = |v: u8| if v < 48 { 0u8 } else if v < 115 { 1 } else { (v - 35) / 40 };
+    let level = |v: u8| {
+        if v < 48 {
+            0u8
+        } else if v < 115 {
+            1
+        } else {
+            (v - 35) / 40
+        }
+    };
     let value = |l: u8| if l == 0 { 0i32 } else { 55 + 40 * i32::from(l) };
-    let off = |x: [i32; 3]| (x[0] - i32::from(r)).pow(2) + (x[1] - i32::from(g)).pow(2) + (x[2] - i32::from(b)).pow(2);
+    let off = |x: [i32; 3]| {
+        (x[0] - i32::from(r)).pow(2) + (x[1] - i32::from(g)).pow(2) + (x[2] - i32::from(b)).pow(2)
+    };
     let cube = [level(r), level(g), level(b)];
     let gray = ((i32::from(r) + i32::from(g) + i32::from(b)) / 3 - 8).clamp(0, 230) / 10;
     if off([8 + 10 * gray; 3]) < off(cube.map(value)) {
@@ -358,7 +595,11 @@ mod tests {
         let Color::Rgb(r, g, b) = c else { panic!() };
         let f = |v: u8| {
             let v = f64::from(v) / 255.0;
-            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
         };
         0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
     }
@@ -367,12 +608,55 @@ mod tests {
     fn built_in_themes_are_readable() {
         for (name, _desc, text) in BUILT_IN {
             let t = parse(text, true).unwrap();
-            for (role, c) in [("text", t.text), ("muted", t.muted), ("accent", t.accent), ("user", t.user), ("tool", t.tool), ("thinking", t.thinking), ("warning", t.warning), ("error", t.error)] {
-                // On the window and on every kind of card in the chat.
-                for behind in [t.background, t.fill(Fill::User), t.fill(Fill::Head), t.fill(Fill::Body)] {
+            for (role, c) in [
+                ("text", t.text),
+                ("muted", t.muted),
+                ("accent", t.accent),
+                ("user", t.user),
+                ("tool", t.tool),
+                ("thinking", t.thinking),
+                ("warning", t.warning),
+                ("error", t.error),
+            ] {
+                // On the window, surface, and every kind of card in the chat.
+                for behind in [
+                    t.background,
+                    t.surface,
+                    t.fill(Fill::User),
+                    t.fill(Fill::Head),
+                    t.fill(Fill::Body),
+                ] {
                     let (a, b) = (luminance(c), luminance(behind));
                     let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                    assert!(ratio >= 4.5, "{name} {role} on {behind:?}: contrast {ratio:.2}");
+                    assert!(
+                        ratio >= 4.5,
+                        "{name} {role} on {behind:?}: contrast {ratio:.2}"
+                    );
+                }
+            }
+            // Assistant headers, success indicators, and code tokens render on canvas/surface/tool cards, never on user bubbles.
+            for (role, c) in [
+                ("assistant", t.assistant),
+                ("success", t.success()),
+                ("code.keyword", t.code[0]),
+                ("code.string", t.code[1]),
+                ("code.comment", t.code[2]),
+                ("code.number", t.code[3]),
+                ("code.function", t.code[4]),
+                ("code.type", t.code[5]),
+            ] {
+                for behind in [
+                    t.background,
+                    t.surface,
+                    t.fill(Fill::Head),
+                    t.fill(Fill::Body),
+                ] {
+                    let (a, b) = (luminance(c), luminance(behind));
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(
+                        ratio >= 4.5,
+                        "{name} {role} on {behind:?}: contrast {ratio:.2}"
+                    );
                 }
             }
             parse(text, false).unwrap();
@@ -390,29 +674,60 @@ mod tests {
         assert_ne!(off.sidebar_bg(), Color::Reset);
         assert_ne!(off.fill(Fill::User), Color::Reset);
 
-        let canvas = Appearance { transparent: Surfaces::from_config("canvas", &[]), surface_opacity: 1.0 };
+        let canvas = Appearance {
+            transparent: Surfaces::from_config("canvas", &[]),
+            surface_opacity: 1.0,
+        };
         let t = load_with(&paths, "lostra-dusk", canvas).unwrap();
         assert_eq!(t.canvas_bg(), Color::Reset);
         assert_ne!(t.sidebar_bg(), Color::Reset);
         assert_ne!(t.fill(Fill::User), Color::Reset);
 
-        let panels = Appearance { transparent: Surfaces::from_config("panels", &[]), surface_opacity: 1.0 };
+        let panels = Appearance {
+            transparent: Surfaces::from_config("panels", &[]),
+            surface_opacity: 1.0,
+        };
         let t = load_with(&paths, "lostra-dusk", panels).unwrap();
-        assert_eq!((t.canvas_bg(), t.sidebar_bg(), t.status_bg()), (Color::Reset, Color::Reset, Color::Reset));
+        assert_eq!(
+            (t.canvas_bg(), t.sidebar_bg(), t.status_bg()),
+            (Color::Reset, Color::Reset, Color::Reset)
+        );
         assert_ne!(t.popup_bg(), Color::Reset);
         assert_ne!(t.fill(Fill::User), Color::Reset);
 
-        let full = Appearance { transparent: Surfaces::from_config("full", &[]), surface_opacity: 0.5 };
+        let full = Appearance {
+            transparent: Surfaces::from_config("full", &[]),
+            surface_opacity: 0.5,
+        };
         let t = load_with(&paths, "lostra-dusk", full).unwrap();
         assert_eq!(
-            (t.canvas_bg(), t.sidebar_bg(), t.status_bg(), t.popup_bg(), t.hint_bg(), t.chip_bg(), t.fill(Fill::Body)),
-            (Color::Reset, Color::Reset, Color::Reset, Color::Reset, Color::Reset, Color::Reset, Color::Reset)
+            (
+                t.canvas_bg(),
+                t.sidebar_bg(),
+                t.status_bg(),
+                t.popup_bg(),
+                t.hint_bg(),
+                t.chip_bg(),
+                t.fill(Fill::Body)
+            ),
+            (
+                Color::Reset,
+                Color::Reset,
+                Color::Reset,
+                Color::Reset,
+                Color::Reset,
+                Color::Reset,
+                Color::Reset
+            )
         );
         // True background stays intact for contrast/accent fg.
         assert_ne!(t.background, Color::Reset);
         assert_eq!(t.selected_style().fg, Some(t.background));
 
-        let zero_tint = Appearance { transparent: Surfaces::default(), surface_opacity: 0.0 };
+        let zero_tint = Appearance {
+            transparent: Surfaces::default(),
+            surface_opacity: 0.0,
+        };
         let t = load_with(&paths, "lostra-dusk", zero_tint).unwrap();
         assert_eq!(t.sidebar_bg(), t.background);
         assert_eq!(t.fill(Fill::User), t.background);
@@ -426,7 +741,9 @@ mod tests {
 
     #[test]
     fn base16_schemes_load() {
-        let scheme: String = (0..16).map(|i| format!("base0{i:X} = \"{i:02x}{i:02x}{i:02x}\"\n")).collect();
+        let scheme: String = (0..16)
+            .map(|i| format!("base0{i:X} = \"{i:02x}{i:02x}{i:02x}\"\n"))
+            .collect();
         assert_eq!(parse(&scheme, true).unwrap().error, Color::Rgb(8, 8, 8));
     }
 }

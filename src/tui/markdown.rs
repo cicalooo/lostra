@@ -1,11 +1,15 @@
 //! Markdown to wrapped, styled terminal rows.
 use super::theme::Theme;
-use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
+};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::sync::OnceLock;
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{Color as SynColor, ScopeSelectors, StyleModifier, Theme as SynTheme, ThemeItem, ThemeSettings};
+use syntect::highlighting::{
+    Color as SynColor, ScopeSelectors, StyleModifier, Theme as SynTheme, ThemeItem, ThemeSettings,
+};
 use syntect::parsing::SyntaxSet;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -49,7 +53,10 @@ pub const DRAWN: u16 = u16::MAX;
 
 impl From<Line<'static>> for Row {
     fn from(line: Line<'static>) -> Self {
-        Row { line, ..Default::default() }
+        Row {
+            line,
+            ..Default::default()
+        }
     }
 }
 
@@ -66,7 +73,14 @@ fn clean(s: &str) -> String {
 
 /// Wrap styled text at spaces; words wider than a line are split.
 /// `skip` is how many columns of `first` are drawing; all of `rest` is.
-pub fn wrap(spans: &[Span<'static>], width: usize, first: &str, rest: &str, prefix: Style, skip: usize) -> Vec<Row> {
+pub fn wrap(
+    spans: &[Span<'static>],
+    width: usize,
+    first: &str,
+    rest: &str,
+    prefix: Style,
+    skip: usize,
+) -> Vec<Row> {
     let width = width.max(3);
     let mut out: Vec<Row> = Vec::new();
     let mut next = (false, skip as u16);
@@ -74,9 +88,17 @@ pub fn wrap(spans: &[Span<'static>], width: usize, first: &str, rest: &str, pref
     let mut used = first.width();
     let mut fresh = true;
     let mut flush = |line: &mut Vec<Span<'static>>, used: &mut usize, soft: bool| {
-        let line = Line::from(std::mem::replace(line, vec![Span::styled(rest.to_string(), prefix)]));
+        let line = Line::from(std::mem::replace(
+            line,
+            vec![Span::styled(rest.to_string(), prefix)],
+        ));
         let (this, skip) = std::mem::replace(&mut next, (soft, rest.width() as u16));
-        out.push(Row { line, soft: this, skip, ..Default::default() });
+        out.push(Row {
+            line,
+            soft: this,
+            skip,
+            ..Default::default()
+        });
         *used = rest.width();
     };
     for span in spans {
@@ -111,7 +133,18 @@ pub fn wrap(spans: &[Span<'static>], width: usize, first: &str, rest: &str, pref
 
 /// Plain text with a rail or indent in front of every row.
 pub fn plain(text: &str, width: usize, style: Style, rail: &str, rail_style: Style) -> Vec<Row> {
-    text.lines().flat_map(|l| wrap(&[Span::styled(l.to_string(), style)], width, rail, rail, rail_style, rail.width())).collect()
+    text.lines()
+        .flat_map(|l| {
+            wrap(
+                &[Span::styled(l.to_string(), style)],
+                width,
+                rail,
+                rail,
+                rail_style,
+                rail.width(),
+            )
+        })
+        .collect()
 }
 
 fn syntaxes() -> &'static SyntaxSet {
@@ -147,34 +180,74 @@ fn syntax_theme() -> &'static SynTheme {
     })
 }
 
-fn code_rows(doc: &mut Doc, lang: &str, code: &str, width: usize, t: &Theme, indent: &str, highlight: bool) {
+fn code_rows(
+    doc: &mut Doc,
+    lang: &str,
+    code: &str,
+    width: usize,
+    t: &Theme,
+    indent: &str,
+    highlight: bool,
+) {
     let (n, top) = (doc.codes.len(), doc.rows.len());
-    let label = format!("{indent}╭ {} {}  ⧉ copy", n + 1, if lang.is_empty() { "text" } else { lang });
-    doc.rows.push(Row { line: Line::styled(label, Style::new().fg(t.muted)), code: Some(n), skip: DRAWN, ..Default::default() });
-    let syntax = syntaxes().find_syntax_by_token(lang).filter(|_| highlight && code.len() < 200_000);
+    let label = format!(
+        "{indent}╭ {} {}  ⧉ copy",
+        n + 1,
+        if lang.is_empty() { "text" } else { lang }
+    );
+    doc.rows.push(Row {
+        line: Line::styled(label, Style::new().fg(t.muted)),
+        code: Some(n),
+        skip: DRAWN,
+        ..Default::default()
+    });
+    let syntax = syntaxes()
+        .find_syntax_by_token(lang)
+        .filter(|_| highlight && code.len() < 200_000);
     let mut highlighter = syntax.map(|s| HighlightLines::new(s, syntax_theme()));
     let bar = format!("{indent}│ ");
     for line in code.split_inclusive('\n') {
-        let spans: Vec<Span<'static>> = match highlighter.as_mut().and_then(|h| h.highlight_line(line, syntaxes()).ok()) {
+        let spans: Vec<Span<'static>> = match highlighter
+            .as_mut()
+            .and_then(|h| h.highlight_line(line, syntaxes()).ok())
+        {
             Some(parts) => parts
                 .into_iter()
                 .map(|(s, text)| {
-                    let color = t.code.get(s.foreground.r as usize).copied().unwrap_or(t.text);
+                    let color = t
+                        .code
+                        .get(s.foreground.r as usize)
+                        .copied()
+                        .unwrap_or(t.text);
                     Span::styled(clean(text.trim_end_matches('\n')), Style::new().fg(color))
                 })
                 .collect(),
-            None => vec![Span::styled(clean(line.trim_end_matches('\n')), Style::new().fg(t.text))],
+            None => vec![Span::styled(
+                clean(line.trim_end_matches('\n')),
+                Style::new().fg(t.text),
+            )],
         };
         // Code wraps anywhere, without a hanging indent, so nothing is hidden.
-        let (mut row, mut used) = (vec![Span::styled(bar.clone(), Style::new().fg(t.muted))], bar.width());
+        let (mut row, mut used) = (
+            vec![Span::styled(bar.clone(), Style::new().fg(t.muted))],
+            bar.width(),
+        );
         let (mut soft, skip) = (false, bar.width() as u16);
         for span in spans {
             let mut piece = String::new();
             for g in span.content.graphemes(true) {
                 if used + g.width() > width.max(bar.width() + 4) {
                     row.push(Span::styled(std::mem::take(&mut piece), span.style));
-                    let line = Line::from(std::mem::replace(&mut row, vec![Span::styled(bar.clone(), Style::new().fg(t.muted))]));
-                    doc.rows.push(Row { line, soft, skip, ..Default::default() });
+                    let line = Line::from(std::mem::replace(
+                        &mut row,
+                        vec![Span::styled(bar.clone(), Style::new().fg(t.muted))],
+                    ));
+                    doc.rows.push(Row {
+                        line,
+                        soft,
+                        skip,
+                        ..Default::default()
+                    });
                     soft = true;
                     used = bar.width();
                 }
@@ -183,10 +256,24 @@ fn code_rows(doc: &mut Doc, lang: &str, code: &str, width: usize, t: &Theme, ind
             }
             row.push(Span::styled(piece, span.style));
         }
-        doc.rows.push(Row { line: Line::from(row), soft, skip, ..Default::default() });
+        doc.rows.push(Row {
+            line: Line::from(row),
+            soft,
+            skip,
+            ..Default::default()
+        });
     }
-    doc.rows.push(Row { line: Line::styled(format!("{indent}╰"), Style::new().fg(t.muted)), skip: DRAWN, ..Default::default() });
-    doc.rows[top..].iter_mut().for_each(|r| r.card = Some(Card { fill: Fill::Body, edge: None }));
+    doc.rows.push(Row {
+        line: Line::styled(format!("{indent}╰"), Style::new().fg(t.muted)),
+        skip: DRAWN,
+        ..Default::default()
+    });
+    doc.rows[top..].iter_mut().for_each(|r| {
+        r.card = Some(Card {
+            fill: Fill::Body,
+            edge: None,
+        })
+    });
     doc.codes.push(code.trim_end_matches('\n').to_string());
 }
 
@@ -195,18 +282,34 @@ fn table_rows(doc: &mut Doc, rows: &[Vec<String>], width: usize, t: &Theme) {
     if columns == 0 {
         return;
     }
-    let mut widths: Vec<usize> = (0..columns).map(|c| rows.iter().filter_map(|r| r.get(c)).map(|s| s.width()).max().unwrap_or(0).max(3)).collect();
+    let mut widths: Vec<usize> = (0..columns)
+        .map(|c| {
+            rows.iter()
+                .filter_map(|r| r.get(c))
+                .map(|s| s.width())
+                .max()
+                .unwrap_or(0)
+                .max(3)
+        })
+        .collect();
     let room = width.saturating_sub(3 * (columns - 1)).max(columns * 4);
     while widths.iter().sum::<usize>() > room {
         let widest = (0..columns).max_by_key(|c| widths[*c]).unwrap_or(0);
         widths[widest] -= 1;
     }
     for (i, row) in rows.iter().enumerate() {
-        let style = if i == 0 { Style::new().fg(t.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(t.text) };
+        let style = if i == 0 {
+            Style::new().fg(t.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(t.text)
+        };
         let cells: Vec<Vec<String>> = (0..columns)
             .map(|c| {
                 let text = row.get(c).cloned().unwrap_or_default();
-                wrap(&[Span::raw(text)], widths[c], "", "", style, 0).iter().map(|r| r.line.to_string().trim_end().to_string()).collect()
+                wrap(&[Span::raw(text)], widths[c], "", "", style, 0)
+                    .iter()
+                    .map(|r| r.line.to_string().trim_end().to_string())
+                    .collect()
             })
             .collect();
         for line in 0..cells.iter().map(Vec::len).max().unwrap_or(1) {
@@ -223,7 +326,8 @@ fn table_rows(doc: &mut Doc, rows: &[Vec<String>], width: usize, t: &Theme) {
         }
         if i == 0 {
             let rule: Vec<String> = widths.iter().map(|w| "─".repeat(*w)).collect();
-            doc.rows.push(Line::styled(rule.join("─┼─"), Style::new().fg(t.muted)).into());
+            doc.rows
+                .push(Line::styled(rule.join("─┼─"), Style::new().fg(t.muted)).into());
         }
     }
 }
@@ -247,8 +351,17 @@ fn mend(text: &str) -> String {
             out.push_str(&rest[..at]);
             let escaped = run > 1 || rest[..at].ends_with('\\');
             // The first backtick without a backslash ends the code.
-            let end = (!escaped).then(|| body.match_indices('`').map(|m| m.0).find(|i| !body[..*i].ends_with('\\'))).flatten();
-            let inside = end.map(|e| &body[..e]).filter(|b| { let n = b.matches("\\`").count(); n > 0 && n % 2 == 0 });
+            let end = (!escaped)
+                .then(|| {
+                    body.match_indices('`')
+                        .map(|m| m.0)
+                        .find(|i| !body[..*i].ends_with('\\'))
+                })
+                .flatten();
+            let inside = end.map(|e| &body[..e]).filter(|b| {
+                let n = b.matches("\\`").count();
+                n > 0 && n % 2 == 0
+            });
             if let (Some(code), Some(end)) = (inside, end) {
                 out.push_str(&format!("`` {} ``", code.replace("\\`", "`")));
                 rest = &body[end + 1..];
@@ -256,7 +369,11 @@ fn mend(text: &str) -> String {
             }
             // Ordinary code: step over all of it, so its end is not taken for a beginning.
             let mark = "`".repeat(run);
-            let next = if rest[..at].ends_with('\\') { 0 } else { body.find(&mark).map_or(0, |e| e + run) };
+            let next = if rest[..at].ends_with('\\') {
+                0
+            } else {
+                body.find(&mark).map_or(0, |e| e + run)
+            };
             out.push_str(&rest[at..at + run + next]);
             rest = &body[next..];
         }
@@ -296,10 +413,35 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
         let bar = "▎ ".repeat(quotes);
         let pad = "  ".repeat(depth.saturating_sub(1));
         let bullet = marker.take();
-        let first = format!("{bar}{pad}{}", bullet.clone().unwrap_or_else(|| if depth > 0 { "  ".into() } else { String::new() }));
-        let rest = format!("{bar}{pad}{}", if depth > 0 { " ".repeat(bullet.map_or(2, |b| b.width())) } else { String::new() });
-        let link_idx = if in_link > 0 { *row_link } else { row_link.take() };
-        let mut rows = wrap(spans, width, &first, &rest, Style::new().fg(bar_color), bar.width());
+        let first = format!(
+            "{bar}{pad}{}",
+            bullet.clone().unwrap_or_else(|| if depth > 0 {
+                "  ".into()
+            } else {
+                String::new()
+            })
+        );
+        let rest = format!(
+            "{bar}{pad}{}",
+            if depth > 0 {
+                " ".repeat(bullet.map_or(2, |b| b.width()))
+            } else {
+                String::new()
+            }
+        );
+        let link_idx = if in_link > 0 {
+            *row_link
+        } else {
+            row_link.take()
+        };
+        let mut rows = wrap(
+            spans,
+            width,
+            &first,
+            &rest,
+            Style::new().fg(bar_color),
+            bar.width(),
+        );
         if link_idx.is_some() {
             rows.iter_mut().for_each(|r| r.link = link_idx);
         }
@@ -313,9 +455,20 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
     };
 
     let text = mend(text);
-    for event in Parser::new_ext(&text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_GFM) {
+    for event in Parser::new_ext(
+        &text,
+        Options::ENABLE_TABLES
+            | Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_GFM,
+    ) {
         let top = *style.last().unwrap_or(&base);
-        let bar_color = alerts.iter().rev().flatten().next().map_or(t.muted, |a| a.0);
+        let bar_color = alerts
+            .iter()
+            .rev()
+            .flatten()
+            .next()
+            .map_or(t.muted, |a| a.0);
         let fctx = (quotes, lists.len(), bar_color, in_link);
         match event {
             Event::Start(tag) => match tag {
@@ -328,13 +481,17 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
                 Tag::Heading { level, .. } => {
                     alert_head = false;
                     gap(&mut doc);
-                    let extra = if level <= HeadingLevel::H2 { Modifier::BOLD | Modifier::UNDERLINED } else { Modifier::BOLD };
+                    let extra = if level <= HeadingLevel::H2 {
+                        Modifier::BOLD | Modifier::UNDERLINED
+                    } else {
+                        Modifier::BOLD
+                    };
                     style.push(top.fg(t.accent).add_modifier(extra));
                 }
                 Tag::BlockQuote(kind) => {
                     let alert = kind.map(|k| match k {
                         BlockQuoteKind::Note => (t.tool, "Note"),
-                        BlockQuoteKind::Tip => (t.code[1], "Tip"),
+                        BlockQuoteKind::Tip => (t.success(), "Tip"),
                         BlockQuoteKind::Important => (t.accent, "Important"),
                         BlockQuoteKind::Warning => (t.warning, "Warning"),
                         BlockQuoteKind::Caution => (t.error, "Caution"),
@@ -346,7 +503,10 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
                         doc.rows.push(Row {
                             line: Line::from(vec![
                                 Span::styled(bar, Style::new().fg(color)),
-                                Span::styled(title, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+                                Span::styled(
+                                    title,
+                                    Style::new().fg(color).add_modifier(Modifier::BOLD),
+                                ),
                             ]),
                             skip,
                             ..Default::default()
@@ -357,12 +517,30 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
                     quotes += 1;
                 }
                 Tag::CodeBlock(kind) => {
-                    flush(&mut doc, &mut spans, &mut marker, width, fctx, &mut row_link);
-                    let lang = if let CodeBlockKind::Fenced(l) = kind { l.split([' ', ',']).next().unwrap_or("").to_string() } else { String::new() };
+                    flush(
+                        &mut doc,
+                        &mut spans,
+                        &mut marker,
+                        width,
+                        fctx,
+                        &mut row_link,
+                    );
+                    let lang = if let CodeBlockKind::Fenced(l) = kind {
+                        l.split([' ', ',']).next().unwrap_or("").to_string()
+                    } else {
+                        String::new()
+                    };
                     code = Some((lang, String::new()));
                 }
                 Tag::List(start) => {
-                    flush(&mut doc, &mut spans, &mut marker, width, fctx, &mut row_link);
+                    flush(
+                        &mut doc,
+                        &mut spans,
+                        &mut marker,
+                        width,
+                        fctx,
+                        &mut row_link,
+                    );
                     if lists.is_empty() {
                         gap(&mut doc);
                     }
@@ -405,21 +583,50 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
             },
             Event::End(tag) => match tag {
                 TagEnd::Paragraph | TagEnd::Item => {
-                    flush(&mut doc, &mut spans, &mut marker, width, fctx, &mut row_link);
+                    flush(
+                        &mut doc,
+                        &mut spans,
+                        &mut marker,
+                        width,
+                        fctx,
+                        &mut row_link,
+                    );
                 }
                 TagEnd::Heading(_) => {
-                    flush(&mut doc, &mut spans, &mut marker, width, fctx, &mut row_link);
+                    flush(
+                        &mut doc,
+                        &mut spans,
+                        &mut marker,
+                        width,
+                        fctx,
+                        &mut row_link,
+                    );
                     style.pop();
                 }
                 TagEnd::BlockQuote(_) => {
-                    flush(&mut doc, &mut spans, &mut marker, width, fctx, &mut row_link);
+                    flush(
+                        &mut doc,
+                        &mut spans,
+                        &mut marker,
+                        width,
+                        fctx,
+                        &mut row_link,
+                    );
                     alert_head = false;
                     alerts.pop();
                     quotes = quotes.saturating_sub(1);
                 }
                 TagEnd::CodeBlock => {
                     if let Some((lang, body)) = code.take() {
-                        code_rows(&mut doc, &lang, &body, width, t, &"  ".repeat(lists.len()), highlight);
+                        code_rows(
+                            &mut doc,
+                            &lang,
+                            &body,
+                            width,
+                            t,
+                            &"  ".repeat(lists.len()),
+                            highlight,
+                        );
                     }
                 }
                 TagEnd::List(_) => {
@@ -453,19 +660,36 @@ pub fn render(text: &str, width: usize, t: &Theme, highlight: bool) -> Doc {
                 None => spans.push(Span::styled(s.to_string(), top)),
             },
             Event::Code(s) => spans.push(Span::styled(s.to_string(), top.fg(t.code[1]))),
-            Event::Html(s) | Event::InlineHtml(s) => spans.push(Span::styled(s.to_string(), Style::new().fg(t.muted))),
+            Event::Html(s) | Event::InlineHtml(s) => {
+                spans.push(Span::styled(s.to_string(), Style::new().fg(t.muted)))
+            }
             Event::SoftBreak => spans.push(Span::styled(" ", top)),
             Event::HardBreak => spans.push(Span::raw("\n")),
             Event::Rule => {
                 gap(&mut doc);
-                doc.rows.push(Line::styled("─".repeat(width.min(40)), Style::new().fg(t.muted)).into());
+                doc.rows
+                    .push(Line::styled("─".repeat(width.min(40)), Style::new().fg(t.muted)).into());
             }
-            Event::TaskListMarker(done) => marker = Some(if done { "☑ ".into() } else { "☐ ".into() }),
+            Event::TaskListMarker(done) => {
+                marker = Some(if done { "☑ ".into() } else { "☐ ".into() })
+            }
             _ => {}
         }
     }
-    let bar_color = alerts.iter().rev().flatten().next().map_or(t.muted, |a| a.0);
-    flush(&mut doc, &mut spans, &mut marker, width, (quotes, lists.len(), bar_color, in_link), &mut row_link);
+    let bar_color = alerts
+        .iter()
+        .rev()
+        .flatten()
+        .next()
+        .map_or(t.muted, |a| a.0);
+    flush(
+        &mut doc,
+        &mut spans,
+        &mut marker,
+        width,
+        (quotes, lists.len(), bar_color, in_link),
+        &mut row_link,
+    );
     doc
 }
 
@@ -480,8 +704,17 @@ mod tests {
 
     #[test]
     fn escaped_backticks_stay_inside_code() {
-        assert_eq!(mend(r"a `new Error(\`HTTP ${s}\`)` and `b`"), "a `` new Error(`HTTP ${s}`) `` and `b`");
-        for same in ["`a` and `b`", r"a lone `\` and `x`", r"\`not code\`", "``x \\`y\\` z``", "```\n`\\`a\\``\n```\n"] {
+        assert_eq!(
+            mend(r"a `new Error(\`HTTP ${s}\`)` and `b`"),
+            "a `` new Error(`HTTP ${s}`) `` and `b`"
+        );
+        for same in [
+            "`a` and `b`",
+            r"a lone `\` and `x`",
+            r"\`not code\`",
+            "``x \\`y\\` z``",
+            "```\n`\\`a\\``\n```\n",
+        ] {
             assert_eq!(mend(same), same);
         }
         let doc = render(r"say `a \`b\` c` now", 80, &theme(), false);
@@ -494,20 +727,44 @@ mod tests {
         for width in [20, 40, 100] {
             let doc = render(text, width, &theme(), true);
             for row in &doc.rows {
-                assert!(row.line.width() <= width.max(24), "{width}: {:?}", row.line.to_string());
+                assert!(
+                    row.line.width() <= width.max(24),
+                    "{width}: {:?}",
+                    row.line.to_string()
+                );
             }
-            let all: String = doc.rows.iter().map(|r| r.line.to_string()).collect::<String>().replace(['│', ' '], "");
-            for want in ["averyveryverylongwordthatcannotfit", "1.one", "2.two", "•nested", "println!(\"hello,", "quoted"] {
+            let all: String = doc
+                .rows
+                .iter()
+                .map(|r| r.line.to_string())
+                .collect::<String>()
+                .replace(['│', ' '], "");
+            for want in [
+                "averyveryverylongwordthatcannotfit",
+                "1.one",
+                "2.two",
+                "•nested",
+                "println!(\"hello,",
+                "quoted",
+            ] {
                 assert!(all.contains(want), "{width}: {want} missing in {all}");
             }
-            assert_eq!(doc.codes, ["fn main() { println!(\"hello, a rather long line of code\"); }"]);
+            assert_eq!(
+                doc.codes,
+                ["fn main() { println!(\"hello, a rather long line of code\"); }"]
+            );
             assert_eq!(doc.rows.iter().filter(|r| r.code == Some(0)).count(), 1);
         }
     }
 
     #[test]
     fn gfm_alerts_and_links_are_rendered() {
-        let doc = render("> [!WARNING]\n> watch out\n\nSee [docs](https://example.com/a).", 80, &theme(), false);
+        let doc = render(
+            "> [!WARNING]\n> watch out\n\nSee [docs](https://example.com/a).",
+            80,
+            &theme(),
+            false,
+        );
         assert_eq!(doc.rows[0].line.to_string(), "▎ Warning");
         assert!(doc.rows[1].line.to_string().contains("watch out"));
         assert_eq!(doc.links, ["https://example.com/a"]);

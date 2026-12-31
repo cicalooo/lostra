@@ -17,7 +17,10 @@ impl Paths {
     pub fn from_env() -> Result<Self> {
         let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
         let dir = |var: &str, fallback: &str| {
-            std::env::var_os(var).filter(|v| !v.is_empty()).map_or_else(|| home.join(fallback), PathBuf::from).join("lostra")
+            std::env::var_os(var)
+                .filter(|v| !v.is_empty())
+                .map_or_else(|| home.join(fallback), PathBuf::from)
+                .join("lostra")
         };
         // No fallback to /tmp: the runtime dir holds sockets and keys, and must be a private tmpfs.
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
@@ -47,7 +50,11 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     name.push(path.file_name().context("path has no file name")?);
     name.push(format!(".tmp.{}", crate::store::new_id()));
     let tmp = path.with_file_name(name);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
     let res = (|| -> Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -62,7 +69,8 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn expand(path: &str) -> PathBuf {
     match path.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest.trim_start_matches('/'))
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                .join(rest.trim_start_matches('/'))
         }
         _ => PathBuf::from(path),
     }
@@ -288,6 +296,8 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_tokens: Option<u32>,
     pub ctx: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -360,13 +370,154 @@ impl Verbosity {
     }
 }
 
-/// Who answers: a saved character in personalities/NAME.toml.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Who answers: a saved personality or imported Character Card (V1/V2/V3) in personalities/NAME.toml.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Personality {
     #[serde(default)]
     pub verbosity: Verbosity,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub personality: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scenario: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub first_mes: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mes_example: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub system_prompt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub post_history_instructions: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternate_greetings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub creator: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub creator_notes: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub character_version: String,
+}
+
+impl Personality {
+    pub fn display_name<'a>(&'a self, slug: &'a str) -> &'a str {
+        if self.name.trim().is_empty() {
+            slug
+        } else {
+            self.name.trim()
+        }
+    }
+
+    pub fn is_card(&self) -> bool {
+        !self.description.trim().is_empty()
+            || !self.personality.trim().is_empty()
+            || !self.scenario.trim().is_empty()
+            || !self.mes_example.trim().is_empty()
+            || !self.first_mes.trim().is_empty()
+            || !self.system_prompt.trim().is_empty()
+            || !self.post_history_instructions.trim().is_empty()
+    }
+
+    pub fn get_field(&self, field: &str) -> &str {
+        match field {
+            "prompt" => &self.prompt,
+            "name" => &self.name,
+            "description" => &self.description,
+            "personality" => &self.personality,
+            "scenario" => &self.scenario,
+            "first_mes" => &self.first_mes,
+            "mes_example" => &self.mes_example,
+            "system_prompt" => &self.system_prompt,
+            "post_history_instructions" => &self.post_history_instructions,
+            "creator" => &self.creator,
+            "creator_notes" => &self.creator_notes,
+            "character_version" => &self.character_version,
+            _ => "",
+        }
+    }
+
+    pub fn set_field(&mut self, field: &str, value: String) {
+        let slot = match field {
+            "prompt" => &mut self.prompt,
+            "name" => &mut self.name,
+            "description" => &mut self.description,
+            "personality" => &mut self.personality,
+            "scenario" => &mut self.scenario,
+            "first_mes" => &mut self.first_mes,
+            "mes_example" => &mut self.mes_example,
+            "system_prompt" => &mut self.system_prompt,
+            "post_history_instructions" => &mut self.post_history_instructions,
+            "creator" => &mut self.creator,
+            "creator_notes" => &mut self.creator_notes,
+            "character_version" => &mut self.character_version,
+            _ => return,
+        };
+        *slot = value;
+    }
+
+    /// Replace common Character Card macros (`{{char}}`, `{{user}}`, `<CHAR>`, `<USER>`).
+    fn expand_macros(&self, slug: &str, text: &str) -> String {
+        let char_name = self.display_name(slug);
+        text.replace("{{char}}", char_name)
+            .replace("{{CHAR}}", char_name)
+            .replace("<CHAR>", char_name)
+            .replace("{{user}}", "the user")
+            .replace("{{USER}}", "the user")
+            .replace("<USER>", "the user")
+    }
+
+    /// Render this personality (or Character Card) into system-prompt text.
+    pub fn render_prompt(&self, slug: &str) -> String {
+        if !self.is_card() {
+            return self.expand_macros(slug, self.prompt.trim());
+        }
+        let mut sections: Vec<String> = Vec::new();
+        if !self.name.trim().is_empty() {
+            sections.push(format!("Character: {}", self.name.trim()));
+        }
+        for (label, text) in [
+            ("Description", &self.description),
+            ("Personality", &self.personality),
+            ("Scenario", &self.scenario),
+            ("Instructions", &self.prompt),
+            ("System prompt", &self.system_prompt),
+            ("Example dialogue", &self.mes_example),
+            ("Additional instructions", &self.post_history_instructions),
+        ] {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                sections.push(format!("## {label}\n{}", self.expand_macros(slug, trimmed)));
+            }
+        }
+        sections.join("\n\n")
+    }
+
+    /// Concise single-line summary for lists and pickers.
+    pub fn summary(&self, slug: &str) -> String {
+        let first = [
+            &self.personality,
+            &self.description,
+            &self.prompt,
+            &self.system_prompt,
+        ]
+        .into_iter()
+        .find_map(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or("");
+        let kind = if self.is_card() { "card · " } else { "" };
+        if first.is_empty() {
+            format!("{kind}{} verbosity", self.verbosity.name())
+        } else {
+            let expanded = self.expand_macros(slug, first);
+            format!("{kind}{} verbosity: {expanded}", self.verbosity.name())
+        }
+    }
 }
 
 fn merge(base: &mut Table, over: Table) {
@@ -382,7 +533,9 @@ fn merge(base: &mut Table, over: Table) {
 
 fn read_table(path: &Path) -> Result<Table> {
     match std::fs::read_to_string(path) {
-        Ok(text) => text.parse().with_context(|| format!("parse {}", path.display())),
+        Ok(text) => text
+            .parse()
+            .with_context(|| format!("parse {}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Table::new()),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
@@ -393,7 +546,9 @@ impl Config {
         let file = paths.config.join("config.toml");
         let mut table: Table = DEFAULT_CONFIG.parse()?;
         merge(&mut table, read_table(&file)?);
-        let cfg: Config = table.try_into().with_context(|| format!("invalid setting in {}", file.display()))?;
+        let cfg: Config = table
+            .try_into()
+            .with_context(|| format!("invalid setting in {}", file.display()))?;
         let [a, b, c] = cfg.session.compact_at;
         if !(0.0 < a && a <= b && b <= c && c < 1.0) {
             bail!("session.compact_at must be three rising fractions below 1");
@@ -402,7 +557,9 @@ impl Config {
             bail!("ui.send_key must be \"enter\" or \"alt+enter\"");
         }
         if !["off", "canvas", "panels", "full", "custom"].contains(&cfg.ui.transparency.as_str()) {
-            bail!("ui.transparency must be \"off\", \"canvas\", \"panels\", \"full\" or \"custom\"");
+            bail!(
+                "ui.transparency must be \"off\", \"canvas\", \"panels\", \"full\" or \"custom\""
+            );
         }
         for s in &cfg.ui.transparent_surfaces {
             if !["canvas", "sidebar", "status", "cards", "popups"].contains(&s.as_str()) {
@@ -415,7 +572,11 @@ impl Config {
         if !["hot-cold", "full"].contains(&cfg.rea.catalog.as_str()) {
             bail!("rea.catalog must be \"hot-cold\" or \"full\"");
         }
-        if !["all", "native", "web", "android", "dotnet", "firmware", "files", "evidence", "custom"].contains(&cfg.rea.pack.as_str()) {
+        if ![
+            "all", "native", "web", "android", "dotnet", "firmware", "files", "evidence", "custom",
+        ]
+        .contains(&cfg.rea.pack.as_str())
+        {
             bail!("unknown rea.pack {:?}", cfg.rea.pack);
         }
         if !(1..=3600).contains(&cfg.rea.timeout_seconds) {
@@ -425,7 +586,11 @@ impl Config {
             bail!("rea.startup_timeout_seconds must be between 1 and 600");
         }
         if cfg.security.unlock.is_empty()
-            || !cfg.security.unlock.iter().all(|u| matches!(u.as_str(), "keyring" | "passphrase"))
+            || !cfg
+                .security
+                .unlock
+                .iter()
+                .all(|u| matches!(u.as_str(), "keyring" | "passphrase"))
         {
             bail!("security.unlock must contain \"keyring\" and/or \"passphrase\"");
         }
@@ -440,8 +605,14 @@ impl Config {
     /// Set or remove (`None`) several dotted keys in one write.
     pub fn edit(paths: &Paths, file: &str, changes: &[(&[&str], Option<Value>)]) -> Result<()> {
         let path = paths.config.join(file);
-        let text = if path.exists() { std::fs::read_to_string(&path)? } else { String::new() };
-        let mut root: toml_edit::DocumentMut = text.parse().with_context(|| format!("parse {}", path.display()))?;
+        let text = if path.exists() {
+            std::fs::read_to_string(&path)?
+        } else {
+            String::new()
+        };
+        let mut root: toml_edit::DocumentMut = text
+            .parse()
+            .with_context(|| format!("parse {}", path.display()))?;
         for (dotted, value) in changes {
             let (last, parents) = dotted.split_last().context("empty key")?;
             let mut table = root.as_table_mut() as &mut dyn toml_edit::TableLike;
@@ -479,7 +650,11 @@ impl Config {
 
     fn names_in(paths: &Paths, folder: &str) -> Vec<String> {
         let mut names = Vec::new();
-        for entry in std::fs::read_dir(paths.config.join(folder)).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(paths.config.join(folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             let path = entry.path();
             if path.is_file()
                 && path.extension().is_some_and(|e| e == "toml")
@@ -499,7 +674,10 @@ impl Config {
         if !preferred.is_empty() && Self::profile_table(paths, preferred).is_ok() {
             return preferred.to_string();
         }
-        Self::profile_names(paths).into_iter().next().unwrap_or_default()
+        Self::profile_names(paths)
+            .into_iter()
+            .next()
+            .unwrap_or_default()
     }
 
     /// Where a new profile for an engine starts. Dense-safe defaults; attaching a model fills the rest.
@@ -516,7 +694,12 @@ impl Config {
         };
         let sampling = "[sampling.thinking]\ntemperature = 1.0\ntop_p = 0.95\ntop_k = 20\n\
                         [sampling.direct]\ntemperature = 0.7\ntop_p = 0.8\ntop_k = 20\npresence_penalty = 1.5\n";
-        format!("engine = {:?}\nmodel = \"\"\nreasoning_effort = \"high\"\n{special}{sampling}", engine.name()).parse().expect("valid template")
+        format!(
+            "engine = {:?}\nmodel = \"\"\nreasoning_effort = \"high\"\n{special}{sampling}",
+            engine.name()
+        )
+        .parse()
+        .expect("valid template")
     }
 
     /// A profile's settings before they are checked.
@@ -528,7 +711,9 @@ impl Config {
         if table.is_empty() {
             let known = Self::profile_names(paths);
             if known.is_empty() {
-                bail!("no model profiles yet; open /profiles (Ctrl+P) to add one from a model file");
+                bail!(
+                    "no model profiles yet; open /profiles (Ctrl+P) to add one from a model file"
+                );
             }
             bail!("no profile named {name:?}; known: {}", known.join(", "));
         }
@@ -537,7 +722,9 @@ impl Config {
 
     pub fn profile(paths: &Paths, name: &str) -> Result<Profile> {
         let table = Self::profile_table(paths, name)?;
-        let p: Profile = table.try_into().with_context(|| format!("invalid profile {name}"))?;
+        let p: Profile = table
+            .try_into()
+            .with_context(|| format!("invalid profile {name}"))?;
         if p.ctx < 512 {
             bail!("profile {name}: ctx must be at least 512");
         }
@@ -552,11 +739,18 @@ impl Config {
         Ok(p)
     }
 
-    pub const RESERVED_PERSONALITY: &'static [&'static str] = &["new", "edit", "default", "off", "import", "export", "delete"];
+    pub const RESERVED_PERSONALITY: &'static [&'static str] = &[
+        "new", "edit", "default", "off", "import", "export", "delete",
+    ];
 
     /// Where a personality is saved, below the config folder. The words /personality uses itself cannot be names.
     pub fn personality_file(name: &str) -> Result<String> {
-        if name.is_empty() || name.starts_with('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)) {
+        if name.is_empty()
+            || name.starts_with('.')
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+        {
             bail!("use letters, digits, dots and dashes for the personality name");
         }
         if Self::RESERVED_PERSONALITY.contains(&name) {
@@ -570,7 +764,15 @@ impl Config {
         if table.is_empty() {
             bail!("no personality named {name:?}; choose another with /personality");
         }
-        table.try_into().with_context(|| format!("invalid personality {name}"))
+        table
+            .try_into()
+            .with_context(|| format!("invalid personality {name}"))
+    }
+
+    pub fn save_personality(paths: &Paths, name: &str, p: &Personality) -> Result<()> {
+        let path = paths.config.join(Self::personality_file(name)?);
+        private_dir(path.parent().context("no parent")?)?;
+        write_private(&path, toml::to_string_pretty(p)?.as_bytes())
     }
 
     pub fn find_model(&self, file: &str) -> Result<PathBuf> {
@@ -586,11 +788,20 @@ impl Config {
             .iter()
             .map(|d| expand(d).join(file))
             .find(|p| p.exists())
-            .with_context(|| format!("{file} is not in {}; run `lostra setup`", self.models.dirs.join(", ")))
+            .with_context(|| {
+                format!(
+                    "{file} is not in {}; run `lostra setup`",
+                    self.models.dirs.join(", ")
+                )
+            })
     }
 
     pub fn permission(&self, tool: &str) -> Permission {
-        self.tools.permissions.get(tool).copied().unwrap_or(Permission::Ask)
+        self.tools
+            .permissions
+            .get(tool)
+            .copied()
+            .unwrap_or(Permission::Ask)
     }
 
     pub fn prompt_presets(paths: &Paths) -> Vec<(String, PathBuf)> {
@@ -613,27 +824,41 @@ impl Config {
     }
 
     pub fn read_preset(paths: &Paths, name: &str) -> Result<String> {
-        if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) || name.contains("..") {
+        if name.is_empty()
+            || name.starts_with('.')
+            || name.contains(['/', '\\'])
+            || name.contains("..")
+        {
             bail!("bad template name {name:?}");
         }
         let dir = paths.config.join("prompts");
         for ext in ["md", "txt"] {
             let p = dir.join(format!("{name}.{ext}"));
             if p.is_file() {
-                return std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()));
+                return std::fs::read_to_string(&p)
+                    .with_context(|| format!("read {}", p.display()));
             }
         }
         bail!("no template named {name:?}")
     }
 
     pub fn save_preset(paths: &Paths, name: &str, text: &str) -> Result<PathBuf> {
-        if name.is_empty() || name.starts_with('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)) {
+        if name.is_empty()
+            || name.starts_with('.')
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+        {
             bail!("use letters, digits, dots and dashes for the template name");
         }
         let dir = paths.config.join("prompts");
         private_dir(&dir)?;
         let path = dir.join(format!("{name}.md"));
-        let body = if text.is_empty() || text.ends_with('\n') { text.to_string() } else { format!("{text}\n") };
+        let body = if text.is_empty() || text.ends_with('\n') {
+            text.to_string()
+        } else {
+            format!("{text}\n")
+        };
         write_private(&path, body.as_bytes())?;
         Ok(path)
     }
@@ -641,7 +866,11 @@ impl Config {
 
 #[cfg(test)]
 pub fn test_paths(dir: &Path) -> Paths {
-    Paths { config: dir.join("c"), data: dir.join("d"), runtime: dir.join("r") }
+    Paths {
+        config: dir.join("c"),
+        data: dir.join("d"),
+        runtime: dir.join("r"),
+    }
 }
 
 #[cfg(test)]
@@ -653,20 +882,66 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = test_paths(dir.path());
         assert_eq!(Config::load(&p).unwrap().tools.max_rounds, 25);
-        Config::set(&p, "config.toml", &["tools", "max_rounds"], Value::Integer(3)).unwrap();
-        Config::set(&p, "config.toml", &["tools", "permissions", "shell"], Value::String("deny".into())).unwrap();
-        std::fs::write(p.config.join("config.toml"), format!("# mine\n{}", std::fs::read_to_string(p.config.join("config.toml")).unwrap())).unwrap();
-        Config::set(&p, "config.toml", &["ui", "theme"], Value::String("ember".into())).unwrap();
-        assert!(std::fs::read_to_string(p.config.join("config.toml")).unwrap().starts_with("# mine\n"), "comments survive");
+        Config::set(
+            &p,
+            "config.toml",
+            &["tools", "max_rounds"],
+            Value::Integer(3),
+        )
+        .unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["tools", "permissions", "shell"],
+            Value::String("deny".into()),
+        )
+        .unwrap();
+        std::fs::write(
+            p.config.join("config.toml"),
+            format!(
+                "# mine\n{}",
+                std::fs::read_to_string(p.config.join("config.toml")).unwrap()
+            ),
+        )
+        .unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["ui", "theme"],
+            Value::String("ember".into()),
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(p.config.join("config.toml"))
+                .unwrap()
+                .starts_with("# mine\n"),
+            "comments survive"
+        );
         let mut tpl = Config::template(EngineKind::Ninfer);
         tpl.insert("model".into(), Value::String("test.ninfer".into()));
-        let measured = Value::try_from(Measured { prompt_tokens: 9, prefill_tps: 1.0, decode_tps: 2.5, vram_peak_mib: 3 }).unwrap();
+        let measured = Value::try_from(Measured {
+            prompt_tokens: 9,
+            prefill_tps: 1.0,
+            decode_tps: 2.5,
+            vram_peak_mib: 3,
+        })
+        .unwrap();
         std::fs::create_dir_all(p.config.join("profiles")).unwrap();
         std::fs::write(p.config.join("profiles/test-model.toml"), tpl.to_string()).unwrap();
         Config::set(&p, "profiles/test-model.toml", &["measured"], measured).unwrap();
-        assert_eq!(Config::profile(&p, "test-model").unwrap().measured.unwrap().decode_tps, 2.5);
+        assert_eq!(
+            Config::profile(&p, "test-model")
+                .unwrap()
+                .measured
+                .unwrap()
+                .decode_tps,
+            2.5
+        );
         let c = Config::load(&p).unwrap();
-        assert_eq!((c.tools.max_rounds, c.permission("shell")), (3, Permission::Deny));
+        assert_eq!(
+            (c.tools.max_rounds, c.permission("shell")),
+            (3, Permission::Deny)
+        );
         assert_eq!(c.permission("web_search"), Permission::Allow);
         assert_eq!(c.permission("never_heard_of_it"), Permission::Ask);
         std::fs::write(p.config.join("config.toml"), "[tools]\nmax_round = 3\n").unwrap();
@@ -680,19 +955,39 @@ mod tests {
         assert!(Config::profile_names(&p).is_empty());
         assert_eq!(Config::resolve_profile(&p, ""), "");
         std::fs::create_dir_all(p.config.join("profiles")).unwrap();
-        std::fs::write(p.config.join("profiles/test-model.toml"), Config::template(EngineKind::Ninfer).to_string()).unwrap();
+        std::fs::write(
+            p.config.join("profiles/test-model.toml"),
+            Config::template(EngineKind::Ninfer).to_string(),
+        )
+        .unwrap();
         assert_eq!(Config::profile_names(&p), ["test-model"]);
         assert_eq!(Config::resolve_profile(&p, ""), "test-model");
         assert_eq!(Config::resolve_profile(&p, "missing"), "test-model");
-        Config::set(&p, "profiles/test-model.toml", &["ctx"], Value::Integer(131_072)).unwrap();
-        Config::set(&p, "profiles/test-model.toml", &["spec"], Value::String("mtp".into())).unwrap();
+        Config::set(
+            &p,
+            "profiles/test-model.toml",
+            &["ctx"],
+            Value::Integer(131_072),
+        )
+        .unwrap();
+        Config::set(
+            &p,
+            "profiles/test-model.toml",
+            &["spec"],
+            Value::String("mtp".into()),
+        )
+        .unwrap();
         let prof = Config::profile(&p, "test-model").unwrap();
         assert_eq!((prof.ctx, prof.spec.as_deref()), (131_072, Some("mtp")));
         Config::edit(&p, "profiles/test-model.toml", &[(&["spec"], None)]).unwrap();
         assert_eq!(Config::profile(&p, "test-model").unwrap().spec, None);
         for kind in EngineKind::ALL {
             let name = format!("new-{}", kind.name());
-            std::fs::write(p.config.join(format!("profiles/{name}.toml")), Config::template(kind).to_string()).unwrap();
+            std::fs::write(
+                p.config.join(format!("profiles/{name}.toml")),
+                Config::template(kind).to_string(),
+            )
+            .unwrap();
             assert_eq!(Config::profile(&p, &name).unwrap().engine, kind);
         }
         assert!(Config::load(&p).unwrap().find_model("").is_err());
@@ -718,7 +1013,10 @@ mod tests {
         write_private(&target2, b"safe").unwrap();
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
         assert_eq!(std::fs::read_to_string(&target2).unwrap(), "safe");
-        assert_eq!(std::fs::metadata(&target2).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&target2).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
@@ -729,8 +1027,14 @@ mod tests {
             &p,
             "config.toml",
             &[
-                (&["ui", "transparency"], Some(Value::String("custom".into()))),
-                (&["ui", "transparent_surfaces"], Some(Value::Array(vec!["canvas".into(), "sidebar".into()]))),
+                (
+                    &["ui", "transparency"],
+                    Some(Value::String("custom".into())),
+                ),
+                (
+                    &["ui", "transparent_surfaces"],
+                    Some(Value::Array(vec!["canvas".into(), "sidebar".into()])),
+                ),
                 (&["ui", "surface_opacity"], Some(Value::Float(0.65))),
             ],
         )
@@ -740,15 +1044,51 @@ mod tests {
         assert_eq!(cfg.ui.transparent_surfaces, ["canvas", "sidebar"]);
         assert_eq!(cfg.ui.surface_opacity, 0.65);
 
-        Config::set(&p, "config.toml", &["ui", "transparency"], Value::String("glass".into())).unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["ui", "transparency"],
+            Value::String("glass".into()),
+        )
+        .unwrap();
         assert!(Config::load(&p).is_err());
-        Config::set(&p, "config.toml", &["ui", "transparency"], Value::String("custom".into())).unwrap();
-        Config::set(&p, "config.toml", &["ui", "transparent_surfaces"], Value::Array(vec!["bogus".into()])).unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["ui", "transparency"],
+            Value::String("custom".into()),
+        )
+        .unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["ui", "transparent_surfaces"],
+            Value::Array(vec!["bogus".into()]),
+        )
+        .unwrap();
         assert!(Config::load(&p).is_err());
-        Config::set(&p, "config.toml", &["ui", "transparent_surfaces"], Value::Array(vec!["canvas".into()])).unwrap();
-        Config::set(&p, "config.toml", &["ui", "surface_opacity"], Value::Float(1.5)).unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["ui", "transparent_surfaces"],
+            Value::Array(vec!["canvas".into()]),
+        )
+        .unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["ui", "surface_opacity"],
+            Value::Float(1.5),
+        )
+        .unwrap();
         assert!(Config::load(&p).is_err());
-        Config::set(&p, "config.toml", &["ui", "surface_opacity"], Value::Float(-0.1)).unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["ui", "surface_opacity"],
+            Value::Float(-0.1),
+        )
+        .unwrap();
         assert!(Config::load(&p).is_err());
     }
 
@@ -761,7 +1101,10 @@ mod tests {
         assert!(saved.ends_with("prompts/reviewer.md"));
         assert_eq!(Config::read_preset(&p, "reviewer").unwrap(), "Be terse.\n");
         std::fs::write(p.config.join("prompts/alpha.txt"), "Alpha").unwrap();
-        let names: Vec<String> = Config::prompt_presets(&p).into_iter().map(|(n, _)| n).collect();
+        let names: Vec<String> = Config::prompt_presets(&p)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
         assert_eq!(names, ["alpha", "reviewer"]);
         assert_eq!(Config::read_preset(&p, "alpha").unwrap(), "Alpha");
         for bad in ["", "../x", "a/b", ".hidden", "a\\b"] {
@@ -778,9 +1121,23 @@ mod tests {
         let file = Config::personality_file("pirate").unwrap();
         let text = "Salty \"captain\".\nCalls you matey.";
         Config::set(&p, &file, &["prompt"], Value::String(text.into())).unwrap();
-        assert_eq!(Config::personality(&p, "pirate").unwrap(), Personality { verbosity: Verbosity::Medium, prompt: text.into() });
+        assert_eq!(
+            Config::personality(&p, "pirate").unwrap(),
+            Personality {
+                verbosity: Verbosity::Medium,
+                prompt: text.into(),
+                ..Default::default()
+            }
+        );
         Config::set(&p, &file, &["verbosity"], Value::String("high".into())).unwrap();
-        assert_eq!(Config::personality(&p, "pirate").unwrap(), Personality { verbosity: Verbosity::High, prompt: text.into() });
+        assert_eq!(
+            Config::personality(&p, "pirate").unwrap(),
+            Personality {
+                verbosity: Verbosity::High,
+                prompt: text.into(),
+                ..Default::default()
+            }
+        );
         assert_eq!(Config::personality_names(&p), ["pirate"]);
         for bad in ["", "../x", "a b", ".hidden", "off", "new"] {
             assert!(Config::personality_file(bad).is_err(), "{bad:?}");
@@ -799,19 +1156,75 @@ mod tests {
         assert_eq!(cfg.rea.timeout_seconds, 450);
         assert_eq!(cfg.rea.startup_timeout_seconds, 30);
 
-        Config::set(&p, "config.toml", &["rea", "catalog"], Value::String("bogus".into())).unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["rea", "catalog"],
+            Value::String("bogus".into()),
+        )
+        .unwrap();
         assert!(Config::load(&p).is_err());
-        Config::set(&p, "config.toml", &["rea", "catalog"], Value::String("full".into())).unwrap();
-        Config::set(&p, "config.toml", &["rea", "pack"], Value::String("bogus".into())).unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["rea", "catalog"],
+            Value::String("full".into()),
+        )
+        .unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["rea", "pack"],
+            Value::String("bogus".into()),
+        )
+        .unwrap();
         assert!(Config::load(&p).is_err());
-        Config::set(&p, "config.toml", &["rea", "pack"], Value::String("native".into())).unwrap();
-        Config::set(&p, "config.toml", &["rea", "timeout_seconds"], Value::Integer(0)).unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["rea", "pack"],
+            Value::String("native".into()),
+        )
+        .unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["rea", "timeout_seconds"],
+            Value::Integer(0),
+        )
+        .unwrap();
         assert!(Config::load(&p).is_err());
-        Config::set(&p, "config.toml", &["rea", "timeout_seconds"], Value::Integer(300)).unwrap();
-        Config::set(&p, "config.toml", &["rea", "startup_timeout_seconds"], Value::Integer(601)).unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["rea", "timeout_seconds"],
+            Value::Integer(300),
+        )
+        .unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["rea", "startup_timeout_seconds"],
+            Value::Integer(601),
+        )
+        .unwrap();
         assert!(Config::load(&p).is_err());
-        Config::set(&p, "config.toml", &["rea", "startup_timeout_seconds"], Value::Integer(45)).unwrap();
+        Config::set(
+            &p,
+            "config.toml",
+            &["rea", "startup_timeout_seconds"],
+            Value::Integer(45),
+        )
+        .unwrap();
         let cfg = Config::load(&p).unwrap();
-        assert_eq!((cfg.rea.catalog.as_str(), cfg.rea.pack.as_str(), cfg.rea.timeout_seconds, cfg.rea.startup_timeout_seconds), ("full", "native", 300, 45));
+        assert_eq!(
+            (
+                cfg.rea.catalog.as_str(),
+                cfg.rea.pack.as_str(),
+                cfg.rea.timeout_seconds,
+                cfg.rea.startup_timeout_seconds
+            ),
+            ("full", "native", 300, 45)
+        );
     }
 }

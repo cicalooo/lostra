@@ -41,11 +41,85 @@ pub struct ToolCall {
     pub args: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Timings {
+    #[serde(default)]
+    pub prompt_n: u64,
+    #[serde(default)]
+    pub prompt_ms: f64,
+    #[serde(default)]
+    pub prompt_per_second: f64,
+    #[serde(default)]
+    pub predicted_n: u64,
+    #[serde(default)]
+    pub predicted_ms: f64,
+    #[serde(default)]
+    pub predicted_per_second: f64,
+    #[serde(default)]
+    pub draft_n: u64,
+    #[serde(default)]
+    pub draft_n_accepted: u64,
+}
+
+impl Timings {
+    pub fn decode_tps(&self) -> Option<f64> {
+        if self.predicted_per_second.is_finite() && self.predicted_per_second > 0.0 {
+            Some(self.predicted_per_second)
+        } else if self.predicted_n > 0 && self.predicted_ms > 0.0 {
+            Some(self.predicted_n as f64 / (self.predicted_ms / 1000.0))
+        } else {
+            None
+        }
+    }
+
+    pub fn draft_pct(&self) -> Option<f64> {
+        (self.draft_n > 0)
+            .then(|| (self.draft_n_accepted as f64 / self.draft_n as f64 * 100.0).clamp(0.0, 100.0))
+    }
+
+    fn merge_json(&mut self, obj: &Value) {
+        if let Some(v) = obj["prompt_n"].as_u64() {
+            self.prompt_n = v;
+        }
+        if let Some(v) = obj["prompt_ms"].as_f64() {
+            self.prompt_ms = v;
+        }
+        if let Some(v) = obj["prompt_per_second"].as_f64() {
+            self.prompt_per_second = v;
+        }
+        if let Some(v) = obj["predicted_n"].as_u64() {
+            self.predicted_n = v;
+        }
+        if let Some(v) = obj["predicted_ms"].as_f64() {
+            self.predicted_ms = v;
+        }
+        if let Some(v) = obj["predicted_per_second"].as_f64() {
+            self.predicted_per_second = v;
+        }
+        if let Some(v) = obj["draft_n"].as_u64() {
+            self.draft_n = v;
+        }
+        if let Some(v) = obj["draft_n_accepted"].as_u64() {
+            self.draft_n_accepted = v;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Delta {
     Text(String),
     Reasoning(String),
-    Progress { done: u64, total: u64 },
+    Progress {
+        done: u64,
+        total: u64,
+    },
+    /// Live generation speed and speculative decoding draft counts from engine `timings`.
+    Metrics {
+        tokens: u64,
+        tps: f64,
+        draft_n: u64,
+        draft_accepted: u64,
+    },
     /// A tool call's name is known; its arguments are still streaming.
     Tool(String),
 }
@@ -61,30 +135,61 @@ pub struct Reply {
     pub prefill_secs: f64,
     pub secs: f64,
     pub finish: String,
+    pub timings: Timings,
 }
 
 impl Reply {
     pub fn tps(&self) -> f64 {
-        self.output_tokens as f64 / (self.secs - self.prefill_secs).max(0.001)
+        if let Some(tps) = self.timings.decode_tps() {
+            return tps;
+        }
+        if self.output_tokens <= 1 {
+            return self.output_tokens as f64 / self.secs.max(0.05);
+        }
+        self.output_tokens.saturating_sub(1) as f64 / (self.secs - self.prefill_secs).max(0.05)
     }
 
     fn apply(&mut self, chunk: &Value, on: &mut impl FnMut(Delta)) -> Result<()> {
         if let Some(error) = chunk.get("error") {
-            bail!("engine: {}", error["message"].as_str().unwrap_or(&error.to_string()));
+            bail!(
+                "engine: {}",
+                error["message"].as_str().unwrap_or(&error.to_string())
+            );
         }
         if let Some(p) = chunk.get("prompt_progress").filter(|p| p.is_object()) {
-            on(Delta::Progress { done: p["processed"].as_u64().unwrap_or(0), total: p["total"].as_u64().unwrap_or(0) });
+            on(Delta::Progress {
+                done: p["processed"].as_u64().unwrap_or(0),
+                total: p["total"].as_u64().unwrap_or(0),
+            });
+        }
+        if let Some(t) = chunk.get("timings").filter(|t| t.is_object()) {
+            self.timings.merge_json(t);
+            let tps = self.timings.decode_tps().unwrap_or(0.0);
+            if self.timings.predicted_n > 0 || tps > 0.0 || self.timings.draft_n > 0 {
+                on(Delta::Metrics {
+                    tokens: self.timings.predicted_n,
+                    tps,
+                    draft_n: self.timings.draft_n,
+                    draft_accepted: self.timings.draft_n_accepted,
+                });
+            }
         }
         if let Some(u) = chunk.get("usage").filter(|u| u.is_object()) {
             self.prompt_tokens = u["prompt_tokens"].as_u64().unwrap_or(self.prompt_tokens);
-            self.output_tokens = u["completion_tokens"].as_u64().unwrap_or(self.output_tokens);
+            self.output_tokens = u["completion_tokens"]
+                .as_u64()
+                .unwrap_or(self.output_tokens);
         }
         let choice = &chunk["choices"][0];
         if let Some(reason) = choice["finish_reason"].as_str() {
             self.finish = reason.into();
         }
         let delta = &choice["delta"];
-        if let Some(t) = delta["reasoning_content"].as_str().or(delta["reasoning"].as_str()).filter(|t| !t.is_empty()) {
+        if let Some(t) = delta["reasoning_content"]
+            .as_str()
+            .or(delta["reasoning"].as_str())
+            .filter(|t| !t.is_empty())
+        {
             self.reasoning.push_str(t);
             on(Delta::Reasoning(t.into()));
         }
@@ -94,13 +199,16 @@ impl Reply {
         }
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
             let has_id = call["id"].as_str().is_some_and(|i| !i.is_empty());
-            let index = call["index"].as_u64().map(|i| i as usize).unwrap_or_else(|| {
-                if !has_id && !self.tools.is_empty() {
-                    self.tools.len() - 1
-                } else {
-                    self.tools.len()
-                }
-            });
+            let index = call["index"]
+                .as_u64()
+                .map(|i| i as usize)
+                .unwrap_or_else(|| {
+                    if !has_id && !self.tools.is_empty() {
+                        self.tools.len() - 1
+                    } else {
+                        self.tools.len()
+                    }
+                });
             if index > 63 {
                 bail!("engine sent too many tool calls");
             }
@@ -115,7 +223,8 @@ impl Reply {
                 slot.name.push_str(name);
                 on(Delta::Tool(slot.name.clone()));
             }
-            slot.args.push_str(call["function"]["arguments"].as_str().unwrap_or(""));
+            slot.args
+                .push_str(call["function"]["arguments"].as_str().unwrap_or(""));
         }
         Ok(())
     }
@@ -123,7 +232,10 @@ impl Reply {
 
 impl Client {
     fn post(&self, path: &str, body: &Value) -> reqwest::RequestBuilder {
-        self.http.post(format!("{}{path}", self.base)).bearer_auth(&self.key).json(body)
+        self.http
+            .post(format!("{}{path}", self.base))
+            .bearer_auth(&self.key)
+            .json(body)
     }
 
     /// Stream one chat completion. Dropping the future closes the connection, which stops the engine.
@@ -132,13 +244,23 @@ impl Client {
         body["stream"] = json!(true);
         body["stream_options"] = json!({"include_usage": true});
         body["return_progress"] = json!(true);
+        body["timings_per_token"] = json!(true);
         let start = Instant::now();
-        let response = self.post("/v1/chat/completions", &body).send().await.context("the engine is not answering")?;
+        let response = self
+            .post("/v1/chat/completions", &body)
+            .send()
+            .await
+            .context("the engine is not answering")?;
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
-            let message = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(str::to_string));
-            bail!("engine: {status}: {}", message.unwrap_or_else(|| text.chars().take(300).collect()));
+            let message = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().map(str::to_string));
+            bail!(
+                "engine: {status}: {}",
+                message.unwrap_or_else(|| text.chars().take(300).collect())
+            );
         }
         let mut reply = Reply::default();
         let mut first: Option<Instant> = None;
@@ -150,15 +272,22 @@ impl Client {
             buffer.extend_from_slice(&bytes.context("the engine closed the stream")?);
             let mut used = 0;
             while let Some(end) = buffer[used..].iter().position(|b| *b == b'\n') {
-                let line = String::from_utf8_lossy(&buffer[used..used + end]).trim().to_string();
+                let line = String::from_utf8_lossy(&buffer[used..used + end])
+                    .trim()
+                    .to_string();
                 used += end + 1;
-                let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
+                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
                 if data == "[DONE]" {
                     finished = true;
                     break 'read;
                 }
                 let before = (reply.reasoning.len(), reply.text.len() + reply.tools.len());
-                reply.apply(&serde_json::from_str(data).context("the engine sent bad JSON")?, &mut on)?;
+                reply.apply(
+                    &serde_json::from_str(data).context("the engine sent bad JSON")?,
+                    &mut on,
+                )?;
                 let after = (reply.reasoning.len(), reply.text.len() + reply.tools.len());
                 if before != after {
                     first.get_or_insert_with(Instant::now);
@@ -179,7 +308,10 @@ impl Client {
                 if data == "[DONE]" {
                     finished = true;
                 } else if !data.is_empty() {
-                    reply.apply(&serde_json::from_str(data).context("the engine sent bad JSON")?, &mut on)?;
+                    reply.apply(
+                        &serde_json::from_str(data).context("the engine sent bad JSON")?,
+                        &mut on,
+                    )?;
                 }
             }
         }
@@ -203,8 +335,18 @@ impl Client {
     pub async fn count_tokens(&self, text: &str) -> Result<usize> {
         // Control spellings quoted in chat text are plain text to the engine, so count them that way.
         let body = json!({"content": text, "parse_special": false, "add_special": false});
-        let v: Value = self.post("/tokenize", &body).timeout(Duration::from_secs(20)).send().await?.error_for_status()?.json().await?;
-        Ok(v["tokens"].as_array().context("no tokens in the reply")?.len())
+        let v: Value = self
+            .post("/tokenize", &body)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(v["tokens"]
+            .as_array()
+            .context("no tokens in the reply")?
+            .len())
     }
 }
 
@@ -250,10 +392,15 @@ pub struct Supervisor {
 fn binary(configured: &str, dir: &str, name: &str) -> Result<PathBuf> {
     if !configured.is_empty() {
         let path = expand(configured);
-        return path.exists().then_some(path).with_context(|| format!("{configured} does not exist"));
+        return path
+            .exists()
+            .then_some(path)
+            .with_context(|| format!("{configured} does not exist"));
     }
     std::iter::once(PathBuf::from("/usr/lib/lostra/engines").join(dir))
-        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))
+        .chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ))
         .map(|d| d.join(name))
         .find(|p| p.is_file())
         .with_context(|| format!("{name} is not installed (package lostra-{dir}) and not in PATH"))
@@ -270,13 +417,20 @@ pub fn engine_binary(cfg: &Config, kind: EngineKind) -> Result<PathBuf> {
 
 /// What goes in the 0600 key file: NInfer reads a settings file, the others a bare key.
 fn secret_text(kind: EngineKind, key: &str) -> String {
-    if kind == EngineKind::Ninfer { format!("api-key = {key}\n") } else { format!("{key}\n") }
+    if kind == EngineKind::Ninfer {
+        format!("api-key = {key}\n")
+    } else {
+        format!("{key}\n")
+    }
 }
 
 /// The part of a profile the running engine depends on. Sampling and prompts travel with each request instead.
 fn launch_part(p: &Profile) -> Profile {
     Profile {
-        sampling: Sampling { thinking: Default::default(), direct: Default::default() },
+        sampling: Sampling {
+            thinking: Default::default(),
+            direct: Default::default(),
+        },
         reasoning_effort: String::new(),
         image_budget_px: 0,
         system_prompt: None,
@@ -288,25 +442,69 @@ fn launch_part(p: &Profile) -> Profile {
 }
 
 /// Program arguments for a profile. `secret` is the path of the key file.
-pub fn launch_args(cfg: &Config, p: &Profile, port: u16, key: &str, secret: &std::path::Path) -> Result<Vec<String>> {
+pub fn launch_args(
+    cfg: &Config,
+    p: &Profile,
+    port: u16,
+    key: &str,
+    secret: &std::path::Path,
+) -> Result<Vec<String>> {
     let model = cfg.find_model(&p.model)?.display().to_string();
     let mut args: Vec<String> = Vec::new();
     let mut add = |items: &[&str]| args.extend(items.iter().map(|s| s.to_string()));
     let (port, ctx) = (port.to_string(), p.ctx.to_string());
     match p.engine {
         EngineKind::Ninfer => {
-            add(&[&model, "--config", &secret.display().to_string(), "--model-id", "lostra"]);
-            add(&["--host", "127.0.0.1", "--port", &port, "--max-context", &ctx, "--kv-capacity", &ctx]);
-            if let Some(table) = &p.ngram_table {
-                add(&["--ngram-table", &cfg.find_model(table)?.display().to_string()]);
-                add(&["--ngram-residency", p.ngram_residency.as_deref().unwrap_or("disk")]);
+            add(&[
+                &model,
+                "--config",
+                &secret.display().to_string(),
+                "--model-id",
+                "lostra",
+            ]);
+            add(&[
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port,
+                "--max-context",
+                &ctx,
+                "--kv-capacity",
+                &ctx,
+            ]);
+            if let Some(table) = p.ngram_table.as_ref().filter(|s| !s.is_empty()) {
+                add(&[
+                    "--ngram-table",
+                    &cfg.find_model(table)?.display().to_string(),
+                ]);
+                add(&[
+                    "--ngram-residency",
+                    p.ngram_residency
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("disk"),
+                ]);
             }
-            for (flag, value) in [("--expert-residency", &p.expert_residency), ("--kv-dtype", &p.kv_dtype), ("--spec", &p.spec)] {
-                if let Some(value) = value {
+            for (flag, value) in [
+                ("--expert-residency", &p.expert_residency),
+                ("--kv-dtype", &p.kv_dtype),
+                ("--spec", &p.spec),
+            ] {
+                if let Some(value) = value.as_ref().filter(|s| !s.is_empty()) {
                     add(&[flag, value]);
                 }
             }
-            if let Some(n) = p.draft_tokens.filter(|_| p.spec.as_deref().is_some_and(|s| s != "none")) {
+            if let Some(draft) = p.draft_model.as_ref().filter(|s| !s.is_empty()) {
+                add(&[
+                    "--draft-model",
+                    &cfg.find_model(draft)?.display().to_string(),
+                ]);
+            }
+            if let Some(n) = p.draft_tokens.filter(|_| {
+                p.spec
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty() && s != "none")
+            }) {
                 add(&["--draft-tokens", &n.to_string()]);
             }
             if p.vision {
@@ -315,31 +513,79 @@ pub fn launch_args(cfg: &Config, p: &Profile, port: u16, key: &str, secret: &std
             args.extend(p.extra_args.iter().cloned());
         }
         EngineKind::Llama => {
-            add(&["-m", &model, "--alias", "lostra", "--host", "127.0.0.1", "--port", &port, "-c", &ctx, "-np", "1", "--jinja"]);
+            add(&[
+                "-m",
+                &model,
+                "--alias",
+                "lostra",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port,
+                "-c",
+                &ctx,
+                "-np",
+                "1",
+                "--jinja",
+            ]);
             add(&["--api-key-file", &secret.display().to_string()]);
-            if let Some(mmproj) = p.mmproj.as_ref().filter(|_| p.vision) {
+            if let Some(mmproj) = p.mmproj.as_ref().filter(|s| p.vision && !s.is_empty()) {
                 add(&["--mmproj", &cfg.find_model(mmproj)?.display().to_string()]);
+            }
+            if let Some(draft) = p.draft_model.as_ref().filter(|s| !s.is_empty()) {
+                add(&["-md", &cfg.find_model(draft)?.display().to_string()]);
+                if let Some(n) = p.draft_tokens {
+                    add(&["--draft-max", &n.to_string()]);
+                }
             }
             args.extend(p.extra_args.iter().cloned());
         }
         EngineKind::Strata => {
             // shortcut: the key is visible in /proc to other local users, because this engine reads no key file.
-            add(&["-m", &model, "--alias", "lostra", "--host", "127.0.0.1", "--port", &port, "--api-key", key]);
-            if let Some(mmproj) = p.mmproj.as_ref().filter(|_| p.vision) {
+            add(&[
+                "-m",
+                &model,
+                "--alias",
+                "lostra",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port,
+                "--api-key",
+                key,
+            ]);
+            if let Some(mmproj) = p.mmproj.as_ref().filter(|s| p.vision && !s.is_empty()) {
                 add(&["--mmproj", &cfg.find_model(mmproj)?.display().to_string()]);
             }
             add(&["--", "--model", &model, "--max-context", &ctx]);
             args.extend(p.extra_args.iter().cloned());
         }
         EngineKind::Basalt => {
-            add(&["serve", "--model", &model, "--alias", "lostra", "--host", "127.0.0.1", "--port", &port, "--gpu", "0"]);
-            add(&["--api-key-file", &secret.display().to_string(), "--max-context", &ctx]);
+            add(&[
+                "serve",
+                "--model",
+                &model,
+                "--alias",
+                "lostra",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port,
+                "--gpu",
+                "0",
+            ]);
+            add(&[
+                "--api-key-file",
+                &secret.display().to_string(),
+                "--max-context",
+                &ctx,
+            ]);
             // Lostra counts tokens itself, but a small difference should shorten the reply, not refuse it.
             add(&["--fit-max-tokens"]);
-            if let Some(kv) = &p.kv_dtype {
+            if let Some(kv) = p.kv_dtype.as_ref().filter(|s| !s.is_empty()) {
                 add(&["--kv", kv]);
             }
-            if let Some(table) = &p.ngram_residency {
+            if let Some(table) = p.ngram_residency.as_ref().filter(|s| !s.is_empty()) {
                 add(&["--ple-io", if table == "disk" { "direct" } else { "ram" }]);
             }
             if p.vision {
@@ -377,7 +623,10 @@ impl Supervisor {
         let mut running = self.running.lock().await;
         let stopping = self.stopping.lock().unwrap().clone();
         if let Some(r) = running.as_mut() {
-            if r.child.try_wait()?.is_none() && r.profile_name == name && launch_part(&r.profile) == launch_part(profile) {
+            if r.child.try_wait()?.is_none()
+                && r.profile_name == name
+                && launch_part(&r.profile) == launch_part(profile)
+            {
                 return Ok(r.client.clone());
             }
             shutdown(running.take()).await;
@@ -386,9 +635,14 @@ impl Supervisor {
         for file in crate::setup::needed(profile) {
             cfg.find_model(file)?;
         }
-        self.set(State::Starting { profile: name.into() });
+        self.set(State::Starting {
+            profile: name.into(),
+        });
         // Reset if this future is dropped half way, for example when the user cancels the turn.
-        let mut guard = StartGuard { sup: self, done: false };
+        let mut guard = StartGuard {
+            sup: self,
+            done: false,
+        };
         let failures = {
             let mut f = self.failures.lock().unwrap();
             if f.0 != name {
@@ -412,7 +666,9 @@ impl Supervisor {
                 let client = r.client.clone();
                 *running = Some(r);
                 *self.failures.lock().unwrap() = (name.into(), 0);
-                self.set(State::Ready { profile: name.into() });
+                self.set(State::Ready {
+                    profile: name.into(),
+                });
                 Ok(client)
             }
             Err(e) => {
@@ -422,7 +678,9 @@ impl Supervisor {
                 } else {
                     *f = (name.into(), 1);
                 }
-                self.set(State::Failed { error: format!("{e:#}") });
+                self.set(State::Failed {
+                    error: format!("{e:#}"),
+                });
                 Err(e)
             }
         }
@@ -431,13 +689,25 @@ impl Supervisor {
     async fn start(&self, cfg: &Config, name: &str, profile: &Profile) -> Result<Running> {
         let bin = engine_binary(cfg, profile.engine)?;
         // shortcut: another process could take the port between this check and the engine's bind; it then fails to start and is retried.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-        let key = crate::vault::Key::random().bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        let key = crate::vault::Key::random()
+            .bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
         let secret = self.paths.runtime.join("engine.key");
         let args = launch_args(cfg, profile, port, &key, &secret)?;
         write_private(&secret, secret_text(profile.engine, &key).as_bytes())?;
         let mut command = Command::new(&bin);
-        command.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).process_group(0);
+        command
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0);
         // Keep engine cache files on tmpfs: they can hold prompt text.
         command.current_dir(&self.paths.runtime);
         unsafe {
@@ -446,21 +716,41 @@ impl Supervisor {
                 Ok(())
             });
         }
-        let mut child = command.spawn().with_context(|| format!("start {}", bin.display()))?;
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("start {}", bin.display()))?;
         let group = Group::of(&child);
         let tail = Arc::new(StdMutex::new(VecDeque::new()));
         keep_tail(child.stdout.take().context("no stdout")?, tail.clone());
         keep_tail(child.stderr.take().context("no stderr")?, tail.clone());
-        let http = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
-        let client = Client { http: http.clone(), base: format!("http://127.0.0.1:{port}"), key, model: "lostra".into() };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .build()?;
+        let client = Client {
+            http: http.clone(),
+            base: format!("http://127.0.0.1:{port}"),
+            key,
+            model: "lostra".into(),
+        };
         let begun = Instant::now();
         loop {
             if let Some(status) = child.try_wait()? {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                let log = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
+                let log = tail
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 bail!("{} stopped while loading ({status})\n{log}", bin.display());
             }
-            let health = http.get(format!("{}/health", client.base)).timeout(Duration::from_secs(5)).send().await;
+            let health = http
+                .get(format!("{}/health", client.base))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await;
             if let Ok(r) = health
                 && r.status().is_success()
                 // Basalt answers while it still loads, and says so.
@@ -469,23 +759,38 @@ impl Supervisor {
                 break;
             }
             if begun.elapsed() > START_TIMEOUT {
-                return Err(anyhow!("{} did not become ready in {} minutes", bin.display(), START_TIMEOUT.as_secs() / 60));
+                return Err(anyhow!(
+                    "{} did not become ready in {} minutes",
+                    bin.display(),
+                    START_TIMEOUT.as_secs() / 60
+                ));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        Ok(Running { _group: group, profile_name: name.into(), profile: profile.clone(), child, client, tail })
+        Ok(Running {
+            _group: group,
+            profile_name: name.into(),
+            profile: profile.clone(),
+            child,
+            client,
+            tail,
+        })
     }
 
     /// If the engine died, record why. Returns true when it is gone.
     pub async fn check_dead(&self) -> bool {
         let mut running = self.running.lock().await;
-        let Some(r) = running.as_mut() else { return true };
+        let Some(r) = running.as_mut() else {
+            return true;
+        };
         match r.child.try_wait() {
             Ok(Some(status)) => {
                 let last = r.tail.lock().unwrap().back().cloned().unwrap_or_default();
                 *running = None;
                 self.failures.lock().unwrap().1 += 1;
-                self.set(State::Failed { error: format!("engine stopped ({status}) {last}") });
+                self.set(State::Failed {
+                    error: format!("engine stopped ({status}) {last}"),
+                });
                 true
             }
             _ => false,
@@ -494,7 +799,11 @@ impl Supervisor {
 
     /// The client of an engine that is already up; never starts one.
     pub async fn current(&self) -> Option<Client> {
-        self.running.try_lock().ok()?.as_ref().map(|r| r.client.clone())
+        self.running
+            .try_lock()
+            .ok()?
+            .as_ref()
+            .map(|r| r.client.clone())
     }
 
     pub async fn stop(&self) {
@@ -546,7 +855,10 @@ async fn shutdown(running: Option<Running>) {
     if let Some(pid) = r.child.id() {
         // Nothing is lost by a hard stop; the engine only gets a moment to let go of the GPU in order.
         unsafe { libc::killpg(pid as i32, libc::SIGTERM) };
-        if tokio::time::timeout(Duration::from_secs(5), r.child.wait()).await.is_err() {
+        if tokio::time::timeout(Duration::from_secs(5), r.child.wait())
+            .await
+            .is_err()
+        {
             let _ = r.child.kill().await;
         }
     }
@@ -568,13 +880,59 @@ mod tests {
             json!({"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "b", "function": {"name": "y", "arguments": "{}"}}]}}]}),
             json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "a", "function": {"name": "x", "arguments": "{\"q\""}}]}}]}),
             json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": ":1}"}}]}, "finish_reason": "tool_calls"}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "timings": {"predicted_n": 3, "predicted_ms": 100.0, "predicted_per_second": 30.0, "draft_n": 8, "draft_n_accepted": 6}}),
             json!({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 3}}),
         ] {
             r.apply(&chunk, &mut |_| seen += 1).unwrap();
         }
-        assert_eq!((r.text.as_str(), r.reasoning.as_str(), r.prompt_tokens, r.output_tokens), ("Hi", "hm", 7, 3));
-        assert_eq!((r.tools[0].args.as_str(), r.tools[1].name.as_str(), seen), ("{\"q\":1}", "y", 5));
-        assert!(r.apply(&json!({"error": {"message": "boom"}}), &mut |_| ()).is_err());
+        assert_eq!(
+            (
+                r.text.as_str(),
+                r.reasoning.as_str(),
+                r.prompt_tokens,
+                r.output_tokens
+            ),
+            ("Hi", "hm", 7, 3)
+        );
+        assert_eq!(
+            (r.tools[0].args.as_str(), r.tools[1].name.as_str(), seen),
+            ("{\"q\":1}", "y", 6)
+        );
+        assert_eq!(
+            (
+                r.timings.draft_n,
+                r.timings.draft_n_accepted,
+                r.timings.draft_pct()
+            ),
+            (8, 6, Some(75.0))
+        );
+        assert_eq!(r.tps(), 30.0);
+        assert!(
+            r.apply(&json!({"error": {"message": "boom"}}), &mut |_| ())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn tps_fallback_avoids_spikes_and_tool_continuation_without_index() {
+        let mut r = Reply {
+            output_tokens: 1,
+            secs: 0.2,
+            prefill_secs: 0.199,
+            ..Default::default()
+        };
+        assert!(
+            (r.tps() - 5.0).abs() < 0.01,
+            "1-token reply must not spike to 1000 tok/s"
+        );
+        r.apply(&json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c0", "function": {"name": "grep", "arguments": "{\"a\":"}}]}}]}), &mut |_| ()).unwrap();
+        r.apply(
+            &json!({"choices": [{"delta": {"tool_calls": [{"function": {"arguments": "1}"}}]}}]}),
+            &mut |_| (),
+        )
+        .unwrap();
+        assert_eq!(r.tools.len(), 1);
+        assert_eq!(r.tools[0].args, "{\"a\":1}");
     }
 
     #[test]
@@ -582,7 +940,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = test_paths(dir.path());
         std::fs::create_dir_all(&p.config).unwrap();
-        std::fs::write(p.config.join("config.toml"), format!("[models]\ndirs = [{:?}]\n", dir.path())).unwrap();
+        std::fs::write(
+            p.config.join("config.toml"),
+            format!("[models]\ndirs = [{:?}]\n", dir.path()),
+        )
+        .unwrap();
         let cfg = Config::load(&p).unwrap();
         let mut prof: Profile = Config::template(EngineKind::Ninfer).try_into().unwrap();
         prof.model = "model.ninfer".into();
@@ -595,30 +957,82 @@ mod tests {
         prof.vision = true;
         prof.ctx = 131_072;
         let secret = dir.path().join("k");
-        assert!(launch_args(&cfg, &prof, 1, "K", &secret).is_err(), "missing model must be reported");
+        assert!(
+            launch_args(&cfg, &prof, 1, "K", &secret).is_err(),
+            "missing model must be reported"
+        );
         std::fs::write(dir.path().join(&prof.model), "").unwrap();
         std::fs::write(dir.path().join(prof.ngram_table.as_ref().unwrap()), "").unwrap();
-        let args = launch_args(&cfg, &prof, 47811, "SECRET", &secret).unwrap().join(" ");
-        for want in ["--spec mtp --draft-tokens 6", "--expert-residency host", "--ngram-residency ram", "--max-context 131072", "--vision", "--kv-dtype rk8v4"] {
+        let args = launch_args(&cfg, &prof, 47811, "SECRET", &secret)
+            .unwrap()
+            .join(" ");
+        for want in [
+            "--spec mtp --draft-tokens 6",
+            "--expert-residency host",
+            "--ngram-residency ram",
+            "--max-context 131072",
+            "--vision",
+            "--kv-dtype rk8v4",
+        ] {
             assert!(args.contains(want), "{want} missing in {args}");
         }
-        assert!(!args.contains("SECRET"), "the key must not show in the process list");
+        assert!(
+            !args.contains("SECRET"),
+            "the key must not show in the process list"
+        );
         assert_eq!(secret_text(EngineKind::Ninfer, "K"), "api-key = K\n");
 
-        let no_spec = Profile { spec: Some("none".into()), draft_tokens: Some(6), ..prof.clone() };
-        let no_spec_args = launch_args(&cfg, &no_spec, 47811, "SECRET", &secret).unwrap().join(" ");
-        assert!(no_spec_args.contains("--spec none") && !no_spec_args.contains("--draft-tokens"), "{no_spec_args}");
+        let no_spec = Profile {
+            spec: Some("none".into()),
+            draft_tokens: Some(6),
+            ..prof.clone()
+        };
+        let no_spec_args = launch_args(&cfg, &no_spec, 47811, "SECRET", &secret)
+            .unwrap()
+            .join(" ");
+        assert!(
+            no_spec_args.contains("--spec none") && !no_spec_args.contains("--draft-tokens"),
+            "{no_spec_args}"
+        );
 
-        let basalt = Profile { engine: EngineKind::Basalt, ngram_residency: Some("ram".into()), kv_dtype: Some("int8".into()), ..prof.clone() };
-        let args = launch_args(&cfg, &basalt, 1, "SECRET", &secret).unwrap().join(" ");
-        assert!(args.starts_with("serve --model ") && args.contains("--ple-io ram") && args.contains("--kv int8") && args.contains("--vision dynamic"));
-        assert!(!args.contains("SECRET") && !args.contains("--spec"), "{args}");
+        let basalt = Profile {
+            engine: EngineKind::Basalt,
+            ngram_residency: Some("ram".into()),
+            kv_dtype: Some("int8".into()),
+            ..prof.clone()
+        };
+        let args = launch_args(&cfg, &basalt, 1, "SECRET", &secret)
+            .unwrap()
+            .join(" ");
+        assert!(
+            args.starts_with("serve --model ")
+                && args.contains("--ple-io ram")
+                && args.contains("--kv int8")
+                && args.contains("--vision dynamic")
+        );
+        assert!(
+            !args.contains("SECRET") && !args.contains("--spec"),
+            "{args}"
+        );
 
         let mut warmer = prof.clone();
-        warmer.sampling.direct.insert("temperature".into(), 2.0.into());
+        warmer
+            .sampling
+            .direct
+            .insert("temperature".into(), 2.0.into());
         warmer.system_prompt = Some("hi".into());
-        assert_eq!(launch_part(&warmer), launch_part(&prof), "new sampling or prompts must not reload the model");
-        assert_ne!(launch_part(&Profile { ctx: 4096, ..prof.clone() }), launch_part(&prof));
+        assert_eq!(
+            launch_part(&warmer),
+            launch_part(&prof),
+            "new sampling or prompts must not reload the model"
+        );
+        assert_ne!(
+            launch_part(&Profile {
+                ctx: 4096,
+                ..prof.clone()
+            }),
+            launch_part(&prof)
+        );
     }
 
     #[tokio::test]
@@ -633,7 +1047,11 @@ mod tests {
                 let _ = sock.read(&mut buf).await.unwrap();
                 match mode {
                     "split" => {
-                        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n").await.unwrap();
+                        sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
                         let parts = [
                             "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n",
                             "data: {\"choices\":[{\"delta\":{\"content\":\"he",
@@ -652,18 +1070,57 @@ mod tests {
                     }
                     _ => {
                         let body = r#"{"error":{"message":"bad request"}}"#;
-                        sock.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                        sock.write_all(
+                            format!(
+                                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
                     }
                 }
             }
         });
-        let client = Client { http: reqwest::Client::new(), base: format!("http://{addr}"), key: "k".into(), model: "m".into() };
+        let client = Client {
+            http: reqwest::Client::new(),
+            base: format!("http://{addr}"),
+            key: "k".into(),
+            model: "m".into(),
+        };
         let reply = client.chat(json!({}), |_| ()).await.unwrap();
-        assert_eq!((reply.reasoning.as_str(), reply.text.as_str(), reply.prompt_tokens, reply.output_tokens), ("think", "hello", 5, 2));
+        assert_eq!(
+            (
+                reply.reasoning.as_str(),
+                reply.text.as_str(),
+                reply.prompt_tokens,
+                reply.output_tokens
+            ),
+            ("think", "hello", 5, 2)
+        );
         assert_eq!(reply.tools.len(), 1);
-        assert!(reply.tools[0].id.starts_with("call_") && reply.tools[0].name == "grep" && reply.tools[0].args == "{}");
-        assert!(client.chat(json!({}), |_| ()).await.unwrap_err().to_string().contains("middle of a reply"));
-        assert!(client.chat(json!({}), |_| ()).await.unwrap_err().to_string().contains("bad request"));
+        assert!(
+            reply.tools[0].id.starts_with("call_")
+                && reply.tools[0].name == "grep"
+                && reply.tools[0].args == "{}"
+        );
+        assert!(
+            client
+                .chat(json!({}), |_| ())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("middle of a reply")
+        );
+        assert!(
+            client
+                .chat(json!({}), |_| ())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("bad request")
+        );
         server.await.unwrap();
     }
 
@@ -672,7 +1129,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = test_paths(dir.path());
         std::fs::create_dir_all(&p.config).unwrap();
-        std::fs::write(p.config.join("config.toml"), "[engines]\nninfer = \"/bin/true\"\n").unwrap();
+        std::fs::write(
+            p.config.join("config.toml"),
+            "[engines]\nninfer = \"/bin/true\"\n",
+        )
+        .unwrap();
         let cfg = Config::load(&p).unwrap();
         let mut prof: Profile = Config::template(EngineKind::Ninfer).try_into().unwrap();
         prof.model = "missing.ninfer".into();

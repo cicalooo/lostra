@@ -85,11 +85,11 @@ The folder where you start `lostra` is open for that window (unless it is `$HOME
 
 ### Notable commands
 
-- `/settings [interface|chats|security|tools|web|rea|engines]` — jump straight to a Settings category (including transparency in `interface`, native REA options in `rea`, and bulk/all session deletion in `chats`).
+- `/settings [appearance|chats|cleanup|security|tools|web|rea|engines|mcp]` — jump straight to a Settings category (including transparency in `appearance`, native REA options in `rea`, and bulk/all session deletion in `cleanup`).
 - `/rea [on|off|pack|hot-cold|full]` — toggle native REA reverse-engineering tools, pick a tool pack (`all`, `native`, `web`, `android`, `dotnet`, `firmware`, `files`, `evidence`), or switch between `hot-cold` and `full` catalogs.
 - `/model [profile]` — switch model; persists across restarts and chat switches.
 - `/prompt`, `/notes`, `/template` — edit chat/profile/shared prompts or `RULES.md` (inline or external editor), scratchpad notes, and reusable templates.
-- `/personality [name|new|edit|default|off]`, `/verbosity [low|medium|high]` — choose who answers in this chat or in new ones, and how much of the character shows. Saving an empty text deletes a personality.
+- `/personality [name|new|edit|import|export|delete|default|off]`, `/verbosity [low|medium|high]` — choose who answers, edit fields in the Studio (`Ctrl+P`), or import/export SillyTavern/RisuAI V1/V2/V3 Character Cards (`.png` / `.json`).
 - `/skill <name> [message]`, `/skills` — send a skill's instructions with a message, or choose which skills the model may load by itself.
 - `/extensions` — browse the store for bundles of skills, personalities, templates and themes ([how it works](docs/extension-store.md)).
 - `/context` — inspect token usage across prompts, rules, tools, summaries, images, and messages.

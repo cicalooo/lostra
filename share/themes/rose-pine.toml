@@ -8,6 +8,7 @@ assistant = "#c4a7e7"
 tool = "#8abed4"
 thinking = "#b5b0cf"
 warning = "#f6c177"
+success = "#82c99b"
 error = "#ee859f"
 [code]
 keyword = "#8abed4"

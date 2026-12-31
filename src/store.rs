@@ -29,12 +29,35 @@ impl Role {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Part {
-    Text { text: String },
-    Reasoning { text: String, secs: f32 },
-    Image { blob: String, name: String, w: u32, h: u32 },
-    Document { name: String, text: String },
-    ToolCall { id: String, name: String, args: String },
-    ToolResult { id: String, name: String, text: String, ok: bool, handle: Option<String> },
+    Text {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+        secs: f32,
+    },
+    Image {
+        blob: String,
+        name: String,
+        w: u32,
+        h: u32,
+    },
+    Document {
+        name: String,
+        text: String,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        args: String,
+    },
+    ToolResult {
+        id: String,
+        name: String,
+        text: String,
+        ok: bool,
+        handle: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -43,6 +66,18 @@ pub struct Stats {
     pub output_tokens: u64,
     pub tps: f64,
     pub secs: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_n: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_accepted: Option<u64>,
+}
+
+impl Stats {
+    pub fn draft_pct(&self) -> Option<f64> {
+        let total = self.draft_n.filter(|n| *n > 0)?;
+        let accepted = self.draft_accepted.unwrap_or(0);
+        Some((accepted as f64 / total as f64 * 100.0).clamp(0.0, 100.0))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -78,7 +113,10 @@ impl Message {
     pub fn text(&self) -> String {
         let mut out = String::new();
         for part in &self.parts {
-            if let Part::Text { text } | Part::Document { text, .. } | Part::ToolResult { text, .. } = part {
+            if let Part::Text { text }
+            | Part::Document { text, .. }
+            | Part::ToolResult { text, .. } = part
+            {
                 if !out.is_empty() {
                     out.push('\n');
                 }
@@ -145,7 +183,9 @@ pub struct Hit {
 }
 
 pub fn now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 pub fn new_id() -> String {
     uuid::Uuid::now_v7().simple().to_string()
@@ -177,7 +217,9 @@ pub struct Store {
 }
 
 fn json<T: serde::de::DeserializeOwned>(text: String) -> rusqlite::Result<T> {
-    serde_json::from_str(&text).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
+    serde_json::from_str(&text).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
 }
 
 fn message(row: &Row) -> rusqlite::Result<Message> {
@@ -190,7 +232,10 @@ fn message(row: &Row) -> rusqlite::Result<Message> {
         parts: json(row.get("parts")?)?,
         tokens: row.get::<_, i64>("tokens")? as usize,
         model: row.get("model")?,
-        stats: row.get::<_, Option<String>>("stats")?.map(json).transpose()?,
+        stats: row
+            .get::<_, Option<String>>("stats")?
+            .map(json)
+            .transpose()?,
         created: row.get("created")?,
         pinned: row.get("pinned")?,
     })
@@ -224,13 +269,26 @@ impl Store {
         private_dir(&blobs)?;
         let db = Connection::open(data.join("store.db"))?;
         let key = master.derive("db");
-        let hex = Zeroizing::new(key.bytes().iter().map(|b| format!("{b:02x}")).collect::<String>());
-        db.execute_batch(&Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", hex.as_str())))?;
-        let cipher: Option<String> = db.query_row("PRAGMA cipher_version", [], |r| r.get(0)).optional()?;
+        let hex = Zeroizing::new(
+            key.bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        );
+        db.execute_batch(&Zeroizing::new(format!(
+            "PRAGMA key = \"x'{}'\";",
+            hex.as_str()
+        )))?;
+        let cipher: Option<String> = db
+            .query_row("PRAGMA cipher_version", [], |r| r.get(0))
+            .optional()?;
         if cipher.is_none_or(|v| v.is_empty()) {
             bail!("this build has no SQLCipher; refusing to write an unencrypted store");
         }
-        db.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).context("the store does not open with this key")?;
+        db.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .context("the store does not open with this key")?;
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA secure_delete = ON;")?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > 3 {
@@ -243,12 +301,22 @@ impl Store {
             }
         }
         db.execute_batch(SCHEMA)?;
-        Ok(Self { db, blobs, blob_key: master.derive("blob"), id_key: master.derive("id") })
+        Ok(Self {
+            db,
+            blobs,
+            blob_key: master.derive("blob"),
+            id_key: master.derive("id"),
+        })
     }
 
     // Sessions
 
-    pub fn create_session(&self, profile: &str, think: &str, auto_compact: bool) -> Result<Session> {
+    pub fn create_session(
+        &self,
+        profile: &str,
+        think: &str,
+        auto_compact: bool,
+    ) -> Result<Session> {
         let s = Session {
             id: new_id(),
             title: "New chat".into(),
@@ -286,11 +354,16 @@ impl Store {
     }
 
     pub fn session(&self, id: &str) -> Result<Session> {
-        self.db.query_row("SELECT * FROM sessions WHERE id=?1", [id], session).optional()?.context("no such session")
+        self.db
+            .query_row("SELECT * FROM sessions WHERE id=?1", [id], session)
+            .optional()?
+            .context("no such session")
     }
 
     pub fn sessions(&self) -> Result<Vec<Session>> {
-        let mut q = self.db.prepare("SELECT * FROM sessions ORDER BY pinned DESC, updated DESC, id DESC")?;
+        let mut q = self
+            .db
+            .prepare("SELECT * FROM sessions ORDER BY pinned DESC, updated DESC, id DESC")?;
         Ok(q.query_map([], session)?.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -306,7 +379,9 @@ impl Store {
         let mut q = self.db.prepare("SELECT id FROM blobs WHERE session=?1")?;
         let mut files = Vec::new();
         for id in ids {
-            let found = q.query_map([id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let found = q
+                .query_map([id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             files.extend(found);
         }
         drop(q);
@@ -329,7 +404,10 @@ impl Store {
     pub fn add_message(&self, m: &Message) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         self.insert_message(m)?;
-        tx.execute("UPDATE sessions SET leaf=?2, updated=?3 WHERE id=?1", params![m.session, m.id, now()])?;
+        tx.execute(
+            "UPDATE sessions SET leaf=?2, updated=?3 WHERE id=?1",
+            params![m.session, m.id, now()],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -342,33 +420,51 @@ impl Store {
                 m.stats.as_ref().map(serde_json::to_string).transpose()?, m.created, m.pinned
             ],
         )?;
-        self.db.execute("INSERT INTO messages_fts(text,message,session) VALUES(?1,?2,?3)", params![m.text(), m.id, m.session])?;
+        self.db.execute(
+            "INSERT INTO messages_fts(text,message,session) VALUES(?1,?2,?3)",
+            params![m.text(), m.id, m.session],
+        )?;
         Ok(())
     }
 
     pub fn message(&self, id: &str) -> Result<Message> {
-        self.db.query_row("SELECT * FROM messages WHERE id=?1", [id], message).optional()?.context("no such message")
+        self.db
+            .query_row("SELECT * FROM messages WHERE id=?1", [id], message)
+            .optional()?
+            .context("no such message")
     }
 
     pub fn set_tokens(&self, id: &str, tokens: usize) -> Result<()> {
-        self.db.execute("UPDATE messages SET tokens=?2 WHERE id=?1", params![id, tokens as i64])?;
+        self.db.execute(
+            "UPDATE messages SET tokens=?2 WHERE id=?1",
+            params![id, tokens as i64],
+        )?;
         Ok(())
     }
 
     pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
-        self.db.execute("UPDATE messages SET pinned=?2 WHERE id=?1", params![id, pinned])?;
+        self.db.execute(
+            "UPDATE messages SET pinned=?2 WHERE id=?1",
+            params![id, pinned],
+        )?;
         Ok(())
     }
 
     /// Every message of a session, oldest first.
     pub fn tree(&self, session: &str) -> Result<Vec<Message>> {
-        let mut q = self.db.prepare("SELECT * FROM messages WHERE session=?1 ORDER BY seq")?;
-        Ok(q.query_map([session], message)?.collect::<rusqlite::Result<_>>()?)
+        let mut q = self
+            .db
+            .prepare("SELECT * FROM messages WHERE session=?1 ORDER BY seq")?;
+        Ok(q.query_map([session], message)?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Clear a deleted personality from every session that referenced it.
     pub fn clear_personality(&self, name: &str) -> Result<usize> {
-        Ok(self.db.execute("UPDATE sessions SET personality='' WHERE personality=?1", [name])?)
+        Ok(self.db.execute(
+            "UPDATE sessions SET personality='' WHERE personality=?1",
+            [name],
+        )?)
     }
 
     /// The branch that ends at `leaf`, oldest first.
@@ -379,14 +475,19 @@ impl Store {
                UNION ALL SELECT m.id, m.parent, up.depth+1 FROM messages m JOIN up ON m.id=up.parent WHERE m.session=?1 AND up.depth < 100000)
              SELECT messages.* FROM up JOIN messages ON messages.id=up.id ORDER BY up.depth DESC",
         )?;
-        Ok(q.query_map(params![session, leaf], message)?.collect::<rusqlite::Result<_>>()?)
+        Ok(q.query_map(params![session, leaf], message)?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Follow the newest child down from a message, so stepping to a sibling shows its latest continuation.
     pub fn newest_leaf(&self, session: &str, from: &str) -> Result<String> {
         let exists: Option<i64> = self
             .db
-            .query_row("SELECT 1 FROM messages WHERE id=?1 AND session=?2", params![from, session], |r| r.get(0))
+            .query_row(
+                "SELECT 1 FROM messages WHERE id=?1 AND session=?2",
+                params![from, session],
+                |r| r.get(0),
+            )
             .optional()?;
         if exists.is_none() {
             bail!("no such message in this session");
@@ -408,7 +509,10 @@ impl Store {
     }
 
     pub fn search(&self, query: &str, session: Option<&str>, limit: usize) -> Result<Vec<Hit>> {
-        let terms: Vec<String> = query.split_whitespace().map(|t| format!("\"{}\"*", t.replace('"', "\"\""))).collect();
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
+            .collect();
         if terms.is_empty() {
             return Ok(vec![]);
         }
@@ -417,19 +521,36 @@ impl Store {
              JOIN sessions s ON s.id=f.session WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR f.session=?2) ORDER BY rank LIMIT ?3",
         )?;
         let rows = q.query_map(params![terms.join(" "), session, limit as i64], |r| {
-            Ok(Hit { session: r.get(0)?, title: r.get(1)?, message: r.get(2)?, snippet: r.get(3)? })
+            Ok(Hit {
+                session: r.get(0)?,
+                title: r.get(1)?,
+                message: r.get(2)?,
+                snippet: r.get(3)?,
+            })
         })?;
         let mut out: Vec<Hit> = Vec::new();
         if session.is_none() {
             let needle = query.to_lowercase();
-            for s in self.sessions()?.into_iter().filter(|s| s.title.to_lowercase().contains(&needle)) {
+            for s in self
+                .sessions()?
+                .into_iter()
+                .filter(|s| s.title.to_lowercase().contains(&needle))
+            {
                 if let Some(leaf) = s.leaf {
-                    out.push(Hit { session: s.id, snippet: s.title.clone(), title: s.title, message: leaf });
+                    out.push(Hit {
+                        session: s.id,
+                        snippet: s.title.clone(),
+                        title: s.title,
+                        message: leaf,
+                    });
                 }
             }
         }
         for hit in rows.collect::<rusqlite::Result<Vec<_>>>()? {
-            if !out.iter().any(|h| h.session == hit.session && h.message == hit.message) {
+            if !out
+                .iter()
+                .any(|h| h.session == hit.session && h.message == hit.message)
+            {
                 out.push(hit);
             }
         }
@@ -454,31 +575,60 @@ impl Store {
 
     pub fn blob(&self, id: &str) -> Result<Vec<u8>> {
         let info = self.blob_info(id)?;
-        decrypt_blob(&self.blob_key, &info.id, &std::fs::read(self.blobs.join(&info.id))?)
+        decrypt_blob(
+            &self.blob_key,
+            &info.id,
+            &std::fs::read(self.blobs.join(&info.id))?,
+        )
     }
 
     pub fn blob_info(&self, id: &str) -> Result<BlobInfo> {
         self.db
-            .query_row("SELECT id,kind,name,size,caption FROM blobs WHERE id=?1", [id], |r| {
-                Ok(BlobInfo { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, size: r.get::<_, i64>(3)? as usize, caption: r.get(4)? })
-            })
+            .query_row(
+                "SELECT id,kind,name,size,caption FROM blobs WHERE id=?1",
+                [id],
+                |r| {
+                    Ok(BlobInfo {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        name: r.get(2)?,
+                        size: r.get::<_, i64>(3)? as usize,
+                        caption: r.get(4)?,
+                    })
+                },
+            )
             .optional()?
             .context("no such blob")
     }
 
     pub fn blob_in_session(&self, id: &str, session: &str) -> Result<bool> {
-        Ok(self.db.query_row("SELECT 1 FROM blobs WHERE id=?1 AND session=?2", [id, session], |_| Ok(())).optional()?.is_some())
+        Ok(self
+            .db
+            .query_row(
+                "SELECT 1 FROM blobs WHERE id=?1 AND session=?2",
+                [id, session],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     pub fn set_caption(&self, id: &str, caption: &str) -> Result<()> {
-        self.db.execute("UPDATE blobs SET caption=?2 WHERE id=?1", [id, caption])?;
+        self.db
+            .execute("UPDATE blobs SET caption=?2 WHERE id=?1", [id, caption])?;
         Ok(())
     }
 
     pub fn uncaptioned(&self, session: &str) -> Result<Vec<BlobInfo>> {
         let mut q = self.db.prepare("SELECT id,kind,name,size,caption FROM blobs WHERE session=?1 AND kind='image' AND caption='' LIMIT 8")?;
         let rows = q.query_map([session], |r| {
-            Ok(BlobInfo { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, size: r.get::<_, i64>(3)? as usize, caption: r.get(4)? })
+            Ok(BlobInfo {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                name: r.get(2)?,
+                size: r.get::<_, i64>(3)? as usize,
+                caption: r.get(4)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -488,7 +638,10 @@ impl Store {
     pub fn add_compaction(&self, c: &Compaction) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         if c.kind == "draft" {
-            tx.execute("DELETE FROM compactions WHERE session=?1 AND kind='draft'", [&c.session])?;
+            tx.execute(
+                "DELETE FROM compactions WHERE session=?1 AND kind='draft'",
+                [&c.session],
+            )?;
         }
         tx.execute(
             "INSERT INTO compactions(id,session,kind,upto,summary,turns,saved,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -500,7 +653,9 @@ impl Store {
 
     /// Oldest first.
     pub fn compactions(&self, session: &str) -> Result<Vec<Compaction>> {
-        let mut q = self.db.prepare("SELECT * FROM compactions WHERE session=?1 ORDER BY created, id")?;
+        let mut q = self
+            .db
+            .prepare("SELECT * FROM compactions WHERE session=?1 ORDER BY created, id")?;
         let rows = q.query_map([session], |r| {
             Ok(Compaction {
                 id: r.get("id")?,
@@ -537,7 +692,9 @@ impl Store {
                 if !seen.insert(id) {
                     bail!("the bundle contains a message cycle");
                 }
-                cur = *parents.get(id).context("the bundle refers to a missing item")?;
+                cur = *parents
+                    .get(id)
+                    .context("the bundle refers to a missing item")?;
             }
         }
         let mut msg_ids: HashMap<String, String> = HashMap::new();
@@ -545,7 +702,11 @@ impl Store {
         for m in &messages {
             msg_ids.insert(m.id.clone(), new_id());
         }
-        let map = |ids: &HashMap<String, String>, id: &str| ids.get(id).cloned().context("the bundle refers to a missing item");
+        let map = |ids: &HashMap<String, String>, id: &str| {
+            ids.get(id)
+                .cloned()
+                .context("the bundle refers to a missing item")
+        };
         s.id = new_id();
         let leaf = s.leaf.take();
         let mut written = Vec::new();
@@ -565,12 +726,23 @@ impl Store {
                 for part in &mut m.parts {
                     match part {
                         Part::Image { blob, .. } => *blob = map(&blob_ids, blob)?,
-                        Part::ToolResult { handle: Some(h), text, .. } => {
+                        Part::ToolResult {
+                            handle: Some(h),
+                            text,
+                            ..
+                        } => {
                             let old = h.clone();
-                            let new_h = msg_ids.get(&old).or_else(|| blob_ids.get(&old)).cloned().context("the bundle refers to a missing item")?;
+                            let new_h = msg_ids
+                                .get(&old)
+                                .or_else(|| blob_ids.get(&old))
+                                .cloned()
+                                .context("the bundle refers to a missing item")?;
                             let old_needle = format!("read_result handle=\"{old}\"");
                             if text.contains(&old_needle) {
-                                *text = text.replace(&old_needle, &format!("read_result handle=\"{new_h}\""));
+                                *text = text.replace(
+                                    &old_needle,
+                                    &format!("read_result handle=\"{new_h}\""),
+                                );
                             }
                             *h = new_h;
                         }
@@ -578,7 +750,10 @@ impl Store {
                             for (old, new_id) in &msg_ids {
                                 let needle = format!("read_result handle=\"{old}\"");
                                 if text.contains(&needle) {
-                                    *text = text.replace(&needle, &format!("read_result handle=\"{new_id}\""));
+                                    *text = text.replace(
+                                        &needle,
+                                        &format!("read_result handle=\"{new_id}\""),
+                                    );
                                 }
                             }
                         }
@@ -622,20 +797,40 @@ mod tests {
         let key = Key::random();
         let store = Store::open(dir.path(), &key).unwrap();
         let s = store.create_session("p", "high", true).unwrap();
-        store.add_message(&text(&s, None, Role::User, "PLAINTEXTNEEDLE")).unwrap();
-        let blob = store.put_blob(&s.id, "image", "a.png", b"PLAINTEXTNEEDLE blob").unwrap();
+        store
+            .add_message(&text(&s, None, Role::User, "PLAINTEXTNEEDLE"))
+            .unwrap();
+        let blob = store
+            .put_blob(&s.id, "image", "a.png", b"PLAINTEXTNEEDLE blob")
+            .unwrap();
         assert_eq!(store.blob(&blob).unwrap(), b"PLAINTEXTNEEDLE blob");
-        for entry in std::fs::read_dir(dir.path()).unwrap().chain(std::fs::read_dir(dir.path().join("blobs")).unwrap()) {
+        for entry in std::fs::read_dir(dir.path())
+            .unwrap()
+            .chain(std::fs::read_dir(dir.path().join("blobs")).unwrap())
+        {
             let path = entry.unwrap().path();
             if path.is_file() {
                 let raw = std::fs::read(&path).unwrap();
-                assert!(!raw.windows(15).any(|w| w == b"PLAINTEXTNEEDLE"), "{path:?} leaks text");
-                assert!(!raw.starts_with(b"SQLite format 3"), "{path:?} is not encrypted");
+                assert!(
+                    !raw.windows(15).any(|w| w == b"PLAINTEXTNEEDLE"),
+                    "{path:?} leaks text"
+                );
+                assert!(
+                    !raw.starts_with(b"SQLite format 3"),
+                    "{path:?} is not encrypted"
+                );
             }
         }
         drop(store);
         assert!(Store::open(dir.path(), &Key::random()).is_err());
-        assert_eq!(Store::open(dir.path(), &key).unwrap().sessions().unwrap().len(), 1);
+        assert_eq!(
+            Store::open(dir.path(), &key)
+                .unwrap()
+                .sessions()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -651,10 +846,16 @@ mod tests {
             store.add_message(m).unwrap();
         }
         let path = store.path(&s.id, Some(&next.id)).unwrap();
-        assert_eq!(path.iter().map(|m| &m.id).collect::<Vec<_>>(), [&q.id, &a1.id, &next.id]);
+        assert_eq!(
+            path.iter().map(|m| &m.id).collect::<Vec<_>>(),
+            [&q.id, &a1.id, &next.id]
+        );
         assert_eq!(store.newest_leaf(&s.id, &a1.id).unwrap(), next.id);
         assert_eq!(store.search("stri", None, 5).unwrap()[0].message, a2.id);
-        assert!(store.search("\" OR (", None, 5).is_ok(), "query syntax must not reach FTS5");
+        assert!(
+            store.search("\" OR (", None, 5).is_ok(),
+            "query syntax must not reach FTS5"
+        );
         let blob = store.put_blob(&s.id, "image", "a", b"x").unwrap();
         store.delete_session(&s.id).unwrap();
         assert!(store.search("zebra", None, 5).unwrap().is_empty());
@@ -667,10 +868,21 @@ mod tests {
         let b1 = store.put_blob(&s1.id, "image", "a", b"a").unwrap();
         let b2 = store.put_blob(&s2.id, "image", "b", b"b").unwrap();
         let b3 = store.put_blob(&s3.id, "image", "c", b"c").unwrap();
-        store.add_message(&text(&s1, None, Role::User, "alpha bulk")).unwrap();
-        store.add_message(&text(&s2, None, Role::User, "beta bulk")).unwrap();
-        store.add_message(&text(&s3, None, Role::User, "gamma keep")).unwrap();
-        assert_eq!(store.delete_sessions(&[s1.id.clone(), s2.id.clone()]).unwrap(), 2);
+        store
+            .add_message(&text(&s1, None, Role::User, "alpha bulk"))
+            .unwrap();
+        store
+            .add_message(&text(&s2, None, Role::User, "beta bulk"))
+            .unwrap();
+        store
+            .add_message(&text(&s3, None, Role::User, "gamma keep"))
+            .unwrap();
+        assert_eq!(
+            store
+                .delete_sessions(&[s1.id.clone(), s2.id.clone()])
+                .unwrap(),
+            2
+        );
         let left = store.sessions().unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, s3.id);
@@ -685,11 +897,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), &Key::random()).unwrap();
         let s = store.create_session("p", "high", true).unwrap();
-        let a = Message { id: "a".into(), parent: Some("b".into()), ..text(&s, None, Role::User, "hi") };
-        let b = Message { id: "b".into(), parent: Some("a".into()), ..text(&s, None, Role::Assistant, "yo") };
-        let blob = BlobInfo { id: "b1".into(), kind: "image".into(), name: "x.png".into(), size: 3, caption: String::new() };
-        assert!(store.import(s, vec![a, b], vec![], vec![(blob, b"IMG".to_vec())]).is_err());
-        assert_eq!(std::fs::read_dir(dir.path().join("blobs")).unwrap().count(), 0);
+        let a = Message {
+            id: "a".into(),
+            parent: Some("b".into()),
+            ..text(&s, None, Role::User, "hi")
+        };
+        let b = Message {
+            id: "b".into(),
+            parent: Some("a".into()),
+            ..text(&s, None, Role::Assistant, "yo")
+        };
+        let blob = BlobInfo {
+            id: "b1".into(),
+            kind: "image".into(),
+            name: "x.png".into(),
+            size: 3,
+            caption: String::new(),
+        };
+        assert!(
+            store
+                .import(s, vec![a, b], vec![], vec![(blob, b"IMG".to_vec())])
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("blobs")).unwrap().count(),
+            0
+        );
     }
 
     #[test]
@@ -698,13 +931,21 @@ mod tests {
         let store = Store::open(dir.path(), &Key::random()).unwrap();
         for i in 0..5 {
             let s = store.create_session("p", "high", true).unwrap();
-            let s = store.update_session(&s.id, |s| s.title = format!("alpha {i}")).unwrap();
-            store.add_message(&text(&s, None, Role::User, "alpha body")).unwrap();
+            let s = store
+                .update_session(&s.id, |s| s.title = format!("alpha {i}"))
+                .unwrap();
+            store
+                .add_message(&text(&s, None, Role::User, "alpha body"))
+                .unwrap();
         }
         let hits = store.search("alpha", None, 3).unwrap();
         assert_eq!(hits.len(), 3);
         let all = store.search("alpha", None, 10).unwrap();
-        assert_eq!(all.len(), 5, "title hit and leaf message hit must not duplicate");
+        assert_eq!(
+            all.len(),
+            5,
+            "title hit and leaf message hit must not duplicate"
+        );
     }
 
     #[test]
@@ -713,7 +954,13 @@ mod tests {
         let key = Key::random();
         let db = Connection::open(dir.path().join("store.db")).unwrap();
         let db_key = key.derive("db");
-        let hex = Zeroizing::new(db_key.bytes().iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let hex = Zeroizing::new(
+            db_key
+                .bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        );
         db.execute_batch(&format!(
             "PRAGMA key = \"x'{}'\";
              CREATE TABLE sessions(id TEXT PRIMARY KEY, title TEXT NOT NULL, profile TEXT NOT NULL, created INTEGER NOT NULL,
@@ -729,12 +976,93 @@ mod tests {
 
         let store = Store::open(dir.path(), &key).unwrap();
         let s = store.session("old1").unwrap();
-        assert_eq!((s.title.as_str(), s.system_prompt.as_str(), s.personality.as_str()), ("Old chat", "", ""));
-        store.update_session("old1", |s| (s.system_prompt, s.personality) = ("SECRET_CHAT_PROMPT".into(), "pirate".into())).unwrap();
+        assert_eq!(
+            (
+                s.title.as_str(),
+                s.system_prompt.as_str(),
+                s.personality.as_str()
+            ),
+            ("Old chat", "", "")
+        );
+        store
+            .update_session("old1", |s| {
+                (s.system_prompt, s.personality) = ("SECRET_CHAT_PROMPT".into(), "pirate".into())
+            })
+            .unwrap();
         drop(store);
         let raw = std::fs::read(dir.path().join("store.db")).unwrap();
         assert!(!raw.windows(18).any(|w| w == b"SECRET_CHAT_PROMPT"));
-        let s = Store::open(dir.path(), &key).unwrap().session("old1").unwrap();
-        assert_eq!((s.system_prompt.as_str(), s.personality.as_str()), ("SECRET_CHAT_PROMPT", "pirate"));
+        let s = Store::open(dir.path(), &key)
+            .unwrap()
+            .session("old1")
+            .unwrap();
+        assert_eq!(
+            (s.system_prompt.as_str(), s.personality.as_str()),
+            ("SECRET_CHAT_PROMPT", "pirate")
+        );
+    }
+
+    #[test]
+    fn cross_session_isolation_clear_personality_and_import_id_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Key::random();
+        let store = Store::open(dir.path(), &key).unwrap();
+        let s1 = store.create_session("p", "high", true).unwrap();
+        let s2 = store.create_session("p", "high", true).unwrap();
+        let m1 = text(&s1, None, Role::User, "one");
+        store.add_message(&m1).unwrap();
+        assert!(
+            store.newest_leaf(&s2.id, &m1.id).is_err(),
+            "cross-session leaf must fail"
+        );
+        assert!(store.path(&s2.id, Some(&m1.id)).unwrap().is_empty());
+
+        store
+            .update_session(&s1.id, |s| s.personality = "ghost".into())
+            .unwrap();
+        assert_eq!(store.clear_personality("ghost").unwrap(), 1);
+        assert!(store.session(&s1.id).unwrap().personality.is_empty());
+
+        let tr = Message::new(
+            &s1.id,
+            Some(m1.id.clone()),
+            Role::Tool,
+            vec![Part::ToolResult {
+                id: "c1".into(),
+                name: "shell".into(),
+                text: format!("[cut; read_result handle=\"{}\"]", m1.id),
+                ok: true,
+                handle: Some(m1.id.clone()),
+            }],
+        );
+        let blob_info = BlobInfo {
+            id: m1.id.clone(),
+            kind: "image".into(),
+            name: "img.png".into(),
+            size: 3,
+            caption: String::new(),
+        };
+        let mut imp_s = s1.clone();
+        imp_s.leaf = Some(tr.id.clone());
+        let imported = store
+            .import(
+                imp_s,
+                vec![m1.clone(), tr],
+                vec![],
+                vec![(blob_info, b"xyz".to_vec())],
+            )
+            .unwrap();
+        let path = store.path(&imported.id, imported.leaf.as_deref()).unwrap();
+        assert_eq!(path.len(), 2);
+        let Part::ToolResult {
+            handle: Some(h),
+            text,
+            ..
+        } = &path[1].parts[0]
+        else {
+            panic!("expected tool result")
+        };
+        assert_eq!(h, &path[0].id);
+        assert!(text.contains(&format!("read_result handle=\"{}\"", path[0].id)));
     }
 }
