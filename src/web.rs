@@ -78,9 +78,10 @@ async fn firecrawl(cfg: &Config, method: reqwest::Method, path: &str, body: Opti
     let mut request = local_client().request(method, format!("{}{path}", cfg.web.firecrawl_url.trim_end_matches('/')));
     if !cfg.web.firecrawl_key_file.is_empty() {
         let key = std::fs::read_to_string(expand(&cfg.web.firecrawl_key_file)).context("read web.firecrawl_key_file")?;
-        // Accept a bare token or a KEY=value env file.
-        let key = key.lines().find(|l| !l.trim().is_empty() && !l.starts_with('#')).unwrap_or("").trim();
-        request = request.bearer_auth(key.rsplit_once('=').map_or(key, |k| k.1).trim_matches(['"', '\'']));
+        // Accept a bare token (including base64 ending in '=') or a KEY=value env file.
+        let line = key.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("");
+        let token = parse_firecrawl_key(line);
+        request = request.bearer_auth(token);
     }
     if let Some(body) = body {
         request = request.json(&body);
@@ -90,6 +91,14 @@ async fn firecrawl(cfg: &Config, method: reqwest::Method, path: &str, body: Opti
         bail!("Firecrawl: {}", v["error"].as_str().unwrap_or("failed"));
     }
     Ok(v)
+}
+
+fn parse_firecrawl_key(line: &str) -> &str {
+    let stripped = match line.split_once('=') {
+        Some((k, v)) if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => v,
+        _ => line,
+    };
+    stripped.trim().trim_matches(['"', '\''])
 }
 
 pub async fn fetch(cfg: &Config, url: &str) -> Result<String> {
@@ -117,6 +126,7 @@ async fn plain_fetch_with(start: &str, mut allow: impl FnMut(usize, IpAddr) -> b
         let (url, addrs) = check_url_with(&next, |ip| allow(hop, ip)).await?;
         // Pin the checked addresses, so the name cannot resolve to something else for the request itself.
         let client = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(url.host_str().unwrap_or(""), &addrs)
             .user_agent("Mozilla/5.0 (X11; Linux x86_64)")
@@ -132,7 +142,12 @@ async fn plain_fetch_with(start: &str, mut allow: impl FnMut(usize, IpAddr) -> b
         if !status.is_success() {
             bail!("{url} answered {status}");
         }
-        let kind = response.headers().get("content-type").and_then(|c| c.to_str().ok()).unwrap_or("text/html").to_string();
+        let kind = response
+            .headers()
+            .get("content-type")
+            .and_then(|c| c.to_str().ok())
+            .unwrap_or("text/html")
+            .to_ascii_lowercase();
         if !["text/", "json", "xml"].iter().any(|k| kind.contains(k)) {
             bail!("{url} is {kind}, not a page");
         }

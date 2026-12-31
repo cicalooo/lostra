@@ -366,12 +366,17 @@ impl Store {
         Ok(q.query_map([session], message)?.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Clear a deleted personality from every session that referenced it.
+    pub fn clear_personality(&self, name: &str) -> Result<usize> {
+        Ok(self.db.execute("UPDATE sessions SET personality='' WHERE personality=?1", [name])?)
+    }
+
     /// The branch that ends at `leaf`, oldest first.
     pub fn path(&self, session: &str, leaf: Option<&str>) -> Result<Vec<Message>> {
         let mut q = self.db.prepare(
             "WITH RECURSIVE up(id, parent, depth) AS (
                SELECT id, parent, 0 FROM messages WHERE id=?2 AND session=?1
-               UNION ALL SELECT m.id, m.parent, up.depth+1 FROM messages m JOIN up ON m.id=up.parent WHERE up.depth < 100000)
+               UNION ALL SELECT m.id, m.parent, up.depth+1 FROM messages m JOIN up ON m.id=up.parent WHERE m.session=?1 AND up.depth < 100000)
              SELECT messages.* FROM up JOIN messages ON messages.id=up.id ORDER BY up.depth DESC",
         )?;
         Ok(q.query_map(params![session, leaf], message)?.collect::<rusqlite::Result<_>>()?)
@@ -379,6 +384,13 @@ impl Store {
 
     /// Follow the newest child down from a message, so stepping to a sibling shows its latest continuation.
     pub fn newest_leaf(&self, session: &str, from: &str) -> Result<String> {
+        let exists: Option<i64> = self
+            .db
+            .query_row("SELECT 1 FROM messages WHERE id=?1 AND session=?2", params![from, session], |r| r.get(0))
+            .optional()?;
+        if exists.is_none() {
+            bail!("no such message in this session");
+        }
         let mut newest: HashMap<String, String> = HashMap::new();
         for m in self.tree(session)? {
             if let Some(parent) = m.parent {
@@ -528,9 +540,10 @@ impl Store {
                 cur = *parents.get(id).context("the bundle refers to a missing item")?;
             }
         }
-        let mut ids: HashMap<String, String> = HashMap::new();
+        let mut msg_ids: HashMap<String, String> = HashMap::new();
+        let mut blob_ids: HashMap<String, String> = HashMap::new();
         for m in &messages {
-            ids.insert(m.id.clone(), new_id());
+            msg_ids.insert(m.id.clone(), new_id());
         }
         let map = |ids: &HashMap<String, String>, id: &str| ids.get(id).cloned().context("the bundle refers to a missing item");
         s.id = new_id();
@@ -543,29 +556,45 @@ impl Store {
                 let id = self.put_blob(&s.id, &info.kind, &info.name, &data)?;
                 written.push(id.clone());
                 self.set_caption(&id, &info.caption)?;
-                ids.insert(info.id, id);
+                blob_ids.insert(info.id, id);
             }
             for mut m in messages {
-                m.id = map(&ids, &m.id)?;
+                m.id = map(&msg_ids, &m.id)?;
                 m.session = s.id.clone();
-                m.parent = m.parent.map(|p| map(&ids, &p)).transpose()?;
+                m.parent = m.parent.map(|p| map(&msg_ids, &p)).transpose()?;
                 for part in &mut m.parts {
                     match part {
-                        Part::Image { blob, .. } => *blob = map(&ids, blob)?,
-                        Part::ToolResult { handle: Some(h), .. } => *h = map(&ids, h)?,
+                        Part::Image { blob, .. } => *blob = map(&blob_ids, blob)?,
+                        Part::ToolResult { handle: Some(h), text, .. } => {
+                            let old = h.clone();
+                            let new_h = msg_ids.get(&old).or_else(|| blob_ids.get(&old)).cloned().context("the bundle refers to a missing item")?;
+                            let old_needle = format!("read_result handle=\"{old}\"");
+                            if text.contains(&old_needle) {
+                                *text = text.replace(&old_needle, &format!("read_result handle=\"{new_h}\""));
+                            }
+                            *h = new_h;
+                        }
+                        Part::ToolResult { text, .. } => {
+                            for (old, new_id) in &msg_ids {
+                                let needle = format!("read_result handle=\"{old}\"");
+                                if text.contains(&needle) {
+                                    *text = text.replace(&needle, &format!("read_result handle=\"{new_id}\""));
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
                 self.insert_message(&m)?;
             }
             for mut c in compactions {
-                (c.id, c.session, c.upto) = (new_id(), s.id.clone(), map(&ids, &c.upto)?);
+                (c.id, c.session, c.upto) = (new_id(), s.id.clone(), map(&msg_ids, &c.upto)?);
                 self.db.execute(
                     "INSERT INTO compactions(id,session,kind,upto,summary,turns,saved,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                     params![c.id, c.session, c.kind, c.upto, c.summary, c.turns as i64, c.saved as i64, c.created],
                 )?;
             }
-            s.leaf = leaf.map(|l| map(&ids, &l)).transpose()?;
+            s.leaf = leaf.map(|l| map(&msg_ids, &l)).transpose()?;
             self.save_session(&s)?;
             tx.commit()?;
             Ok(s)

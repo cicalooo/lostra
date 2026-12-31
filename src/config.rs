@@ -424,6 +424,11 @@ impl Config {
         if !(1..=600).contains(&cfg.rea.startup_timeout_seconds) {
             bail!("rea.startup_timeout_seconds must be between 1 and 600");
         }
+        if cfg.security.unlock.is_empty()
+            || !cfg.security.unlock.iter().all(|u| matches!(u.as_str(), "keyring" | "passphrase"))
+        {
+            bail!("security.unlock must contain \"keyring\" and/or \"passphrase\"");
+        }
         Ok(cfg)
     }
 
@@ -457,7 +462,7 @@ impl Config {
                 }
             }
         }
-        std::fs::create_dir_all(path.parent().context("no parent")?)?;
+        private_dir(path.parent().context("no parent")?)?;
         write_private(&path, root.to_string().as_bytes())
     }
 
@@ -467,14 +472,19 @@ impl Config {
 
     pub fn personality_names(paths: &Paths) -> Vec<String> {
         Self::names_in(paths, "personalities")
+            .into_iter()
+            .filter(|n| !Self::RESERVED_PERSONALITY.contains(&n.as_str()))
+            .collect()
     }
 
     fn names_in(paths: &Paths, folder: &str) -> Vec<String> {
         let mut names = Vec::new();
         for entry in std::fs::read_dir(paths.config.join(folder)).into_iter().flatten().flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|e| e == "toml")
+            if path.is_file()
+                && path.extension().is_some_and(|e| e == "toml")
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && !stem.starts_with('.')
                 && !names.iter().any(|n| n == stem)
             {
                 names.push(stem.into());
@@ -527,15 +537,29 @@ impl Config {
 
     pub fn profile(paths: &Paths, name: &str) -> Result<Profile> {
         let table = Self::profile_table(paths, name)?;
-        table.try_into().with_context(|| format!("invalid profile {name}"))
+        let p: Profile = table.try_into().with_context(|| format!("invalid profile {name}"))?;
+        if p.ctx < 512 {
+            bail!("profile {name}: ctx must be at least 512");
+        }
+        if p.image_budget_px < 50_000 {
+            bail!("profile {name}: image_budget_px must be at least 50000");
+        }
+        if let Some(d) = p.draft_tokens
+            && !(1..=64).contains(&d)
+        {
+            bail!("profile {name}: draft_tokens must be between 1 and 64");
+        }
+        Ok(p)
     }
+
+    pub const RESERVED_PERSONALITY: &'static [&'static str] = &["new", "edit", "default", "off", "import", "export", "delete"];
 
     /// Where a personality is saved, below the config folder. The words /personality uses itself cannot be names.
     pub fn personality_file(name: &str) -> Result<String> {
         if name.is_empty() || name.starts_with('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)) {
             bail!("use letters, digits, dots and dashes for the personality name");
         }
-        if ["new", "edit", "default", "off"].contains(&name) {
+        if Self::RESERVED_PERSONALITY.contains(&name) {
             bail!("{name} is a command of /personality; choose another name");
         }
         Ok(format!("personalities/{name}.toml"))

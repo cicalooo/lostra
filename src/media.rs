@@ -247,7 +247,11 @@ pub fn kind(path: &Path) -> &'static str {
 }
 
 pub async fn file_parts(t: &Target<'_>, path: &Path, pages: &str, full: bool) -> Result<Vec<Part>> {
-    let size = tokio::fs::metadata(path).await.with_context(|| format!("open {}", path.display()))?.len();
+    let meta = tokio::fs::metadata(path).await.with_context(|| format!("open {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    let size = meta.len();
     match kind(path) {
         "image" if size > 100 << 20 => bail!("the image is larger than 100 MiB"),
         "image" => Ok(vec![image_part(t, &file_name(path), &tokio::fs::read(path).await?, full).await?]),

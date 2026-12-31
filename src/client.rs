@@ -56,8 +56,13 @@ impl Client {
         tokio::spawn(async move {
             while let Ok(Some(v)) = proto::read(&mut read).await {
                 if v["method"] == "event" {
-                    if let Ok(e) = serde_json::from_value(v["params"].clone()) {
-                        let _ = events_in.send(e);
+                    match serde_json::from_value(v["params"].clone()) {
+                        Ok(e) => {
+                            let _ = events_in.send(e);
+                        }
+                        Err(err) => {
+                            let _ = events_in.send(Event::Notice { text: format!("ignored unreadable daemon event: {err}") });
+                        }
                     }
                 } else if let Some(id) = v["id"].as_u64()
                     && let Some(tx) = answers.lock().unwrap().as_mut().and_then(|w| w.remove(&id))
@@ -78,7 +83,12 @@ impl Client {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.waiting.lock().unwrap().as_mut().context("lostrad closed the connection")?.insert(id, tx);
-        self.out.send(proto::request(id, method, params)).ok().context("lostrad closed the connection")?;
+        if self.out.send(proto::request(id, method, params)).is_err() {
+            if let Some(map) = self.waiting.lock().unwrap().as_mut() {
+                map.remove(&id);
+            }
+            bail!("lostrad closed the connection");
+        }
         rx.await.context("lostrad closed the connection")?
     }
 

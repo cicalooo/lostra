@@ -46,6 +46,9 @@ pub enum Event {
 
 pub async fn write(out: &mut (impl AsyncWrite + Unpin), v: &Value) -> Result<()> {
     let bytes = serde_json::to_vec(v)?;
+    if bytes.len() > MAX_FRAME as usize {
+        bail!("frame of {} bytes is too large", bytes.len());
+    }
     out.write_u32(bytes.len().try_into()?).await?;
     out.write_all(&bytes).await?;
     Ok(out.flush().await?)

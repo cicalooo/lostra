@@ -229,7 +229,11 @@ fn refuse_stub(text: &str) -> Result<()> {
 }
 
 fn read_text(path: &Path) -> Result<String> {
-    if std::fs::metadata(path)?.len() > MAX_OUTPUT {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        bail!("not a regular file");
+    }
+    if meta.len() > MAX_OUTPUT {
         bail!("the file is larger than 4 MiB; use grep or shell");
     }
     String::from_utf8(std::fs::read(path)?).map_err(|_| anyhow!("not a text file"))
@@ -457,8 +461,8 @@ fn file_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
             let limit = args["limit"].as_u64().unwrap_or(400) as usize;
             let total = text.lines().count();
             let mut out: String = text.lines().enumerate().skip(from - 1).take(limit).map(|(i, l)| format!("{:>5} {l}\n", i + 1)).collect();
-            if from - 1 + limit < total {
-                out.push_str(&format!("[{total} lines in total; continue with offset={}]", from + limit));
+            if from.saturating_sub(1).saturating_add(limit) < total {
+                out.push_str(&format!("[{total} lines in total; continue with offset={}]", from.saturating_add(limit)));
             }
             Ok(if out.is_empty() { format!("[nothing at line {from}; the file has {total} lines]") } else { out })
         }
@@ -467,9 +471,19 @@ fn file_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
             let mut rows: Vec<String> = std::fs::read_dir(&dir)?
                 .flatten()
                 .filter_map(|e| {
-                    let meta = e.metadata().ok()?;
+                    let path = e.path();
+                    if denied(cfg, &path) {
+                        return None;
+                    }
+                    let meta = std::fs::symlink_metadata(&path).ok()?;
                     let name = e.file_name().to_string_lossy().into_owned();
-                    Some(if meta.is_dir() { format!("{name}/") } else { format!("{name}  {} bytes", meta.len()) })
+                    Some(if meta.is_symlink() {
+                        format!("{name}@")
+                    } else if meta.is_dir() {
+                        format!("{name}/")
+                    } else {
+                        format!("{name}  {} bytes", meta.len())
+                    })
                 })
                 .collect();
             rows.sort();
@@ -526,7 +540,8 @@ fn file_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
             let offset = args["offset"].as_u64().unwrap_or(0) as usize;
             let page: String = text.chars().skip(offset).take(PAGE).collect();
             let total = text.chars().count();
-            let more = if offset + PAGE < total { format!("\n[continue with offset={}]", offset + PAGE) } else { String::new() };
+            let next = offset.saturating_add(PAGE);
+            let more = if next < total { format!("\n[continue with offset={next}]") } else { String::new() };
             Ok(format!("{page}{more}\n[{total} characters in total]"))
         }
         _ => bail!("there is no tool named {name:?}"),

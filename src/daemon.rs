@@ -43,6 +43,7 @@ struct Clients {
     unload: bool,
 }
 
+#[derive(Clone)]
 struct FileUndo {
     path: PathBuf,
     before: Option<(Vec<u8>, std::fs::Permissions)>,
@@ -126,7 +127,7 @@ pub async fn serve(paths: Paths) -> Result<()> {
         loop {
             tokio::time::sleep(Duration::from_secs(20)).await;
             let minutes = Config::load(&idle.paths).map_or(30, |c| c.security.idle_lock_minutes);
-            let quiet = lock(&idle.active).elapsed() > Duration::from_secs(minutes * 60);
+            let quiet = lock(&idle.active).elapsed() > Duration::from_secs(minutes.saturating_mul(60));
             // A turn that only waits for an answer must not keep the keys in memory for ever.
             let waiting: HashSet<String> = lock(&idle.approvals).values().map(|a| a.0.session.clone()).collect();
             let working = lock(&idle.turns).keys().any(|id| !waiting.contains(id));
@@ -139,7 +140,14 @@ pub async fn serve(paths: Paths) -> Result<()> {
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+                let (stream, _) = match accepted {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        eprintln!("lostrad: accept failed: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 tokio::spawn(daemon.clone().connection(stream));
             }
             _ = term.recv() => break,
@@ -199,7 +207,11 @@ impl Daemon {
             clients.open == 0 && std::mem::take(&mut clients.unload)
         };
         if unload {
-            self.unload().await;
+            // Re-check briefly so a fast reconnect does not get stopped by the closing window.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if lock(&self.clients).open == 0 {
+                self.unload().await;
+            }
         }
     }
 
@@ -220,7 +232,7 @@ impl Daemon {
         lock(&self.open).as_ref().map(|o| o.1.clone()).context("locked")
     }
 
-    fn lock_now(&self) {
+    fn lock_now(self: &Arc<Self>) {
         lock(&self.background).cancel();
         for turn in lock(&self.turns).values() {
             turn.cancel.cancel();
@@ -232,6 +244,12 @@ impl Daemon {
         // Running tasks drop their own handle to the store as they stop.
         if lock(&self.open).take().is_some() {
             self.emit(Event::Locked);
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let this = self.clone();
+            rt.spawn(async move {
+                this.engine.stop().await;
+            });
         }
     }
 
@@ -287,10 +305,18 @@ impl Daemon {
                     return Ok(Value::Null);
                 }
                 let secret = p["passphrase"].as_str().map(str::to_string);
-                let keyring = Config::load(&self.paths)?.security.unlock.iter().any(|u| u == "keyring");
+                let cfg_unlock = Config::load(&self.paths)?.security.unlock;
+                let allow_keyring = cfg_unlock.iter().any(|u| u == "keyring");
+                let allow_passphrase = cfg_unlock.is_empty() || cfg_unlock.iter().any(|u| u == "passphrase");
                 let key = tokio::task::spawn_blocking(move || match secret {
-                    Some(s) => vault.unlock(&s),
-                    None if keyring => vault.unlock_keyring(),
+                    Some(s) => {
+                        let hex_len = s.chars().filter(char::is_ascii_hexdigit).count();
+                        if !allow_passphrase && hex_len != 32 {
+                            bail!("passphrase unlock is disabled in security.unlock (use keyring or recovery code)");
+                        }
+                        vault.unlock(&s)
+                    }
+                    None if allow_keyring => vault.unlock_keyring(),
                     None => Err(anyhow!("a passphrase is needed")),
                 })
                 .await??;
@@ -391,6 +417,18 @@ impl Daemon {
                 lock(&db).update_session(id, |s| s.draft = p["text"].as_str().unwrap_or("").into())?;
                 Ok(Value::Null)
             }
+            "personality.clear" => {
+                let name = text_param(p, "name")?;
+                let affected = lock(&db).clear_personality(name)?;
+                if affected > 0 {
+                    for s in lock(&db).sessions()? {
+                        if s.personality.is_empty() {
+                            self.emit(Event::Session { data: s });
+                        }
+                    }
+                }
+                Ok(json!({"cleared": affected}))
+            }
             "session.delete" => {
                 self.idle_session(id)?;
                 lock(&self.background).cancel();
@@ -425,7 +463,12 @@ impl Daemon {
             "session.goto" => {
                 self.idle_session(id)?;
                 let store = lock(&db);
-                let leaf = store.newest_leaf(id, text_param(p, "message")?)?;
+                let msg_id = text_param(p, "message")?;
+                let m = store.message(msg_id)?;
+                if m.session != id {
+                    bail!("no such message");
+                }
+                let leaf = store.newest_leaf(id, msg_id)?;
                 self.changed(store.update_session(id, |s| s.leaf = Some(leaf))?)
             }
             // Make one message the end of the branch, so the next message starts a new one there.
@@ -463,74 +506,109 @@ impl Daemon {
                 if parts.is_empty() {
                     bail!("the message is empty");
                 }
-                self.idle_session(id)?;
+                let cancel = self.claim(id, scope(p))?;
                 let m = {
-                    let store = lock(&db);
-                    let is_edit = p["edit"].as_str().is_some();
-                    let parent = match p["edit"].as_str() {
-                        Some(old) => store.message(old)?.parent,
-                        None => store.session(id)?.leaf,
-                    };
-                    let m = Message::new(id, parent, Role::User, parts);
-                    store.add_message(&m)?;
-                    self.changed(store.update_session(id, |s| {
-                        s.draft.clear();
-                        if !is_edit && s.title == "New chat"
-                            && let Some(t) = quick_title(&m.parts)
-                        {
-                            s.title = t;
+                    let res = (|| -> Result<Message> {
+                        let store = lock(&db);
+                        let is_edit = p["edit"].as_str().is_some();
+                        let parent = match p["edit"].as_str() {
+                            Some(old) => {
+                                let prev = store.message(old)?;
+                                if prev.session != id {
+                                    bail!("no such message");
+                                }
+                                prev.parent
+                            }
+                            None => store.session(id)?.leaf,
+                        };
+                        let m = Message::new(id, parent, Role::User, parts);
+                        store.add_message(&m)?;
+                        self.changed(store.update_session(id, |s| {
+                            s.draft.clear();
+                            if !is_edit && s.title == "New chat"
+                                && let Some(t) = quick_title(&m.parts)
+                            {
+                                s.title = t;
+                            }
+                        })?)?;
+                        Ok(m)
+                    })();
+                    match res {
+                        Ok(m) => m,
+                        Err(e) => {
+                            self.release(id, Some(format!("{e:#}")));
+                            return Err(e);
                         }
-                    })?)?;
-                    m
+                    }
                 };
                 self.emit(Event::Message { session: id.into(), data: m });
-                self.start_turn(db, id, scope(p), None)
+                self.spawn_claimed_turn(db, id, cancel, None)
             }
             "regenerate" => {
-                self.idle_session(id)?;
                 let prof = p["profile"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
                 if let Some(ref name) = prof {
                     Config::profile(&self.paths, name)?;
                 }
-                {
+                let cancel = self.claim(id, scope(p))?;
+                let res = (|| -> Result<()> {
                     let store = lock(&db);
                     let mut m = store.message(text_param(p, "message")?)?;
+                    if m.session != id {
+                        bail!("no such message");
+                    }
+                    let mut seen = HashSet::new();
                     while m.role != Role::User {
+                        if !seen.insert(m.id.clone()) {
+                            bail!("message history contains a cycle");
+                        }
                         m = store.message(m.parent.as_deref().context("no request before this reply")?)?;
+                        if m.session != id {
+                            bail!("no such message");
+                        }
                     }
                     self.changed(store.update_session(id, |s| s.leaf = Some(m.id))?)?;
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    self.release(id, Some(format!("{e:#}")));
+                    return Err(e);
                 }
-                self.start_turn(db, id, scope(p), prof)
+                self.spawn_claimed_turn(db, id, cancel, prof)
             }
             "undo" => {
                 self.idle_session(id)?;
-                let entry = {
-                    let mut map = lock(&self.undos);
-                    let list = map.get_mut(id).context("there is no file edit to undo in this chat")?;
-                    match p["call_id"].as_str().filter(|s| !s.is_empty()) {
-                        Some(cid) => {
-                            let idx = list.iter().rposition(|u| u.call_id == cid).context("no recorded snapshot for that edit")?;
-                            list.remove(idx)
-                        }
-                        None => list.pop().context("there is no file edit to undo in this chat")?,
-                    }
+                let (idx, entry) = {
+                    let map = lock(&self.undos);
+                    let list = map.get(id).context("there is no file edit to undo in this chat")?;
+                    let idx = match p["call_id"].as_str().filter(|s| !s.is_empty()) {
+                        Some(cid) => list.iter().rposition(|u| u.call_id == cid).context("no recorded snapshot for that edit")?,
+                        None => list.len().checked_sub(1).context("there is no file edit to undo in this chat")?,
+                    };
+                    (idx, list[idx].clone())
                 };
-                match entry.before {
+                let action = match entry.before {
                     Some((bytes, perms)) => {
                         if let Some(parent) = entry.path.parent() {
                             std::fs::create_dir_all(parent)?;
                         }
                         write_private(&entry.path, &bytes)?;
                         std::fs::set_permissions(&entry.path, perms)?;
-                        Ok(json!({"path": entry.path, "action": "restored"}))
+                        "restored"
                     }
                     None => {
                         if entry.path.exists() {
                             std::fs::remove_file(&entry.path)?;
                         }
-                        Ok(json!({"path": entry.path, "action": "removed"}))
+                        "removed"
                     }
+                };
+                if let Some(list) = lock(&self.undos).get_mut(id)
+                    && idx < list.len()
+                    && list[idx].call_id == entry.call_id
+                {
+                    list.remove(idx);
                 }
+                Ok(json!({"path": entry.path, "action": action}))
             }
             "context" => self.context_breakdown(&db, id, p).await,
             // Takes effect at the next tool call of a running reply.
@@ -596,6 +674,9 @@ impl Daemon {
             "export" => {
                 let path = PathBuf::from(text_param(p, "path")?);
                 let (format, branch) = (text_param(p, "format")?.to_string(), p["branch"].as_bool().unwrap_or(false));
+                if !matches!(format.as_str(), "age" | "json" | "markdown") {
+                    bail!("unknown export format {format:?}; use age, json or markdown");
+                }
                 let passphrase = p["passphrase"].as_str().unwrap_or("").to_string();
                 if path.exists() {
                     bail!("{} already exists", path.display());
@@ -706,17 +787,19 @@ impl Daemon {
         self.emit(Event::TurnEnd { session: id.into(), error });
     }
 
-    fn start_turn(self: &Arc<Self>, db: Db, id: &str, scope: Scope, profile_override: Option<String>) -> Result<Value> {
-        let cancel = self.claim(id, scope)?;
+    fn spawn_claimed_turn(self: &Arc<Self>, db: Db, id: &str, cancel: CancellationToken, profile_override: Option<String>) -> Result<Value> {
         let (this, id) = (self.clone(), id.to_string());
         tokio::spawn(async move {
             let result = tokio::select! {
                 r = this.turn(&db, &id, profile_override) => r,
                 _ = cancel.cancelled() => Err(anyhow!("stopped")),
             };
-            // Keep what was already written when a reply is stopped or the engine fails.
+            // Keep what was already written when a reply is stopped or the engine fails, unless the vault locked.
+            let unlocked = lock(&this.open).is_some();
             let partial = lock(&this.turns).get(&id).map(|t| std::mem::take(&mut *lock(&t.partial)));
-            if let Some((reasoning, text)) = partial.filter(|p| !p.1.is_empty()) {
+            if unlocked
+                && let Some((reasoning, text)) = partial.filter(|p| !p.1.is_empty())
+            {
                 let mut parts = vec![Part::Text { text }];
                 if !reasoning.is_empty() {
                     parts.insert(0, Part::Reasoning { text: reasoning, secs: 0.0 });
@@ -725,7 +808,7 @@ impl Daemon {
             }
             let ok = result.is_ok();
             this.release(&id, result.err().map(|e| format!("{e:#}")));
-            if ok {
+            if ok && lock(&this.open).is_some() {
                 let token = CancellationToken::new();
                 std::mem::replace(&mut *lock(&this.background), token.clone()).cancel();
                 tokio::select! {
@@ -859,7 +942,12 @@ impl Daemon {
                 });
             })?;
         }
-        let s = lock(db).update_session(id, |s| s.ctx_tokens = (reply.prompt_tokens + reply.output_tokens) as usize)?;
+        let s = lock(db).update_session(id, |s| {
+            let total = (reply.prompt_tokens + reply.output_tokens) as usize;
+            if reply.prompt_tokens > 0 {
+                s.ctx_tokens = total;
+            }
+        })?;
         self.changed(s)?;
         Ok(reply.tools.clone())
     }
@@ -887,9 +975,10 @@ impl Daemon {
                 _ => Err("Error: the arguments are not a JSON object".to_string()),
             })
             .collect();
-        // Read-only calls next to each other run together; anything that writes or asks runs alone, in order.
+        // Read-only calls next to each other run together; anything that writes, runs MCP, or asks runs alone, in order.
         let together = |ctx: &tools::Ctx, i: usize| {
             parsed[i].is_ok()
+                && !calls[i].name.contains("__")
                 && !["write_file", "edit_file", "shell", "notes"].contains(&calls[i].name.as_str())
                 && self.allowed(ctx, &calls[i].name, parsed[i].as_ref().unwrap()) == Permission::Allow
         };
@@ -924,6 +1013,7 @@ impl Daemon {
         match tools::permission(&ctx.cfg, ctx.scope.mode, tool, args) {
             Permission::Deny => Permission::Deny,
             _ if !tools::outside(&ctx.cfg, tool, args).is_empty() => Permission::Ask,
+            Permission::Ask if ctx.scope.mode == Mode::Plan && tool.contains("__") => Permission::Ask,
             Permission::Ask if lock(&self.always).contains(&(ctx.session.clone(), Self::always_key(tool, args))) => Permission::Allow,
             p => p,
         }

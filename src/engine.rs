@@ -93,7 +93,14 @@ impl Reply {
             on(Delta::Text(t.into()));
         }
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
-            let index = call["index"].as_u64().unwrap_or(self.tools.len() as u64) as usize;
+            let has_id = call["id"].as_str().is_some_and(|i| !i.is_empty());
+            let index = call["index"].as_u64().map(|i| i as usize).unwrap_or_else(|| {
+                if !has_id && !self.tools.is_empty() {
+                    self.tools.len() - 1
+                } else {
+                    self.tools.len()
+                }
+            });
             if index > 63 {
                 bail!("engine sent too many tool calls");
             }
@@ -165,6 +172,16 @@ impl Client {
                 }
             }
             buffer.drain(..used);
+        }
+        if !finished && !buffer.is_empty() {
+            let line = String::from_utf8_lossy(&buffer).trim().to_string();
+            if let Some(data) = line.strip_prefix("data:").map(str::trim) {
+                if data == "[DONE]" {
+                    finished = true;
+                } else if !data.is_empty() {
+                    reply.apply(&serde_json::from_str(data).context("the engine sent bad JSON")?, &mut on)?;
+                }
+            }
         }
         if !finished && reply.finish.is_empty() {
             bail!("the engine stopped in the middle of a reply");
@@ -357,8 +374,8 @@ impl Supervisor {
 
     /// The running engine for a profile, started (or swapped in) if needed.
     pub async fn ensure(&self, cfg: &Config, name: &str, profile: &Profile) -> Result<Client> {
-        let stopping = self.stopping.lock().unwrap().clone();
         let mut running = self.running.lock().await;
+        let stopping = self.stopping.lock().unwrap().clone();
         if let Some(r) = running.as_mut() {
             if r.child.try_wait()?.is_none() && r.profile_name == name && launch_part(&r.profile) == launch_part(profile) {
                 return Ok(r.client.clone());
@@ -484,6 +501,7 @@ impl Supervisor {
         std::mem::take(&mut *self.stopping.lock().unwrap()).cancel();
         let mut running = self.running.lock().await;
         shutdown(running.take()).await;
+        let _ = std::fs::remove_file(self.paths.runtime.join("engine.key"));
         *self.failures.lock().unwrap() = (String::new(), 0);
         self.set(State::Stopped);
     }
@@ -491,13 +509,22 @@ impl Supervisor {
 
 fn keep_tail(out: impl AsyncRead + Unpin + Send + 'static, tail: Arc<StdMutex<VecDeque<String>>>) {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(out).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let mut tail = tail.lock().unwrap();
-            if tail.len() == 12 {
-                tail.pop_front();
+        let mut reader = BufReader::new(out);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    let line = line.trim_end_matches(['\r', '\n']);
+                    let mut tail = tail.lock().unwrap();
+                    if tail.len() == 12 {
+                        tail.pop_front();
+                    }
+                    tail.push_back(line.chars().take(400).collect());
+                }
             }
-            tail.push_back(line.chars().take(400).collect());
         }
     });
 }

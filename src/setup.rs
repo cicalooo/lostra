@@ -117,10 +117,17 @@ pub async fn pull(cfg: &Config, d: &Download) -> Result<()> {
         eprintln!("{} is already at {}", d.file, path.display());
         return Ok(());
     }
+    let rel = Path::new(&d.file);
+    if d.file.is_empty() || rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        bail!("invalid download file path {:?}", d.file);
+    }
     let http = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(20)).build()?;
     let (size, sha) = expected(&http, d).await?;
     let dir = download_dir(cfg)?;
-    std::fs::create_dir_all(&dir)?;
+    let dest = dir.join(rel);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let part = dir.join(format!("{}.part", d.file));
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&part)?;
     let mut have = file.metadata()?.len();
@@ -155,7 +162,7 @@ pub async fn pull(cfg: &Config, d: &Download) -> Result<()> {
         std::fs::remove_file(&part)?;
         bail!("{} did not match its checksum and was removed; run the command again", d.file);
     }
-    std::fs::rename(&part, dir.join(&d.file))?;
+    std::fs::rename(&part, dest)?;
     Ok(())
 }
 

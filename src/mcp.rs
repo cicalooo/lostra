@@ -1,5 +1,6 @@
 //! A stdio MCP client: newline-delimited JSON-RPC, tools only, with pagination and live catalog refresh.
-use crate::config::{Config, McpServer, expand};
+use crate::config::{McpServer, expand};
+use crate::engine::Group;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -14,6 +15,7 @@ const MAX_TOOL_PAGES: usize = 64;
 const STDERR_LINES: usize = 5;
 
 struct Server {
+    _group: Group,
     _child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
@@ -21,6 +23,21 @@ struct Server {
     next: u64,
     instructions: Option<String>,
     tools_dirty: bool,
+}
+
+enum CallError {
+    /// Server replied with a JSON-RPC error object; the connection is still healthy.
+    Rpc(anyhow::Error),
+    /// Transport/EOF/framing error; the server must be restarted on next call.
+    Transport(anyhow::Error),
+}
+
+impl From<CallError> for anyhow::Error {
+    fn from(e: CallError) -> Self {
+        match e {
+            CallError::Rpc(err) | CallError::Transport(err) => err,
+        }
+    }
 }
 
 fn stderr_tail(buf: &StdMutex<VecDeque<String>>) -> String {
@@ -40,9 +57,11 @@ impl Server {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("start {}", cfg.command))?;
+        let group = Group::of(&child);
         let stdin = child.stdin.take().context("no stdin")?;
         let lines = BufReader::new(child.stdout.take().context("no stdout")?).lines();
         let stderr = Arc::new(StdMutex::new(VecDeque::with_capacity(STDERR_LINES)));
@@ -63,7 +82,7 @@ impl Server {
                 }
             });
         }
-        let mut server = Server { _child: child, stdin, lines, stderr, next: 0, instructions: None, tools_dirty: false };
+        let mut server = Server { _group: group, _child: child, stdin, lines, stderr, next: 0, instructions: None, tools_dirty: false };
         let hello = json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "lostra", "version": env!("CARGO_PKG_VERSION")}});
         let init = server.call("initialize", hello).await?;
         server.instructions = init["instructions"].as_str().map(str::to_string).filter(|s| !s.trim().is_empty());
@@ -76,25 +95,27 @@ impl Server {
         Ok(self.stdin.flush().await?)
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    async fn call(&mut self, method: &str, params: Value) -> std::result::Result<Value, CallError> {
         self.next += 1;
         let id = self.next;
-        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await
+            .map_err(CallError::Transport)?;
         loop {
             let line = match self.lines.next_line().await {
                 Ok(Some(line)) => line,
-                Ok(None) => bail!("the MCP server exited{}", stderr_tail(&self.stderr)),
-                Err(e) => bail!("MCP read error: {e}{}", stderr_tail(&self.stderr)),
+                Ok(None) => return Err(CallError::Transport(anyhow::anyhow!("the MCP server exited{}", stderr_tail(&self.stderr)))),
+                Err(e) => return Err(CallError::Transport(anyhow::anyhow!("MCP read error: {e}{}", stderr_tail(&self.stderr)))),
             };
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
             if v.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
                 self.tools_dirty = true;
             } else if v.get("method").is_some() && v.get("id").is_some() {
                 let refuse = json!({"jsonrpc": "2.0", "id": v["id"], "error": {"code": -32601, "message": "not supported"}});
-                self.send(refuse).await?;
+                self.send(refuse).await.map_err(CallError::Transport)?;
             } else if v["id"] == json!(id) {
-                if let Some(e) = v.get("error") {
-                    bail!("{}", e["message"].as_str().unwrap_or("MCP error"));
+                if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+                    return Err(CallError::Rpc(anyhow::anyhow!("{}", e["message"].as_str().unwrap_or("MCP error"))));
                 }
                 return Ok(v["result"].clone());
             }
@@ -120,10 +141,15 @@ impl Server {
                         restart = true;
                         break;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(e.into()),
                 };
                 for t in page["tools"].as_array().into_iter().flatten() {
-                    let full = format!("{server_name}__{}", t["name"].as_str().unwrap_or(""));
+                    let raw_name = t["name"].as_str().unwrap_or("");
+                    if raw_name.is_empty() {
+                        problems.push(format!("{server_name}: tool with empty name skipped"));
+                        continue;
+                    }
+                    let full = format!("{server_name}__{raw_name}");
                     if !full.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c)) {
                         problems.push(format!("{full}: unusable tool name"));
                         continue;
@@ -159,14 +185,6 @@ pub struct Mcp {
 }
 
 impl Mcp {
-    pub async fn connect(cfg: &Config) -> Self {
-        let (servers, mut problems) = crate::rea::effective_mcp(cfg);
-        let mut mcp = Self::connect_servers(&servers).await;
-        problems.append(&mut mcp.problems);
-        mcp.problems = problems;
-        mcp
-    }
-
     pub async fn connect_servers(servers: &BTreeMap<String, McpServer>) -> Self {
         let mut mcp = Mcp::default();
         for (name, server) in servers {
@@ -231,7 +249,15 @@ impl Mcp {
                 fresh
             }
         };
-        let v = s.call("tools/call", json!({"name": tool, "arguments": args})).await?;
+        let v = match s.call("tools/call", json!({"name": tool, "arguments": args})).await {
+            Ok(v) => v,
+            Err(CallError::Rpc(e)) => {
+                // Keep the warm server alive on application-level JSON-RPC errors.
+                *slot = Some(s);
+                return Err(e);
+            }
+            Err(CallError::Transport(e)) => return Err(e),
+        };
         if s.tools_dirty {
             s.tools_dirty = false;
             if let Ok((specs, _)) = s.list_tools(server).await {

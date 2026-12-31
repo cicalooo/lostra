@@ -173,12 +173,10 @@ impl App {
                         .collect();
                     items.push(Item { label: "New template…".into(), detail: "save to prompts/".into(), value: "\u{0}new".into() });
                     self.pick("Prompt templates", "template", items);
-                } else if let Some(name) = arg.strip_prefix("new").map(str::trim) {
+                } else if arg == "new" || arg.starts_with("new ") {
+                    let name = arg.strip_prefix("new").map(str::trim).unwrap_or("");
                     if name.is_empty() {
                         self.prompt("New template name", "Letters, digits, dots and dashes.", "template-new", "", "", false);
-                    } else if !self.input.text.trim().is_empty() {
-                        Config::save_preset(&self.paths, name, &self.input.text)?;
-                        self.say(format!("Saved template {name}"));
                     } else {
                         self.open_write(WriteTarget::Template(name.to_string()))?;
                     }
@@ -221,6 +219,9 @@ impl App {
                     }
                     (name, "") => {
                         let name = if name == "off" { "" } else { name };
+                        if !name.is_empty() {
+                            Config::personality(&self.paths, name)?;
+                        }
                         let id = self.ensure_session().await?;
                         let said = if name.is_empty() { "This chat answers plainly".into() } else { format!("{name} answers from the next reply") };
                         self.send("session.update", json!({"session": id, "personality": name}), &said);
@@ -491,13 +492,16 @@ impl App {
             }
             "model" => self.select_profile(arg, true)?,
             "think" => {
-                let id = self.ensure_session().await?;
                 let next = match (arg, self.view.as_ref().map(|v| v.session.think.as_str())) {
                     ("", Some("high")) => "low",
                     ("", Some("low")) => "off",
                     ("", _) => "high",
                     (arg, _) => arg,
                 };
+                if !matches!(next, "high" | "low" | "off") {
+                    anyhow::bail!("use /think high, low or off");
+                }
+                let id = self.ensure_session().await?;
                 self.send("session.update", json!({"session": id, "think": next}), &format!("Thinking: {next}"));
             }
             "compact" if arg.is_empty() => self.send("compact", json!({"session": id.context("no chat is open")?}), ""),
@@ -652,7 +656,11 @@ impl App {
             "previous-branch" | "next-branch" => {
                 let at = self.rows.message_at(self.cursor).context("select a message first")?;
                 let v = self.view.as_ref().context("no chat is open")?;
-                let m = v.messages[..=at].iter().rev().find(|m| v.siblings.contains_key(&m.id)).context("there is only one version here")?.id.clone();
+                if v.messages.is_empty() {
+                    anyhow::bail!("no messages in this chat");
+                }
+                let end = at.min(v.messages.len() - 1);
+                let m = v.messages[..=end].iter().rev().find(|m| v.siblings.contains_key(&m.id)).context("there is only one version here")?.id.clone();
                 let step = if name == "next-branch" { 1 } else { -1 };
                 self.send("session.sibling", json!({"session": id, "message": m, "step": step}), "");
             }

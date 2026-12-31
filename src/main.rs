@@ -164,7 +164,13 @@ async fn run() -> Result<()> {
             let (format, passphrase) = match plain {
                 true if !setup::ask_yes("This file will be readable by anyone who gets it. Continue?")? => return Ok(()),
                 true => (if json_path { "json" } else { "markdown" }, String::new()),
-                false => ("age", setup::ask_secret("Passphrase for the file: ")?),
+                false => {
+                    let first = setup::ask_secret("Passphrase for the file: ")?;
+                    if first != setup::ask_secret("Again: ")? {
+                        bail!("the two passphrases differ");
+                    }
+                    ("age", first)
+                }
             };
             client
                 .call("export", json!({"session": session, "path": path, "format": format, "branch": branch, "passphrase": passphrase}))
@@ -283,8 +289,22 @@ async fn models(paths: &Paths, action: &str, name: Option<String>) -> Result<()>
         "rm" => {
             // Only Lostra's own download folder: files elsewhere may belong to other programs.
             let dir = setup::download_dir(&cfg)?;
+            let dir_real = dir.canonicalize().ok();
             let p = Config::profile(paths, &named()?)?;
-            for path in setup::needed(&p).into_iter().map(|f| dir.join(f)).filter(|f| f.exists()) {
+            for f in setup::needed(&p) {
+                let rel = std::path::Path::new(f);
+                if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                    continue;
+                }
+                let path = dir.join(rel);
+                if !path.exists() {
+                    continue;
+                }
+                if let Some(root) = &dir_real
+                    && path.canonicalize().ok().is_none_or(|real| !real.starts_with(root))
+                {
+                    continue;
+                }
                 if setup::ask_yes(&format!("Delete {}?", path.display()))? {
                     std::fs::remove_file(&path)?;
                 }
@@ -307,7 +327,16 @@ async fn ask(paths: &Paths, profile: Option<String>, mut prompt: String, resume:
         bail!("nothing to ask");
     }
     let (client, mut events) = open(paths).await?;
-    let latest = if resume { client.get::<Vec<Session>>("sessions", json!({})).await?.into_iter().max_by_key(|s| s.updated) } else { None };
+    let latest = if resume {
+        client
+            .get::<Vec<Session>>("sessions", json!({}))
+            .await?
+            .into_iter()
+            .filter(|s| !s.archived)
+            .max_by_key(|s| s.updated)
+    } else {
+        None
+    };
     let session = match latest {
         Some(s) => s.id,
         None => client.get::<Session>("session.create", json!({"profile": profile})).await?.id,
@@ -344,6 +373,21 @@ async fn ask(paths: &Paths, profile: Option<String>, mut prompt: String, resume:
             Event::TurnEnd { session: s, error } if s == session => {
                 println!();
                 return error.map_or(Ok(()), |e| bail!("{e}"));
+            }
+            Event::Resync => {
+                let status = client.call("status", json!({})).await?;
+                let still_busy = status["busy"].as_array().is_some_and(|b| b.iter().any(|x| x.as_str() == Some(session.as_str())));
+                if !still_busy {
+                    let v = client.call("session.get", json!({"session": session})).await?;
+                    if let Some(msgs) = v["messages"].as_array()
+                        && let Some(last) = msgs.last()
+                        && last["role"] == "assistant"
+                    {
+                        let m: Message = serde_json::from_value(last.clone())?;
+                        println!("\n[resynced]\n{}", m.text());
+                    }
+                    return Ok(());
+                }
             }
             _ => {}
         }

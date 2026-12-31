@@ -52,10 +52,22 @@ pub fn write(text: &str) {
 
 /// Empty the clipboard if it still holds `text`.
 pub fn clear(text: &str) {
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        write("");
+        return;
+    }
     if !matches!(read(), Clip::Text(now) if now == text) {
         return;
     }
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() || Command::new("wl-copy").arg("--clear").status().is_err() {
+    let cleared = std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && Command::new("wl-copy")
+            .arg("--clear")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    if !cleared {
         write("");
     }
 }

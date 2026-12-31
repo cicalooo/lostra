@@ -1830,18 +1830,22 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let height = form.height as usize;
     let at = rows.iter().position(|r| r.1 == Some(s.field)).unwrap_or(0);
-    // Keep the section's title in sight when its first setting is marked.
+    // Keep the section's title in sight when its first setting is marked, without ever inverting clamp bounds.
     let top = if s.field == 0 { 0 } else { at.saturating_sub(1) };
-    s.scroll = s.scroll.clamp((at + 1).saturating_sub(height), top).min(rows.len().saturating_sub(height));
+    let min_scroll = (at + 1).saturating_sub(height);
+    let max_scroll = rows.len().saturating_sub(height);
+    s.scroll = s.scroll.clamp(min_scroll.min(top), top).min(max_scroll);
     s.form_rows = rows.iter().skip(s.scroll).take(height).map(|r| r.1).collect();
     let more = rows.len() > s.scroll + height;
     for (y, (line, _)) in rows.iter().skip(s.scroll).take(height).enumerate() {
         frame.render_widget(line, Rect { y: form.y + y as u16, height: 1, ..form });
     }
-    let divider_w = about.width as usize;
-    let suffix = if more { " ┄ more below ┄" } else { "" };
-    let rule = format!("{}{suffix}", "─".repeat(divider_w.saturating_sub(suffix.chars().count())));
-    frame.render_widget(Line::styled(rule, muted), Rect { y: about.y, height: 1, ..about });
+    if about.height > 0 {
+        let divider_w = about.width as usize;
+        let suffix = if more { " ┄ more below ┄" } else { "" };
+        let rule = format!("{}{suffix}", "─".repeat(divider_w.saturating_sub(suffix.chars().count())));
+        frame.render_widget(Line::styled(rule, muted), Rect { y: about.y, height: 1, ..about });
+    }
     if let Some(f) = s.current() {
         let parts = f.key.parts();
         let is_mcp = parts.first().copied() == Some("mcp");

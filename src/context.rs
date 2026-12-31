@@ -71,7 +71,7 @@ pub fn active(path: &[Message], compactions: &[Compaction]) -> Active {
         match c.kind.as_str() {
             "cut" => a.cut = a.cut.max(end),
             "summary" if a.summary.as_ref().is_none_or(|s| end >= s.0) => a.summary = Some((end, c.summary.clone())),
-            "draft" => a.draft = Some((end, c.summary.clone())),
+            "draft" if a.draft.as_ref().is_none_or(|d| end >= d.0) => a.draft = Some((end, c.summary.clone())),
             _ => {}
         }
     }
@@ -159,9 +159,9 @@ pub fn build(path: &[Message], a: &Active, view: &View) -> Vec<Value> {
         for m in path[..start].iter().filter(|m| m.pinned) {
             system.push_str(&format!("\n\n# Pinned {} message\n{}", m.role.name(), m.text()));
         }
-        if !view.notes.is_empty() {
-            system.push_str(&format!("\n\n# Your notes\n{}", view.notes));
-        }
+    }
+    if !view.notes.is_empty() {
+        system.push_str(&format!("\n\n# Your notes\n{}", view.notes));
     }
     let mut out = vec![json!({"role": "system", "content": system})];
     if start > last_user && !path.is_empty() {
@@ -294,11 +294,6 @@ pub fn active_prompt(cfg: &Config, profile: &crate::config::Profile, session_pro
     }
 }
 
-/// The prompt the user chose: the profile's file, its text, the shared file, then the shared text.
-pub fn base_prompt(cfg: &Config, profile: &crate::config::Profile) -> anyhow::Result<String> {
-    active_prompt(cfg, profile, "").map(|p| p.0)
-}
-
 /// Project instruction files (`AGENTS.md`, `.lostra.md`) inside `cwd`, only when `cwd` is permitted by `scoped_cfg`.
 pub fn project_rules(scoped_cfg: &Config, cwd: Option<&std::path::Path>) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -397,13 +392,14 @@ mod tests {
             std::fs::write(&path, name).unwrap();
             path.display().to_string()
         };
-        assert!(base_prompt(&cfg, &prof).unwrap().starts_with("You are Lostra"));
+        let base = |cfg: &Config, prof: &crate::config::Profile| active_prompt(cfg, prof, "").map(|p| p.0);
+        assert!(base(&cfg, &prof).unwrap().starts_with("You are Lostra"));
         cfg.session.system_prompt_file = file("shared file");
-        assert_eq!(base_prompt(&cfg, &prof).unwrap(), "shared file");
+        assert_eq!(base(&cfg, &prof).unwrap(), "shared file");
         prof.system_prompt = Some("own text".into());
-        assert_eq!(base_prompt(&cfg, &prof).unwrap(), "own text");
+        assert_eq!(base(&cfg, &prof).unwrap(), "own text");
         prof.system_prompt_file = Some(file("own file"));
-        assert_eq!(base_prompt(&cfg, &prof).unwrap(), "own file");
+        assert_eq!(base(&cfg, &prof).unwrap(), "own file");
         let (chat_text, source) = active_prompt(&cfg, &prof, "chat override text").unwrap();
         assert_eq!((chat_text.as_str(), source.as_str()), ("chat override text", "chat override"));
         let mut plain = crate::store::Session::default();
@@ -433,7 +429,7 @@ mod tests {
         let at = |t: &str| salty.find(t).unwrap_or_else(|| panic!("{t} is missing"));
         assert!(at("Salty captain.") < at("Play it fully") && at("Play it fully") < at("out of character") && at("out of character") < at("plan mode"));
         prof.system_prompt_file = Some("/nonexistent/x.md".into());
-        assert!(base_prompt(&cfg, &prof).is_err(), "a missing file is reported, not skipped");
+        assert!(base(&cfg, &prof).is_err(), "a missing file is reported, not skipped");
     }
 
     #[test]

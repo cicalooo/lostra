@@ -204,11 +204,11 @@ impl Editor {
             let (mut from, mut used) = (start, 0);
             let mut word = start;
             for (i, g) in line.grapheme_indices(true) {
-                let w = g.width();
+                let w = if g == "\t" { 1 } else { g.width() };
                 if used + w > width.max(2) && g != " " {
                     let cut = if word > from { word } else { start + i };
                     out.push((from, cut));
-                    (from, used) = (cut, self.text[cut..start + i].width());
+                    (from, used) = (cut, self.display_width(&self.text[cut..start + i]));
                 }
                 used += w;
                 if g == " " {
@@ -221,20 +221,25 @@ impl Editor {
         out
     }
 
+    fn display_width(&self, s: &str) -> usize {
+        s.graphemes(true).map(|g| if g == "\t" { 1 } else { g.width() }).sum()
+    }
+
     /// Cursor position as (column, line) at this width.
     pub fn position(&self, width: usize) -> (usize, usize) {
         let lines = self.lines(width);
         let row = lines.iter().rposition(|l| l.0 <= self.cursor).unwrap_or(0);
-        (self.text[lines[row].0..self.cursor].width(), row)
+        (self.display_width(&self.text[lines[row].0..self.cursor]), row)
     }
 
     fn offset_in(&self, from: usize, to: usize, column: usize) -> usize {
         let mut used = 0;
         for (i, g) in self.text[from..to].grapheme_indices(true) {
-            if used + g.width() > column {
+            let w = if g == "\t" { 1 } else { g.width() };
+            if used + w > column {
                 return from + i;
             }
-            used += g.width();
+            used += w;
         }
         to
     }
@@ -267,7 +272,14 @@ impl Editor {
         let Some(&(from, to)) = (if down { lines.get(row + 1) } else { row.checked_sub(1).and_then(|r| lines.get(r)) }) else {
             return false;
         };
-        self.step(self.offset_in(from, to, column), select);
+        let mut target = self.offset_in(from, to, column);
+        // On a soft-wrapped line, `to == lines[row].0` maps back to the start of `row` in `position()`.
+        if !down && target == lines[row].0 && from < target
+            && let Some((prev_i, _)) = self.text[from..target].grapheme_indices(true).next_back()
+        {
+            target = from + prev_i;
+        }
+        self.step(target, select);
         true
     }
 }

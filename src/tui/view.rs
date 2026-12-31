@@ -110,6 +110,7 @@ pub struct Look<'a> {
     /// This message ends in thinking or tools and the next one goes on with them: they share one card.
     pub tight: bool,
     pub busy: bool,
+    pub show_images: bool,
     pub session_profile: &'a str,
 }
 
@@ -331,8 +332,12 @@ pub fn message_block(m: &Message, look: &Look) -> Doc {
                 s.body(markdown::plain(text, width, muted, "  ", muted));
             }
             Part::Image { blob, name, .. } => {
-                doc.rows.push(Line::styled(clip_width(&format!("▧ {name}"), width), Style::new().fg(t.tool)).into());
-                doc.rows.extend((0..THUMB_ROWS).map(|i| Row { image: Some((blob.clone(), i)), skip: DRAWN, ..Default::default() }));
+                if look.show_images {
+                    doc.rows.push(Line::styled(clip_width(&format!("▧ {name}"), width), Style::new().fg(t.tool)).into());
+                    doc.rows.extend((0..THUMB_ROWS).map(|i| Row { image: Some((blob.clone(), i)), skip: DRAWN, ..Default::default() }));
+                } else {
+                    doc.rows.push(Line::styled(clip_width(&format!("▧ {name} (images hidden)"), width), muted).into());
+                }
             }
             // An answered call is drawn with its result, a running one at the end of the chat.
             Part::ToolCall { id, name, args } => {
@@ -563,7 +568,7 @@ fn around(messages: &[Message], at: usize) -> (HashMap<&str, &str>, HashSet<&str
 
 /// Lay out the transcript, reusing finished messages that have not changed.
 pub fn layout(app: &mut App, width: usize) {
-    let look = (width, app.theme_name.clone(), app.show_thinking);
+    let look = (width, app.theme_name.clone(), app.show_thinking, app.cfg.ui.images);
     if app.cache_key != look {
         app.cache.clear();
         app.cache_key = look;
@@ -590,7 +595,7 @@ pub fn layout(app: &mut App, width: usize) {
             let next = shapes[i + 1..].iter().flatten().next().map(|s| s.0).or(live);
             let tight = shapes[i].is_some_and(|s| s.1) && next == Some(true);
             let (args, answered) = &near[i];
-            let look = Look { t: &app.theme, width, sibling, open: &open, args, answered, show_thinking: app.show_thinking, tight, busy, session_profile: &v.session.profile };
+            let look = Look { t: &app.theme, width, sibling, open: &open, args, answered, show_thinking: app.show_thinking, tight, busy, show_images: app.cfg.ui.images, session_profile: &v.session.profile };
             let block = if let Some((key, since, opening)) = anim {
                 let mut doc = message_block(m, &look);
                 let share = ease(since.elapsed(), FOLD_TIME);
@@ -709,9 +714,16 @@ fn draw_gate(f: &mut Frame, area: Rect, gate: &super::Gate, t: &Theme) {
             "Lostra is locked"
         }
     };
+    let rect = centered(area, 62, 13);
+    let inner = rect.inner(Margin::new(3, 1));
     let field = lines.len();
     if gate.recovery.is_none() {
-        lines.push(Line::styled(format!("› {}", "•".repeat(gate.input.text.chars().count())), Style::new().fg(t.accent)));
+        let before_chars = gate.input.text[..gate.input.cursor].chars().count();
+        let all_chars = gate.input.text.chars().count();
+        let avail = (inner.width as usize).saturating_sub(3);
+        let skip = before_chars.saturating_sub(avail);
+        let shown_n = all_chars.saturating_sub(skip).min(avail);
+        lines.push(Line::styled(format!("› {}", "•".repeat(shown_n)), Style::new().fg(t.accent)));
         lines.push(Line::default());
         lines.push(match (&gate.error, gate.working) {
             (_, true) => Line::styled("Working…", Style::new().fg(t.muted)),
@@ -719,14 +731,15 @@ fn draw_gate(f: &mut Frame, area: Rect, gate: &super::Gate, t: &Theme) {
             _ => Line::styled("Enter continues, Ctrl+Q quits", Style::new().fg(t.muted)),
         });
     }
-    let rect = centered(area, 62, 13);
-    let inner = rect.inner(Margin::new(3, 1));
     f.render_widget(framed(title, t.accent, t), rect);
     let text = Paragraph::new(lines.clone()).wrap(Wrap { trim: false });
     f.render_widget(text, inner);
     if gate.recovery.is_none() {
         let above = Paragraph::new(lines[..field].to_vec()).wrap(Wrap { trim: false }).line_count(inner.width) as u16;
-        let x = inner.x + 2 + gate.input.text.chars().count() as u16;
+        let before_chars = gate.input.text[..gate.input.cursor].chars().count();
+        let avail = (inner.width as usize).saturating_sub(3);
+        let cur_col = before_chars.min(avail) as u16;
+        let x = inner.x + 2 + cur_col;
         f.set_cursor_position(Position::new(x.min(inner.right().saturating_sub(1)), inner.y + above));
     }
 }
@@ -873,6 +886,9 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
     let t = app.theme;
     let inner = area.inner(Margin::new(2, 0));
     app.areas.transcript = inner;
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
     let prev_total = app.rows.total;
     layout(app, inner.width as usize);
     if !app.find_query.is_empty() && app.rows.total != prev_total {
@@ -948,10 +964,10 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
     }
     if !app.follow {
         let left = app.rows.total - (app.scroll + height).min(app.rows.total);
-        if left > 0 {
+        if left > 0 && inner.height > 0 {
             let text = format!(" {left} more ↓ ");
             let w = text.width() as u16;
-            let rect = Rect::new(inner.right().saturating_sub(w), inner.bottom() - 1, w, 1);
+            let rect = Rect::new(inner.right().saturating_sub(w), inner.bottom().saturating_sub(1), w, 1);
             f.render_widget(Line::styled(text, t.selected_style()), rect);
         }
     }
@@ -1185,8 +1201,8 @@ fn draw_input(f: &mut Frame, area: Rect, chips: u16, app: &mut App) {
     let chosen = t.selection_style(style);
     let lines = editor_lines(&app.input, width, skip, style, chosen);
     f.render_widget(Paragraph::new(lines), field);
-    if focused && matches!(app.overlay, Overlay::None) {
-        f.set_cursor_position(Position::new((field.x + x as u16).min(field.right()), field.y + (y - skip) as u16));
+    if focused && field.height > 0 && matches!(app.overlay, Overlay::None) {
+        f.set_cursor_position(Position::new((field.x + x as u16).min(field.right().saturating_sub(1)), field.y + y.saturating_sub(skip).min(field.height as usize - 1) as u16));
     }
 }
 
@@ -1195,9 +1211,7 @@ fn draw_hints(f: &mut Frame, main: Rect, below: Rect, app: &mut App) {
     let t = app.theme;
     let Some(found) = app.hints() else { return };
     let hints = &found.list;
-    let shown = hints.len().min(8);
     let marked = app.hint_index;
-    let skip = (marked.unwrap_or(0) + 1).saturating_sub(shown);
     let action = marked.and_then(|i| hints.get(i)).and_then(|h| h.action).or(found.action);
     let (usage, more) = match action {
         Some(a) => {
@@ -1215,9 +1229,16 @@ fn draw_hints(f: &mut Frame, main: Rect, below: Rect, app: &mut App) {
         Line::styled(more, Style::new().fg(t.text)),
     ])
     .wrap(Wrap { trim: true });
+    let available = below.y.saturating_sub(main.y);
+    if available < 4 {
+        return;
+    }
     let explain = text.line_count(inner_w.max(1)) as u16;
+    let max_rows = available.saturating_sub(explain + 3) as usize;
+    let shown = hints.len().min(8).min(max_rows);
+    let skip = (marked.unwrap_or(0) + 1).saturating_sub(shown.max(1));
     let rule = u16::from(shown > 0);
-    let height = (shown as u16 + rule + explain + 2).min(below.y.saturating_sub(main.y));
+    let height = (shown as u16 + rule + explain + 2).min(available);
     let rect = Rect { x: below.x + 1, y: below.y - height, width, height };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -1392,18 +1413,31 @@ fn draw_overlay(f: &mut Frame, area: Rect, app: &mut App) {
             if inner.height < 3 {
                 return;
             }
-            let shown = if p.secret { "•".repeat(p.input.text.chars().count()) } else { p.input.text.clone() };
+            let shown_full = if p.secret { "•".repeat(p.input.text.chars().count()) } else { p.input.text.clone() };
+            let cur_col = if p.secret { p.input.text[..p.input.cursor].chars().count() } else { p.input.text[..p.input.cursor].width() };
             let width = inner.width.saturating_sub(3) as usize;
-            // Show the end of a long value, where the cursor is.
-            let skip = shown.chars().count().saturating_sub(width);
-            let shown: String = shown.chars().skip(skip).collect();
-            f.render_widget(Line::from(vec![Span::styled("› ", Style::new().fg(t.accent)), Span::raw(shown.clone())]), Rect { y: inner.y + 1, height: 1, ..inner });
+            let start_col = cur_col.saturating_sub(width);
+            let mut used = 0usize;
+            let mut visible = String::new();
+            for ch in shown_full.chars() {
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if used < start_col {
+                    used += cw;
+                    continue;
+                }
+                if used - start_col + cw > width {
+                    break;
+                }
+                visible.push(ch);
+                used += cw;
+            }
+            f.render_widget(Line::from(vec![Span::styled("› ", Style::new().fg(t.accent)), Span::raw(visible)]), Rect { y: inner.y + 1, height: 1, ..inner });
             let hint_y = (inner.y + 3).min(inner.bottom().saturating_sub(1));
             f.render_widget(
                 Paragraph::new(p.hint.as_str()).style(Style::new().fg(t.muted)).wrap(Wrap { trim: false }),
                 Rect { y: hint_y, height: inner.bottom().saturating_sub(hint_y), ..inner },
             );
-            let before = if skip > 0 || p.secret { shown.width() } else { p.input.text[..p.input.cursor].width() };
+            let before = cur_col.saturating_sub(start_col);
             f.set_cursor_position(Position::new((inner.x + 2 + before as u16).min(inner.right().saturating_sub(1)), inner.y + 1));
         }
         Overlay::Write(w) => {
@@ -1474,7 +1508,7 @@ fn draw_overlay(f: &mut Frame, area: Rect, app: &mut App) {
                 "↑↓ move · Enter select · Esc cancel".into()
             };
             f.render_widget(Line::styled(clip_width(&footer, foot.width as usize), Style::new().fg(t.muted)), foot);
-            f.set_cursor_position(Position::new((query_row.x + 2 + p.query.text.width() as u16).min(query_row.right().saturating_sub(1)), query_row.y));
+            f.set_cursor_position(Position::new((query_row.x + 2 + p.query.text[..p.query.cursor].width() as u16).min(query_row.right().saturating_sub(1)), query_row.y));
         }
     }
 }

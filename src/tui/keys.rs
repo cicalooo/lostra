@@ -141,6 +141,7 @@ pub fn parse(text: &str) -> Result<Combo> {
             "enter" => KeyCode::Enter,
             "tab" => KeyCode::Tab,
             "esc" => KeyCode::Esc,
+            "backspace" => KeyCode::Backspace,
             "space" => KeyCode::Char(' '),
             "up" => KeyCode::Up,
             "down" => KeyCode::Down,
@@ -153,6 +154,11 @@ pub fn parse(text: &str) -> Result<Combo> {
             "delete" => KeyCode::Delete,
             _ => KeyCode::F(rest.strip_prefix('f').and_then(|n| n.parse().ok()).with_context(|| format!("unknown key {text:?}"))?),
         },
+    };
+    let (code, mods) = match code {
+        KeyCode::Char(c) if mods.contains(KeyModifiers::CONTROL) => (KeyCode::Char(c.to_ascii_lowercase()), mods),
+        KeyCode::Char(_) => (code, mods - KeyModifiers::SHIFT),
+        _ => (code, mods),
     };
     Ok((code, mods))
 }

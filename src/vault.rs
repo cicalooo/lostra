@@ -15,14 +15,40 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 use zeroize::{Zeroize, Zeroizing};
 
-/// 32 secret bytes at a fixed heap address, locked out of swap and wiped on drop.
-pub struct Key(Box<[u8; 32]>);
+/// 32 secret bytes in a dedicated memory page, locked out of swap and wiped on drop.
+/// Page isolation ensures dropping a temporary key never unlocks live keys on Linux.
+pub struct Key {
+    ptr: *mut u8,
+    len: usize,
+    locked: bool,
+}
+
+unsafe impl Send for Key {}
+unsafe impl Sync for Key {}
 
 impl Key {
-    fn new(bytes: [u8; 32]) -> Self {
-        let key = Key(Box::new(bytes));
-        unsafe { libc::mlock(key.0.as_ptr().cast(), 32) };
-        key
+    fn new(mut bytes: [u8; 32]) -> Self {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let len = if page > 0 { page as usize } else { 4096 }.max(32);
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(raw, libc::MAP_FAILED, "mmap failed for key page");
+        let ptr = raw.cast::<u8>();
+        let locked = unsafe { libc::mlock(ptr.cast(), len) } == 0;
+        unsafe {
+            libc::madvise(ptr.cast(), len, libc::MADV_DONTDUMP);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, 32);
+        }
+        bytes.zeroize();
+        Self { ptr, len, locked }
     }
     pub fn random() -> Self {
         let mut bytes = [0u8; 32];
@@ -33,7 +59,7 @@ impl Key {
         Self::new(bytes)
     }
     pub fn bytes(&self) -> &[u8; 32] {
-        &self.0
+        unsafe { &*self.ptr.cast::<[u8; 32]>() }
     }
     pub fn derive(&self, label: &str) -> Key {
         let mut out = [0u8; 32];
@@ -44,8 +70,14 @@ impl Key {
 
 impl Drop for Key {
     fn drop(&mut self) {
-        self.0.zeroize();
-        unsafe { libc::munlock(self.0.as_ptr().cast(), 32) };
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(self.ptr, 32);
+            slice.zeroize();
+            if self.locked {
+                libc::munlock(self.ptr.cast(), self.len);
+            }
+            libc::munmap(self.ptr.cast(), self.len);
+        }
     }
 }
 
@@ -171,7 +203,8 @@ impl Vault {
                 "recovery" if code.len() == 32 => code.as_bytes(),
                 _ => continue,
             };
-            let kek = kdf(secret, &B64.decode(&wrap.salt)?, Cost { m_kib: wrap.m_kib, passes: wrap.passes })?;
+            let Ok(salt) = B64.decode(&wrap.salt) else { continue };
+            let Ok(kek) = kdf(secret, &salt, Cost { m_kib: wrap.m_kib, passes: wrap.passes }) else { continue };
             if let Ok(key) = open(&kek, &wrap) {
                 return Ok(key);
             }
@@ -217,6 +250,9 @@ impl Vault {
             .arg(&self.path)
             .stderr(Stdio::null())
             .output()?;
+        if !out.status.success() {
+            bail!("desktop keyring lookup failed");
+        }
         let text = Zeroizing::new(String::from_utf8(out.stdout)?);
         let raw = Zeroizing::new(B64.decode(text.trim())?);
         open(&Key::new(raw.as_slice().try_into().context("damaged keyring entry")?), &wrap)

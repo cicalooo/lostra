@@ -72,7 +72,7 @@ fn inspect_ninfer(reader: &mut BufReader<File>, info: &mut ModelInfo) {
     if reader.read_exact(&mut len_buf).is_err() {
         return;
     }
-    let hdr_len = (u64::from_le_bytes(len_buf) as usize).min(8 << 20);
+    let hdr_len = usize::try_from(u64::from_le_bytes(len_buf)).unwrap_or(8 << 20).min(8 << 20);
     if hdr_len <= 16 {
         return;
     }
@@ -80,9 +80,8 @@ fn inspect_ninfer(reader: &mut BufReader<File>, info: &mut ModelInfo) {
     if reader.read_exact(&mut raw).is_err() {
         return;
     }
-    let needle = b"{\"components\":";
-    let Some(idx) = raw.windows(needle.len()).position(|w| w == needle) else { return };
-    let Some(Ok(root)) = serde_json::Deserializer::from_slice(&raw[idx..]).into_iter::<Value>().next() else { return };
+    let root = find_ninfer_json(&raw);
+    let Some(root) = root else { return };
     info.name = root["metadata"]["name"].as_str().map(str::to_string);
     let Some(components) = root["components"].as_object() else { return };
     let text_cfg = components.get("text").and_then(|c| c.get("config")).and_then(Value::as_object);
@@ -106,10 +105,24 @@ fn inspect_ninfer(reader: &mut BufReader<File>, info: &mut ModelInfo) {
         info.needs_ngram = components.contains_key("ngram");
     }
     info.vision = Some(components.contains_key("vision"));
-    info.spec = ["dflash2", "dflash", "dspark", "dspine", "dmtp", "mtp"]
+    info.spec = ["dflash2", "dflash", "dspark", "dspine", "dfly2", "eagle3", "dmtp", "mtp"]
         .into_iter()
         .find(|k| components.contains_key(*k))
         .map(str::to_string);
+}
+
+fn find_ninfer_json(raw: &[u8]) -> Option<Value> {
+    let mut pos = 0;
+    while let Some(rel) = raw[pos..].iter().position(|b| *b == b'{') {
+        let idx = pos + rel;
+        if let Some(Ok(v)) = serde_json::Deserializer::from_slice(&raw[idx..]).into_iter::<Value>().next()
+            && v.get("components").is_some_and(Value::is_object)
+        {
+            return Some(v);
+        }
+        pos = idx + 1;
+    }
+    None
 }
 
 fn read_u32(r: &mut impl Read) -> Option<u32> {
@@ -127,6 +140,7 @@ fn read_u64(r: &mut impl Read) -> Option<u64> {
 fn read_gguf_string(r: &mut (impl Read + Seek), max_len: u64) -> Option<String> {
     let len = read_u64(r)?;
     if len > max_len {
+        let _ = r.seek_relative(i64::try_from(len).ok()?);
         return None;
     }
     let mut buf = vec![0u8; len as usize];
@@ -135,6 +149,15 @@ fn read_gguf_string(r: &mut (impl Read + Seek), max_len: u64) -> Option<String> 
 }
 
 fn skip_gguf_value(r: &mut (impl Read + Seek), val_type: u32) -> Option<()> {
+    let mut budget = 1_000_000usize;
+    skip_gguf_value_inner(r, val_type, 0, &mut budget)
+}
+
+fn skip_gguf_value_inner(r: &mut (impl Read + Seek), val_type: u32, depth: usize, budget: &mut usize) -> Option<()> {
+    if depth > 8 || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
     let fixed = match val_type {
         0 | 1 | 7 => Some(1i64),
         2 | 3 => Some(2),
@@ -152,12 +175,12 @@ fn skip_gguf_value(r: &mut (impl Read + Seek), val_type: u32) -> Option<()> {
         }
         9 => {
             let elem = read_u32(r)?;
-            let count = read_u64(r)?;
-            if count > 1_000_000 {
+            let count = usize::try_from(read_u64(r)?).ok()?;
+            if count > *budget {
                 return None;
             }
             for _ in 0..count {
-                skip_gguf_value(r, elem)?;
+                skip_gguf_value_inner(r, elem, depth + 1, budget)?;
             }
             Some(())
         }
