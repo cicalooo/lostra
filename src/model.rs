@@ -13,6 +13,7 @@ pub struct ModelInfo {
     pub vision: Option<bool>,
     pub spec: Option<String>,
     pub needs_ngram: bool,
+    pub has_embedded_ngram: bool,
     pub max_ctx: Option<usize>,
     pub file_bytes: u64,
 }
@@ -96,6 +97,8 @@ fn inspect_ninfer(reader: &mut BufReader<File>, info: &mut ModelInfo) {
     let Some(components) = root["components"].as_object() else {
         return;
     };
+    let embedded_ngram = components.contains_key("ngram") || components.contains_key("engram");
+    info.has_embedded_ngram = embedded_ngram;
     let text_cfg = components
         .get("text")
         .and_then(|c| c.get("config"))
@@ -126,16 +129,15 @@ fn inspect_ninfer(reader: &mut BufReader<File>, info: &mut ModelInfo) {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_lowercase();
-        info.needs_ngram = components.contains_key("ngram")
-            || cfg.keys().any(|k| {
+        info.needs_ngram = !embedded_ngram
+            && (cfg.keys().any(|k| {
                 let k = k.to_lowercase();
                 k.contains("ngram") || k.contains("engram")
-            })
-            || ["flash_next", "qwen4", "deepseek_v4"]
+            }) || ["flash_next", "qwen4", "deepseek_v4", "hy4"]
                 .iter()
-                .any(|p| model_type.contains(p));
+                .any(|p| model_type.contains(p)));
     } else {
-        info.needs_ngram = components.contains_key("ngram");
+        info.needs_ngram = false;
     }
     info.vision = Some(components.contains_key("vision"));
     info.spec = [
@@ -475,6 +477,7 @@ mod tests {
                 Some(1_048_576)
             )
         );
+        assert!(!d.has_embedded_ngram);
 
         let moe = dir.path().join("qwen4.ninfer");
         write_ninfer(
@@ -488,14 +491,16 @@ mod tests {
                 m.is_moe,
                 m.vision,
                 m.spec.as_deref(),
-                m.needs_ngram
+                m.needs_ngram,
+                m.has_embedded_ngram
             ),
             (
                 Some(EngineKind::Ninfer),
                 Some(true),
                 Some(false),
                 Some("mtp"),
-                true
+                true,
+                false
             )
         );
 
@@ -512,6 +517,7 @@ mod tests {
                 n.vision,
                 n.spec.as_deref(),
                 n.needs_ngram,
+                n.has_embedded_ngram,
                 n.max_ctx
             ),
             (
@@ -520,9 +526,45 @@ mod tests {
                 Some(true),
                 Some("mtp"),
                 false,
+                false,
                 Some(1_048_576)
             )
         );
+
+        let hy4_embedded = dir.path().join("hy4-embedded.ninfer");
+        write_ninfer(
+            &hy4_embedded,
+            r#"{"components":{"dfly2":{},"engram":{},"text":{"config":{"model_type":"hy4_flash","n_routed_experts":512,"engram_head_dim":96,"max_position_embeddings":1048576}},"vision":{}},"metadata":{"name":"Hy4.1-flash-OrbitQuant-STQ-2bit"}}"#,
+        );
+        let h = inspect(&hy4_embedded);
+        assert_eq!(
+            (
+                h.engine,
+                h.is_moe,
+                h.vision,
+                h.spec.as_deref(),
+                h.has_embedded_ngram,
+                h.needs_ngram,
+                h.max_ctx
+            ),
+            (
+                Some(EngineKind::Ninfer),
+                Some(true),
+                Some(true),
+                Some("dfly2"),
+                true,
+                false,
+                Some(1_048_576)
+            )
+        );
+
+        let hy4_ext = dir.path().join("hy4-ext.ninfer");
+        write_ninfer(
+            &hy4_ext,
+            r#"{"components":{"dfly2":{},"text":{"config":{"model_type":"hy4_flash","n_routed_experts":512,"engram_head_dim":96,"max_position_embeddings":1048576}}},"metadata":{"name":"Hy4.1-flash"}}"#,
+        );
+        let hx = inspect(&hy4_ext);
+        assert!(!hx.has_embedded_ngram && hx.needs_ngram);
     }
 
     fn push_str(out: &mut Vec<u8>, s: &str) {

@@ -472,18 +472,17 @@ pub fn launch_args(
                 "--kv-capacity",
                 &ctx,
             ]);
+            let has_table = p.ngram_table.as_ref().is_some_and(|s| !s.is_empty());
             if let Some(table) = p.ngram_table.as_ref().filter(|s| !s.is_empty()) {
                 add(&[
                     "--ngram-table",
                     &cfg.find_model(table)?.display().to_string(),
                 ]);
-                add(&[
-                    "--ngram-residency",
-                    p.ngram_residency
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("disk"),
-                ]);
+            }
+            if let Some(res) = p.ngram_residency.as_ref().filter(|s| !s.is_empty()) {
+                add(&["--ngram-residency", res]);
+            } else if has_table {
+                add(&["--ngram-residency", "disk"]);
             }
             for (flag, value) in [
                 ("--expert-residency", &p.expert_residency),
@@ -981,6 +980,29 @@ mod tests {
             "the key must not show in the process list"
         );
         assert_eq!(secret_text(EngineKind::Ninfer, "K"), "api-key = K\n");
+
+        let hy4 = Profile {
+            ngram_table: None,
+            ngram_residency: Some("ram-hot".into()),
+            spec: Some("dfly2".into()),
+            draft_tokens: None,
+            ..prof.clone()
+        };
+        let hy4_args = launch_args(&cfg, &hy4, 47811, "SECRET", &secret)
+            .unwrap()
+            .join(" ");
+        for want in [
+            "--ngram-residency ram-hot",
+            "--expert-residency host",
+            "--spec dfly2",
+            "--vision",
+        ] {
+            assert!(hy4_args.contains(want), "{want} missing in {hy4_args}");
+        }
+        assert!(
+            !hy4_args.contains("--ngram-table"),
+            "embedded engram must not pass --ngram-table: {hy4_args}"
+        );
 
         let no_spec = Profile {
             spec: Some("none".into()),

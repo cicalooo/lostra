@@ -921,7 +921,7 @@ fn fields(engine: EngineKind) -> Vec<Field> {
             "N-gram table",
             &["ngram_table"],
             Kind::Table,
-            "The table Qwen4 looks words up in. It has to belong to the model.",
+            "External N-gram or Engram table file when not embedded in the model.",
         ));
     }
     if matches!(engine, Llama | Strata) {
@@ -969,7 +969,7 @@ fn fields(engine: EngineKind) -> Vec<Field> {
                 ("ram", "all of it in RAM"),
                 ("ram-hot", "the busy part in RAM"),
             ]),
-            "Where the n-gram table stays.",
+            "Where the N-gram or Engram table (external or embedded) stays.",
         ));
         all.push(f(
             SPEC,
@@ -1145,6 +1145,7 @@ pub struct State {
     fields: Vec<Field>,
     values: Table,
     base: Table,
+    embedded_ngram: bool,
     ask: Ask,
     list_area: Rect,
     list_scroll: usize,
@@ -1263,9 +1264,13 @@ fn open_browser(app: &mut App, dir: &Path, exts: &[&str], kind: Option<Kind>) {
                     .extension()
                     .is_some_and(|x| exts.contains(&x.to_string_lossy().to_lowercase().as_str()));
             let role_ok = match kind {
-                Some(Kind::Table) => lower.contains("ngram"),
+                Some(Kind::Table) => lower.contains("ngram") || lower.contains("engram"),
                 Some(Kind::Projector) => lower.contains("mmproj"),
-                Some(Kind::Model) => !lower.contains("ngram-table") && !lower.contains("mmproj"),
+                Some(Kind::Model) => {
+                    !lower.contains("ngram-table")
+                        && !lower.contains("engram-table")
+                        && !lower.contains("mmproj")
+                }
                 _ => true,
             };
             if ext_ok && role_ok {
@@ -1515,10 +1520,14 @@ fn model_files(cfg: &Config, engine: EngineKind, kind: Kind) -> Vec<(String, u64
         };
         name.ends_with(extension)
             && match kind {
-                Kind::Model => !name.contains("ngram-table") && !name.contains("mmproj"),
+                Kind::Model => {
+                    !name.contains("ngram-table")
+                        && !name.contains("engram-table")
+                        && !name.contains("mmproj")
+                }
                 Kind::DraftModel => !name.contains("mmproj"),
                 Kind::Projector => name.contains("mmproj"),
-                _ => name.contains("ngram"),
+                _ => name.contains("ngram") || name.contains("engram"),
             }
     };
     let mut out: Vec<(String, u64)> = Vec::new();
@@ -1682,6 +1691,7 @@ fn load(app: &mut App) {
     let prof_start = SETTINGS_PAGES.len();
     let pers_start = prof_start + s.names.len();
     if s.index < prof_start {
+        s.embedded_ngram = false;
         s.values = Table::try_from(&app.cfg).unwrap_or_default();
         s.base = DEFAULT_CONFIG.parse().unwrap_or_default();
         if SETTINGS_PAGES[s.index].0 == "mcp" {
@@ -1728,7 +1738,18 @@ fn load(app: &mut App) {
                 .or_insert(Value::Integer(1_000_000));
         }
         s.fields = fields(engine);
+        s.embedded_ngram = if engine == EngineKind::Ninfer {
+            s.values
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty())
+                .and_then(|m| app.cfg.find_model(m).ok())
+                .is_some_and(|p| model::inspect(&p).has_embedded_ngram)
+        } else {
+            false
+        };
     } else {
+        s.embedded_ngram = false;
         let slug = s.personalities[s.index - pers_start].0.clone();
         let p = Config::personality(&app.paths, &slug).unwrap_or_default();
         s.values = Table::try_from(&p).unwrap_or_default();
@@ -1845,7 +1866,8 @@ impl State {
                         .get("ngram_table")
                         .and_then(Value::as_str)
                         .unwrap_or("")
-                        .is_empty();
+                        .is_empty()
+                        && !self.embedded_ngram;
                 }
                 if f.key.eq_slice(&["draft_tokens"]) {
                     return match eng {
@@ -2755,26 +2777,35 @@ fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
             } else {
                 None
             };
-            let aux = real
-                .as_ref()
-                .filter(|_| info.needs_ngram)
-                .and_then(|p| model::sibling_aux(p, "ngram", "ninfer"));
-            let ngram_table_val = match aux {
-                Some(p) => {
-                    notes.push("n-gram table found".into());
-                    Some(Value::String(stored_model_path(&app.cfg, &p)))
-                }
-                None => {
-                    if info.needs_ngram {
-                        notes.push("pick n-gram table".into());
-                    }
-                    None
-                }
-            };
-            let ngram_res_val = if info.needs_ngram {
-                get(&base, &["ngram_residency"]).cloned()
+            let (ngram_table_val, ngram_res_val) = if info.has_embedded_ngram {
+                notes.push("embedded engram".into());
+                (None, None)
             } else {
-                None
+                let aux = real
+                    .as_ref()
+                    .filter(|_| info.needs_ngram)
+                    .and_then(|p| {
+                        model::sibling_aux(p, "ngram", "ninfer")
+                            .or_else(|| model::sibling_aux(p, "engram", "ninfer"))
+                    });
+                let table = match aux {
+                    Some(p) => {
+                        notes.push("n-gram table found".into());
+                        Some(Value::String(stored_model_path(&app.cfg, &p)))
+                    }
+                    None => {
+                        if info.needs_ngram {
+                            notes.push("pick n-gram table".into());
+                        }
+                        None
+                    }
+                };
+                let res = if info.needs_ngram {
+                    get(&base, &["ngram_residency"]).cloned()
+                } else {
+                    None
+                };
+                (table, res)
             };
             let spec_val = info.spec.clone().map(|s| {
                 notes.push(s.clone());
@@ -4566,6 +4597,33 @@ mod tests {
                 .kv_dtype
                 .is_none()
         );
+
+        // Embedded engram (Hy4.1-flash) keeps N-gram residency editable with no external table.
+        let hy4 = weights.join("hy4-flash.ninfer");
+        {
+            use std::io::Write;
+            let json = br#"{"components":{"dfly2":{},"engram":{},"text":{"config":{"model_type":"hy4_flash","n_routed_experts":512,"engram_head_dim":96,"max_position_embeddings":1048576}},"vision":{}},"metadata":{"name":"Hy4.1-flash"}}"#;
+            let hdr_len = (16 + json.len()) as u64;
+            let mut f = std::fs::File::create(&hy4).unwrap();
+            f.write_all(b"NINFER\x00\x04").unwrap();
+            f.write_all(&hdr_len.to_le_bytes()).unwrap();
+            f.write_all(json).unwrap();
+        }
+        let hy4_info = model::inspect(&hy4);
+        create_from_file(&mut app, "hy4-test", &hy4, &hy4_info).unwrap();
+        let hprof = Config::profile(&p, "hy4-test").unwrap();
+        assert_eq!(
+            (hprof.engine, hprof.vision, hprof.spec.as_deref()),
+            (EngineKind::Ninfer, true, Some("dfly2"))
+        );
+        assert!(hprof.ngram_table.is_none());
+        let st = app.profiles.as_ref().unwrap();
+        assert!(st.embedded_ngram);
+        let res_field = fields(EngineKind::Ninfer)
+            .into_iter()
+            .find(|f| f.key.eq_slice(&["ngram_residency"]))
+            .unwrap();
+        assert!(!st.is_inactive(&res_field, &app));
     }
 
     #[test]
