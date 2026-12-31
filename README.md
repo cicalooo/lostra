@@ -66,7 +66,8 @@ Press `F1` for all keys, type `/` for command hints, or press `Ctrl+K` to search
 | `Ctrl+K` | Command palette |
 | `Ctrl+F`, `Ctrl+G` | Search all chats, find in current chat |
 | `Ctrl+E` | Edit message in an external editor (desktop editor or `nano` by default) |
-| `Ctrl+O`, `Ctrl+V` / `Ctrl+Shift+V`, `/screenshot` | Attach file, paste text/image/path, capture screen region |
+| `Ctrl+O`, `Ctrl+V` / `Ctrl+Shift+V`, `/screenshot` | Attach file, attach copied file/image (`Ctrl+V`) or paste file location (`Ctrl+Shift+V`), capture screen region |
+| `Alt+P`, `Ctrl+Backspace` / `Ctrl+Delete` | Open full media preview (with frame scrubbing & playback for video), delete word backward/forward |
 | Mouse drag, `Ctrl+Shift+C` | Select and copy text in transcript or message box |
 | `Tab` | Switch focus between message box, chat, and sidebar |
 | `t`, `e`, `r`, `R`, `[` / `]`, `B`, `y`, `u` | In chat: fold cards, edit, regenerate, compare profile, switch branch, tree, copy, undo tool edit |

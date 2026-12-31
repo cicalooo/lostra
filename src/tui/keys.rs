@@ -229,10 +229,24 @@ pub const ACTIONS: &[Action] = &[
     ),
     c(
         "paste",
-        "ctrl+v ctrl+shift+v",
+        "ctrl+v",
         "",
-        "Paste text or an image",
-        "A long text becomes an attachment, and a file path attaches the file.",
+        "Paste text or attach copied files/images",
+        "Attaches copied files or clipboard images; pastes text (long text becomes an attachment).",
+    ),
+    c(
+        "paste-path",
+        "ctrl+shift+v",
+        "",
+        "Paste text or copied file location",
+        "Inserts copied file path(s) as text instead of attaching them.",
+    ),
+    c(
+        "preview",
+        "alt+p",
+        "",
+        "Open full media preview",
+        "Previews attached or inline images and videos full-screen (frame scrubbing & playback for video).",
     ),
     c(
         "copy-selection",
@@ -608,7 +622,7 @@ mod tests {
         );
         assert_eq!(
             (press('v', KeyModifiers::CONTROL), press('V', both)),
-            (Some("paste"), Some("paste"))
+            (Some("paste"), Some("paste-path"))
         );
         let map = Keymap::parse("[global]\npalette = \"f2\"\n").unwrap();
         assert_eq!(

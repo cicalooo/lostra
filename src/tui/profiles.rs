@@ -162,6 +162,27 @@ const APPEARANCE_SETTINGS: &[Field] = &[
     ),
     f(
         "Theme & surfaces",
+        "Inline media",
+        &["ui", "image_preview"],
+        Kind::Choice(&[
+            ("compact", "compact thumbnails & video poster"),
+            ("full", "full-width images & video filmstrip"),
+        ]),
+        "How images and videos render inline inside chat messages.",
+    ),
+    f(
+        "Theme & surfaces",
+        "Entry preview",
+        &["ui", "attachment_preview"],
+        Kind::Choice(&[
+            ("off", "chips only"),
+            ("compact", "compact preview strip above input"),
+            ("full", "large preview strip above input"),
+        ]),
+        "Preview attached clipboard images, image files, and videos above the input box.",
+    ),
+    f(
+        "Theme & surfaces",
         "Less motion",
         &["ui", "reduced_motion"],
         Kind::Switch,
@@ -3954,6 +3975,9 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
                     )
                 }
                 (Kind::CardText(_), _) => "(empty)".into(),
+                (Kind::Switch, Some(Value::Boolean(true))) if f.key.eq_slice(&["ui", "images"]) => {
+                    format!("● on · {}", app.image_protocol_name())
+                }
                 (_, Some(v)) => show(v),
                 (Kind::Switch, None) => "○ off".into(),
                 (Kind::Model, None) => "Choose a file".into(),

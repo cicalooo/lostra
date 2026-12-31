@@ -821,14 +821,37 @@ impl App {
             }
             "paste" => {
                 match tokio::task::spawn_blocking(clipboard::read).await? {
+                    Clip::Files(paths) => {
+                        for path in paths {
+                            self.attach(&path, "").await?;
+                        }
+                    }
                     Clip::Image(data) => {
                         let id = self.ensure_session().await?;
                         self.attach_call("clipboard image".into(), String::new(), json!({"session": id, "name": "clipboard.png", "data": B64.encode(data)}));
                     }
-                    Clip::Text(text) => self.paste(text).await?,
+                    Clip::Text(text) => self.paste_attach(text).await?,
                     Clip::Empty => self.say("The clipboard is empty"),
                 }
             }
+            "paste-path" => {
+                match tokio::task::spawn_blocking(clipboard::read).await? {
+                    Clip::Files(paths) => {
+                        self.paste_location(super::select::format_paths(&paths));
+                    }
+                    Clip::Text(text) => {
+                        let paths = super::select::pasted_paths(&text);
+                        if !paths.is_empty() {
+                            self.paste_location(super::select::format_paths(&paths));
+                        } else {
+                            self.paste_location(text);
+                        }
+                    }
+                    Clip::Image(_) => self.say("Clipboard holds an image (use Ctrl+V to attach)"),
+                    Clip::Empty => self.say("The clipboard is empty"),
+                }
+            }
+            "preview" => self.open_media_preview(),
             "screenshot" => {
                 let data = tokio::task::spawn_blocking(clipboard::screenshot).await??;
                 let id = self.ensure_session().await?;
@@ -1165,7 +1188,7 @@ impl App {
                 });
             }
             "expand" => {
-                if !self.toggle(self.cursor) {
+                if !self.toggle(self.cursor) && !self.open_media_at_row(self.cursor) {
                     self.say("There is nothing to open in this message");
                 }
             }

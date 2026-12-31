@@ -14,13 +14,21 @@ use syntect::parsing::SyntaxSet;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+#[derive(Clone, Debug)]
+pub struct InlineImage {
+    /// `(blob_id, col_offset, col_width)` slots rendered horizontally on row 0.
+    pub slots: Vec<(String, u16, u16)>,
+    pub row: u16,
+    pub height: u16,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Row {
     pub line: Line<'static>,
     /// Set on the header row of a code block: its number in the message, from 0.
     pub code: Option<usize>,
-    /// Blob id and row offset of an image drawn over this row.
-    pub image: Option<(String, u16)>,
+    /// Inline image(s) drawn over this row (and subsequent rows up to `height`).
+    pub image: Option<InlineImage>,
     /// The collapsible section this row belongs to, and whether it is the section's header.
     pub fold: Option<(std::rc::Rc<str>, bool)>,
     /// Continues the row above: one line of text that was wrapped here.

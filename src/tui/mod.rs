@@ -27,8 +27,8 @@ use editor::Editor;
 use futures_util::StreamExt;
 use keys::{Keymap, Scope, combo};
 use ratatui::layout::{Position, Rect};
-use ratatui_image::picker::Picker as ImagePicker;
-use select::{fuzzy, line_at, pasted_path, text_between, word_at};
+use ratatui_image::picker::{Picker as ImagePicker, ProtocolType};
+use select::{format_paths, fuzzy, line_at, pasted_path, pasted_paths, text_between, word_at};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -148,6 +148,22 @@ struct Write {
     drag: bool,
 }
 
+#[derive(Clone)]
+struct MediaSlide {
+    blob: String,
+    title: String,
+    detail: String,
+    source_path: Option<PathBuf>,
+    is_video: bool,
+}
+
+struct MediaView {
+    slides: Vec<MediaSlide>,
+    index: usize,
+    playing: bool,
+    last_tick: Instant,
+}
+
 enum Overlay {
     None,
     Write(Write),
@@ -156,6 +172,7 @@ enum Overlay {
         text: String,
         scroll: u16,
     },
+    Media(MediaView),
     Pick(Pick),
     Prompt(Prompt),
 }
@@ -167,6 +184,7 @@ struct Areas {
     transcript: Rect,
     input: Rect,
     input_field: Rect,
+    preview_thumbs: Vec<(Rect, usize)>,
     write_body: Rect,
     pick_area: Rect,
     pick_skip: usize,
@@ -186,7 +204,7 @@ enum Done {
         result: Result<Value>,
     },
     Hits(String, Vec<Hit>),
-    Image(String, Option<ratatui_image::protocol::Protocol>),
+    Image((String, u16, u16), Option<ratatui_image::protocol::Protocol>),
     Vram(Option<(u64, u64)>),
     Files(Vec<String>),
     PickedFile(Option<PathBuf>),
@@ -296,7 +314,7 @@ struct App {
     notice: Option<(String, bool, Instant)>,
     rows: view::Rows,
     cache: HashMap<CacheKey, Rc<view::Block_>>,
-    cache_key: (usize, String, bool, bool),
+    cache_key: (usize, String, bool, bool, String),
     /// Sections the user opened or closed, by message and part.
     folds: HashMap<String, bool>,
     /// The section that is opening or closing right now.
@@ -313,8 +331,8 @@ struct App {
     number: Option<usize>,
     follow: bool,
     picker: Option<ImagePicker>,
-    images: HashMap<String, Option<ratatui_image::protocol::Protocol>>,
-    wanted_images: Vec<String>,
+    images: HashMap<(String, u16, u16), Option<ratatui_image::protocol::Protocol>>,
+    wanted_images: Vec<(String, u16, u16)>,
     areas: Areas,
     frame: usize,
     last_key: (Option<&'static str>, Instant),
@@ -1163,6 +1181,10 @@ impl App {
     /// Read the settings again after they were changed here.
     fn reload_config(&mut self) -> Result<()> {
         let had_images = self.cfg.ui.images;
+        let had_img_prev = self.cfg.ui.image_preview.clone();
+        let had_att_prev = self.cfg.ui.attachment_preview.clone();
+        let had_theme = self.theme_name.clone();
+        let had_trans = self.cfg.ui.transparency.clone();
         self.cfg = Config::load(&self.paths)?;
         let theme = match theme::load_with(
             &self.paths,
@@ -1191,14 +1213,13 @@ impl App {
         };
         self.theme = theme;
         self.theme_name = self.cfg.ui.theme.clone();
-        if had_images != self.cfg.ui.images {
-            if self.cfg.ui.images {
-                self.picker = Some(
-                    ImagePicker::from_query_stdio().unwrap_or_else(|_| ImagePicker::halfblocks()),
-                );
-            } else {
-                self.picker = None;
-            }
+        self.sync_picker_bg();
+        if had_images != self.cfg.ui.images
+            || had_img_prev != self.cfg.ui.image_preview
+            || had_att_prev != self.cfg.ui.attachment_preview
+            || had_theme != self.theme_name
+            || had_trans != self.cfg.ui.transparency
+        {
             self.images.clear();
         }
         self.cache.clear();
@@ -1694,8 +1715,8 @@ impl App {
                     p.index = 0;
                 }
             }
-            Done::Image(id, image) => {
-                self.images.insert(id, image);
+            Done::Image(key, image) => {
+                self.images.insert(key, image);
             }
             Done::Vram(v) => self.vram = v,
             Done::Files(files) => {
@@ -1796,8 +1817,9 @@ impl App {
             return self.act(global.unwrap_or(""), "").await;
         }
         if !matches!(self.overlay, Overlay::None) {
-            if global == Some("paste") {
+            if matches!(global, Some("paste" | "paste-path")) {
                 return match tokio::task::spawn_blocking(clipboard::read).await? {
+                    Clip::Files(paths) => self.insert(format_paths(&paths)).await,
                     Clip::Text(text) => self.insert(text).await,
                     _ => Ok(()),
                 };
@@ -1851,7 +1873,7 @@ impl App {
                 (self.quit, self.detach) = (true, end == "detach");
                 return Ok(());
             }
-            Some("paste") => {
+            Some("paste" | "paste-path") => {
                 if let (Clip::Text(text), Some(g)) = (clipboard::read(), &mut self.gate) {
                     g.input.insert(text.trim());
                 }
@@ -1998,7 +2020,11 @@ impl App {
                     self.focus = Focus::Transcript;
                 }
             }
-            KeyCode::Backspace if self.input.cursor == 0 && !self.chips.is_empty() => {
+            KeyCode::Backspace
+                if self.input.cursor == 0
+                    && !self.chips.is_empty()
+                    && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.chips.pop();
             }
             KeyCode::Up | KeyCode::Down => {
@@ -2315,6 +2341,56 @@ impl App {
                 KeyCode::PageUp => *scroll = scroll.saturating_sub(15),
                 _ => self.overlay = Overlay::None,
             },
+            Overlay::Media(m) => match k.code {
+                KeyCode::Char('q') => self.overlay = Overlay::None,
+                KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('p') if !m.slides.is_empty() => {
+                    m.playing = false;
+                    m.index = if m.index == 0 {
+                        m.slides.len() - 1
+                    } else {
+                        m.index - 1
+                    };
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('n')
+                    if !m.slides.is_empty() =>
+                {
+                    m.playing = false;
+                    m.index = (m.index + 1) % m.slides.len();
+                }
+                KeyCode::Char(' ') if m.slides.len() > 1 => {
+                    m.playing = !m.playing;
+                    m.last_tick = Instant::now();
+                }
+                KeyCode::Char('o') => {
+                    let target = m
+                        .slides
+                        .get(m.index)
+                        .and_then(|s| s.source_path.clone().map(|p| (p, s.is_video)));
+                    match target {
+                        Some((path, is_video)) if path.is_file() => {
+                            let prog = if is_video && has_bin("mpv") {
+                                "mpv"
+                            } else {
+                                "xdg-open"
+                            };
+                            let spawned = std::process::Command::new(prog)
+                                .arg(&path)
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn();
+                            match spawned {
+                                Ok(_) => {
+                                    self.say(format!("Opening {}", crate::media::file_name(&path)))
+                                }
+                                Err(e) => self.fail(format!("{prog}: {e}")),
+                            }
+                        }
+                        _ => self.say("No local source file (only encrypted blob is stored)"),
+                    }
+                }
+                _ => {}
+            },
             Overlay::Prompt(p) if k.code == KeyCode::Enter => {
                 let (kind, about, text) = (p.kind, p.about.clone(), p.input.take());
                 self.overlay = Overlay::None;
@@ -2429,9 +2505,107 @@ impl App {
     fn set_theme(&mut self, name: &str) -> Result<()> {
         self.theme = theme::load_with(&self.paths, name, theme::Appearance::from_ui(&self.cfg.ui))?;
         self.theme_name = name.into();
+        self.sync_picker_bg();
+        if self.cfg.ui.transparency == "off" {
+            self.images.clear();
+        }
         self.cache.clear();
         self.live_doc = None;
         Ok(())
+    }
+
+    fn sync_picker_bg(&mut self) {
+        if let Some(picker) = &mut self.picker {
+            let bg = match (self.cfg.ui.transparency.as_str(), self.theme.background) {
+                ("off", ratatui::style::Color::Rgb(r, g, b)) => Some((r, g, b)),
+                _ => None,
+            };
+            picker.set_background_color(bg);
+        }
+    }
+
+    pub(super) fn image_protocol_name(&self) -> &'static str {
+        match self.picker.as_ref().map(ImagePicker::protocol_type) {
+            Some(ProtocolType::Kitty) => "kitty",
+            Some(ProtocolType::Sixel) => "sixel",
+            Some(ProtocolType::Iterm2) => "iterm2",
+            _ => "halfblocks",
+        }
+    }
+
+    fn chip_media_slides(&self) -> Vec<(usize, MediaSlide)> {
+        let mut out = Vec::new();
+        for (idx, chip) in self.chips.iter().enumerate() {
+            for slide in media_slides_from_parts(&chip.parts, &chip.label, chip.path.as_deref()) {
+                out.push((idx, slide));
+            }
+        }
+        out
+    }
+
+    fn open_media_slides(&mut self, slides: Vec<MediaSlide>, index: usize) {
+        if slides.is_empty() {
+            self.say("No images or videos to preview");
+            return;
+        }
+        self.overlay = Overlay::Media(MediaView {
+            index: index.min(slides.len() - 1),
+            slides,
+            playing: false,
+            last_tick: Instant::now(),
+        });
+    }
+
+    fn open_media_preview(&mut self) {
+        let chip_slides: Vec<MediaSlide> =
+            self.chip_media_slides().into_iter().map(|(_, s)| s).collect();
+        if !chip_slides.is_empty() {
+            self.open_media_slides(chip_slides, 0);
+            return;
+        }
+        if let Some(m) = self.selected() {
+            let slides = media_slides_from_parts(&m.parts, "media", None);
+            if !slides.is_empty() {
+                self.open_media_slides(slides, 0);
+                return;
+            }
+        }
+        if let Some(v) = &self.view {
+            for m in v.messages.iter().rev() {
+                let slides = media_slides_from_parts(&m.parts, "media", None);
+                if !slides.is_empty() {
+                    self.open_media_slides(slides, 0);
+                    return;
+                }
+            }
+        }
+        self.say("No images or videos to preview");
+    }
+
+    fn open_media_at_row(&mut self, row: usize) -> bool {
+        let Some((block, i)) = self.rows.locate(row) else {
+            return false;
+        };
+        let target_blob = block.doc.rows[i]
+            .image
+            .as_ref()
+            .and_then(|img| img.slots.first().map(|s| s.0.clone()));
+        let Some(msg_idx) = block.message else {
+            return false;
+        };
+        let Some(m) = self.view.as_ref().and_then(|v| v.messages.get(msg_idx)) else {
+            return false;
+        };
+        let slides = media_slides_from_parts(&m.parts, "media", None);
+        if slides.is_empty() {
+            return false;
+        }
+        let index = target_blob
+            .as_deref()
+            .and_then(|b| slides.iter().position(|s| s.blob == b))
+            .unwrap_or(0);
+        self.open_media_slides(slides, index);
+        true
     }
 
     fn preview_surfaces(&mut self, names: &[String]) -> Result<()> {
@@ -2802,17 +2976,26 @@ impl App {
 
     /// Text from the clipboard or a terminal paste goes to whatever is being typed in.
     async fn insert(&mut self, text: String) -> Result<()> {
+        let cleaned = || {
+            let paths = pasted_paths(&text);
+            if !paths.is_empty() {
+                format_paths(&paths)
+            } else {
+                text.clone()
+            }
+        };
         match (&mut self.gate, &mut self.overlay) {
             (Some(g), _) => g.input.insert(text.trim()),
             (_, Overlay::Write(w)) => {
+                let s = cleaned();
                 w.input
-                    .insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                    .insert(&s.replace("\r\n", "\n").replace('\r', "\n"));
                 w.follow_cursor = true;
                 w.warned = false;
             }
-            (_, Overlay::Prompt(p)) => p.input.insert(text.trim()),
+            (_, Overlay::Prompt(p)) => p.input.insert(cleaned().trim()),
             (_, Overlay::Pick(p)) => {
-                p.query.insert(text.trim());
+                p.query.insert(cleaned().trim());
                 p.index = 0;
                 if p.kind == "search" {
                     let (client, done, query) =
@@ -2836,14 +3019,25 @@ impl App {
                     return profiles::drop_file(self, path);
                 }
             }
-            _ => return self.paste(text).await,
+            // Bracketed paste (e.g. Ctrl+Shift+V in xfce4-terminal) inserts text/location without attaching.
+            _ => self.paste_location(cleaned()),
         }
         Ok(())
     }
 
-    async fn paste(&mut self, text: String) -> Result<()> {
-        if let Some(path) = pasted_path(&text) {
-            return self.attach(&path, "").await;
+    fn paste_location(&mut self, text: String) {
+        self.history.reset();
+        self.input.insert(&text);
+        self.draft_dirty = Some(Instant::now());
+    }
+
+    async fn paste_attach(&mut self, text: String) -> Result<()> {
+        let paths = pasted_paths(&text);
+        if !paths.is_empty() {
+            for path in paths {
+                self.attach(&path, "").await?;
+            }
+            return Ok(());
         }
         if text.chars().count() > 2000 {
             let label = format!("pasted text, {} lines", text.lines().count());
@@ -2858,9 +3052,7 @@ impl App {
                 path: None,
             });
         } else {
-            self.history.reset();
-            self.input.insert(&text);
-            self.draft_dirty = Some(Instant::now());
+            self.paste_location(text);
         }
         Ok(())
     }
@@ -3048,6 +3240,19 @@ impl App {
                     };
                     return Ok(());
                 }
+                Overlay::Media(m) if !m.slides.is_empty() => {
+                    m.playing = false;
+                    m.index = if up {
+                        if m.index == 0 {
+                            m.slides.len() - 1
+                        } else {
+                            m.index - 1
+                        }
+                    } else {
+                        (m.index + 1) % m.slides.len()
+                    };
+                    return Ok(());
+                }
                 Overlay::Pick(p) => {
                     p.index = if up {
                         p.index.saturating_sub(1)
@@ -3122,6 +3327,17 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(&(_, slide_idx)) = self
+                    .areas
+                    .preview_thumbs
+                    .iter()
+                    .find(|(rect, _)| rect.contains(at))
+                {
+                    let slides: Vec<MediaSlide> =
+                        self.chip_media_slides().into_iter().map(|(_, s)| s).collect();
+                    self.open_media_slides(slides, slide_idx);
+                    return Ok(());
+                }
                 if self.areas.sidebar.contains(at) {
                     self.input.clear_selection();
                     self.input_drag = false;
@@ -3245,11 +3461,15 @@ impl App {
                     (
                         r.fold.as_ref().is_some_and(|f| f.1),
                         r.code.and_then(|c| b.doc.codes.get(c)).cloned(),
+                        r.image.is_some(),
                     )
                 });
                 match found {
-                    Some((true, _)) => drop(self.toggle(row)),
-                    Some((_, Some(code))) => self.copy(code, "code block"),
+                    Some((true, _, _)) => drop(self.toggle(row)),
+                    Some((_, Some(code), _)) => self.copy(code, "code block"),
+                    Some((_, _, true)) => {
+                        self.open_media_at_row(row);
+                    }
                     // The focus stays, so typing after a click still goes to the message box. Tab goes to this row.
                     _ => self.move_cursor(row),
                 }
@@ -3260,13 +3480,32 @@ impl App {
     }
 
     fn load_images(&mut self) {
-        for id in std::mem::take(&mut self.wanted_images) {
-            self.images.insert(id.clone(), None);
+        let mut seen = HashSet::new();
+        let wanted: Vec<(String, u16, u16)> = std::mem::take(&mut self.wanted_images)
+            .into_iter()
+            .filter(|k| k.1 > 0 && k.2 > 0 && seen.insert(k.clone()))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        if self.images.len() > 96 {
+            let active_blob = match &self.overlay {
+                Overlay::Media(m) => m.slides.get(m.index).map(|s| s.blob.clone()),
+                _ => None,
+            };
+            self.images
+                .retain(|k, _| active_blob.as_deref() == Some(k.0.as_str()));
+        }
+        for key in wanted {
+            if self.images.contains_key(&key) {
+                continue;
+            }
+            self.images.insert(key.clone(), None);
             let Some(picker) = self.picker.clone().filter(|_| self.cfg.ui.images) else {
                 continue;
             };
             let (client, done) = (self.client.clone(), self.done.clone());
-            let width = self.areas.transcript.width.min(40);
+            let (id, cols, rows) = key.clone();
             tokio::spawn(async move {
                 let Ok(v) = client.call("blob", json!({"id": id})).await else {
                     return;
@@ -3276,19 +3515,21 @@ impl App {
                     picker
                         .new_protocol(
                             img,
-                            ratatui::layout::Size::new(width, 10),
+                            ratatui::layout::Size::new(cols.max(1), rows.max(1)),
                             ratatui_image::Resize::Fit(None),
                         )
                         .ok()
                 });
-                let _ = done.send(Done::Image(id, made.await.ok().flatten()));
+                let _ = done.send(Done::Image(key, made.await.ok().flatten()));
             });
         }
     }
 
     /// True while something on screen moves by itself.
     fn moving(&self) -> bool {
-        !self.busy_sessions.is_empty() || self.gate.as_ref().is_some_and(|g| g.working)
+        !self.busy_sessions.is_empty()
+            || self.gate.as_ref().is_some_and(|g| g.working)
+            || matches!(&self.overlay, Overlay::Media(m) if m.playing && m.slides.len() > 1)
     }
 
     /// True while something on screen needs smooth frames.
@@ -3323,9 +3564,11 @@ fn edit(e: &mut Editor, k: KeyEvent) -> bool {
     match k.code {
         KeyCode::Char('a') if ctrl => e.home(false),
         KeyCode::Char('w') if ctrl => e.delete_word(),
+        KeyCode::Char('h') if ctrl => e.delete_word(),
         KeyCode::Char('u') if ctrl => e.delete_to_start(),
         KeyCode::Char('b') if alt => e.word_left(shift),
         KeyCode::Char('f') if alt => e.word_right(shift),
+        KeyCode::Char('d') if alt => e.delete_word_forward(),
         KeyCode::Char(c) if !ctrl && !alt => e.insert(c.encode_utf8(&mut [0; 4])),
         KeyCode::Left if ctrl => e.word_left(shift),
         KeyCode::Right if ctrl => e.word_right(shift),
@@ -3335,6 +3578,7 @@ fn edit(e: &mut Editor, k: KeyEvent) -> bool {
         KeyCode::End => e.end(shift),
         KeyCode::Backspace if ctrl || alt => e.delete_word(),
         KeyCode::Backspace => e.backspace(),
+        KeyCode::Delete if ctrl || alt => e.delete_word_forward(),
         KeyCode::Delete => e.delete(),
         _ => return false,
     }
@@ -3614,10 +3858,10 @@ pub async fn run(
     enter_screen()?;
     let guard = Screen;
     app.enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
-    if app.cfg.ui.images {
-        app.picker =
-            Some(ImagePicker::from_query_stdio().unwrap_or_else(|_| ImagePicker::halfblocks()));
-    }
+    // Probe once before EventStream starts reading stdin; toggling ui.images later reuses this picker.
+    app.picker =
+        Some(ImagePicker::from_query_stdio().unwrap_or_else(|_| ImagePicker::halfblocks()));
+    app.sync_picker_bg();
     let mut screen =
         ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
     let mut keys = EventStream::new();
@@ -3640,6 +3884,15 @@ pub async fn run(
             app.drag_on();
         }
         app.frame = (app.born.elapsed().as_millis() / 110) as usize;
+        if let Overlay::Media(m) = &mut app.overlay
+            && m.playing
+            && !app.reduced
+            && m.slides.len() > 1
+            && m.last_tick.elapsed() >= Duration::from_millis(650)
+        {
+            m.index = (m.index + 1) % m.slides.len();
+            m.last_tick = Instant::now();
+        }
         let _ = execute!(std::io::stdout(), terminal::BeginSynchronizedUpdate);
         screen.draw(|f| view::draw(f, &mut app))?;
         let _ = execute!(std::io::stdout(), terminal::EndSynchronizedUpdate);
@@ -3775,6 +4028,67 @@ pub async fn run(
     Ok(())
 }
 
+fn media_slides_from_parts(
+    parts: &[Part],
+    fallback_label: &str,
+    source_path: Option<&Path>,
+) -> Vec<MediaSlide> {
+    let mut out = Vec::new();
+    let src = source_path.map(Path::to_path_buf);
+    let mut i = 0;
+    while i < parts.len() {
+        if let Part::Text { text } = &parts[i]
+            && let Some((vname, dur)) = view::parse_video_header(text)
+        {
+            let mut j = i + 1;
+            let mut frames = Vec::new();
+            while j + 1 < parts.len() {
+                if let (Part::Text { text: ts_text }, Part::Image { blob, w, h, .. }) =
+                    (&parts[j], &parts[j + 1])
+                    && let Some(ts) = view::parse_timestamp(ts_text)
+                {
+                    frames.push((blob.clone(), ts.to_string(), *w, *h));
+                    j += 2;
+                } else {
+                    break;
+                }
+            }
+            if !frames.is_empty() {
+                let total = frames.len();
+                for (k, (blob, ts, w, h)) in frames.into_iter().enumerate() {
+                    out.push(MediaSlide {
+                        blob,
+                        title: vname.to_string(),
+                        detail: format!("frame {}/{total} · {ts} / {dur} · {w}×{h}", k + 1),
+                        source_path: src.clone(),
+                        is_video: true,
+                    });
+                }
+                i = j;
+                continue;
+            }
+        }
+        if let Part::Image { blob, name, w, h } = &parts[i] {
+            let is_video = src
+                .as_deref()
+                .is_some_and(|p| crate::media::kind(p) == "video");
+            out.push(MediaSlide {
+                blob: blob.clone(),
+                title: if name.is_empty() {
+                    fallback_label.to_string()
+                } else {
+                    name.clone()
+                },
+                detail: format!("{w}×{h}"),
+                source_path: src.clone(),
+                is_video,
+            });
+        }
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3830,6 +4144,7 @@ mod tests {
                 tight: false,
                 busy: false,
                 show_images: true,
+                full_media: false,
                 session_profile: "",
                 speaker: "",
             };
@@ -3898,6 +4213,7 @@ mod tests {
             tight: false,
             busy: false,
             show_images: true,
+            full_media: false,
             session_profile: "",
             speaker: "",
         };
@@ -3985,5 +4301,20 @@ mod tests {
                 gui: false
             })
         );
+    }
+
+    #[test]
+    fn edit_handles_ctrl_h_ctrl_backspace_ctrl_delete_and_alt_d() {
+        let mut e = Editor::default();
+        e.set("one two three four".into());
+        assert!(edit(&mut e, KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL)));
+        assert_eq!(e.text, "one two three ");
+        assert!(edit(&mut e, KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL)));
+        assert_eq!(e.text, "one two ");
+        e.cursor = 0;
+        assert!(edit(&mut e, KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL)));
+        assert_eq!(e.text, " two ");
+        assert!(edit(&mut e, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT)));
+        assert_eq!(e.text, " ");
     }
 }

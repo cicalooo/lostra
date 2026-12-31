@@ -107,6 +107,10 @@ pub struct Ui {
     pub reduced_motion: bool,
     pub send_key: String,
     pub images: bool,
+    #[serde(default = "compact_mode")]
+    pub image_preview: String,
+    #[serde(default = "compact_mode")]
+    pub attachment_preview: String,
     pub copy_on_select: bool,
     #[serde(default)]
     pub bell: bool,
@@ -115,6 +119,9 @@ pub struct Ui {
 }
 fn off_mode() -> String {
     "off".into()
+}
+fn compact_mode() -> String {
+    "compact".into()
 }
 fn one() -> f64 {
     1.0

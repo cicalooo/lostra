@@ -204,6 +204,13 @@ impl Editor {
         let from = self.word_before();
         self.cut(from, self.cursor);
     }
+    pub fn delete_word_forward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let to = self.word_after();
+        self.cut(self.cursor, to);
+    }
     pub fn delete_to_start(&mut self) {
         if self.delete_selection() {
             return;
@@ -454,5 +461,28 @@ mod tests {
             0,
             "up arrow must land on row 0, not stay on row 1"
         );
+    }
+
+    #[test]
+    fn delete_word_backward_and_forward() {
+        let mut e = Editor::default();
+        e.set("héllo  wörld foo".into());
+        e.cursor = "héllo  ".len();
+        e.delete_word_forward();
+        assert_eq!(e.text, "héllo   foo");
+        e.delete_word_forward();
+        assert_eq!(e.text, "héllo  ");
+        e.delete_word_forward(); // at end
+        assert_eq!(e.text, "héllo  ");
+        e.delete_word();
+        assert_eq!(e.text, "");
+        e.delete_word(); // at start
+        assert_eq!(e.text, "");
+        e.set("alpha beta gamma".into());
+        e.anchor = Some(6);
+        e.cursor = 10;
+        e.delete_word_forward();
+        assert_eq!(e.text, "alpha  gamma");
+        assert_eq!(e.cursor, 6);
     }
 }

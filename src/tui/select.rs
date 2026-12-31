@@ -39,6 +39,30 @@ pub(super) fn pasted_path(text: &str) -> Option<PathBuf> {
     decoded.is_file().then_some(decoded)
 }
 
+/// If every non-empty line (1..=32) resolves to an existing file path, return all of them.
+pub(super) fn pasted_paths(text: &str) -> Vec<PathBuf> {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() || lines.len() > 32 {
+        return Vec::new();
+    }
+    lines.into_iter().map(pasted_path).collect::<Option<Vec<_>>>().unwrap_or_default()
+}
+
+pub(super) fn format_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| {
+            let s = p.display().to_string();
+            if s.chars().any(char::is_whitespace) {
+                format!("'{}'", s.replace('\'', "'\\''"))
+            } else {
+                s
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(super) fn text_between(rows: &view::Rows, (r0, c0): (usize, usize), (r1, c1): (usize, usize)) -> String {
     use unicode_width::UnicodeWidthChar;
     let mut out = String::new();
@@ -164,6 +188,15 @@ mod tests {
         }
         assert_eq!(pasted_path("/no/such/file"), None);
         assert_eq!(pasted_path("hello"), None);
+        let file2 = dir.path().join("other's.txt");
+        std::fs::write(&file2, "").unwrap();
+        let both = format!("file://{}\n{}", raw.replace(' ', "%20"), file2.display());
+        assert_eq!(pasted_paths(&both), vec![file.clone(), file2.clone()]);
+        assert!(pasted_paths(&format!("{raw}\nhello")).is_empty());
+        assert_eq!(
+            format_paths(&[file.clone(), file2.clone()]),
+            format!("'{}' {}", file.display(), file2.display())
+        );
         let items: Vec<Item> = ["src/main.rs", "README.md"].map(|l| Item { label: l.into(), detail: String::new(), value: l.into() }).into();
         assert_eq!(fuzzy("mnrs", &items), [0]);
         assert_eq!(fuzzy("", &items), [0, 1]);

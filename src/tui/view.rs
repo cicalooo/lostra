@@ -19,7 +19,9 @@ use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
 pub const SPINNER: [&str; 8] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇", "⠏", "⠹"];
-const THUMB_ROWS: u16 = 10;
+const THUMB_ROWS_COMPACT: u16 = 10;
+const THUMB_ROWS_FULL: u16 = 24;
+const FILMSTRIP_ROWS: u16 = 12;
 /// How much of the model's thinking shows while it thinks.
 const LIVE_THINKING: usize = 16;
 pub const FOLD_TIME: Duration = Duration::from_millis(160);
@@ -147,6 +149,7 @@ pub struct Look<'a> {
     pub tight: bool,
     pub busy: bool,
     pub show_images: bool,
+    pub full_media: bool,
     pub session_profile: &'a str,
     pub speaker: &'a str,
 }
@@ -400,8 +403,97 @@ pub fn message_block(m: &Message, look: &Look) -> Doc {
         });
     }
     let calls = m.parts.iter().any(|p| matches!(p, Part::ToolCall { .. }));
-    for (i, part) in m.parts.iter().enumerate() {
+    let mut i = 0;
+    while i < m.parts.len() {
+        let part = &m.parts[i];
         let key: Rc<str> = format!("{}/{i}", m.id).into();
+        if let Part::Text { text } = part
+            && let Some((vname, dur)) = parse_video_header(text)
+        {
+            let mut j = i + 1;
+            let mut frames: Vec<(&str, &str, u32, u32)> = Vec::new();
+            while j + 1 < m.parts.len() {
+                if let (Part::Text { text: ts_text }, Part::Image { blob, w, h, .. }) =
+                    (&m.parts[j], &m.parts[j + 1])
+                    && let Some(ts) = parse_timestamp(ts_text)
+                {
+                    frames.push((ts, blob.as_str(), *w, *h));
+                    j += 2;
+                } else {
+                    break;
+                }
+            }
+            if !frames.is_empty() {
+                let mut head = vec![Span::styled(
+                    clip_width(
+                        &format!("▶ {vname} · {dur} · {} frames", frames.len()),
+                        width.saturating_sub(22),
+                    ),
+                    Style::new().fg(t.tool).add_modifier(Modifier::BOLD),
+                )];
+                justify(
+                    &mut head,
+                    Span::styled("Enter/click: preview", muted),
+                    width,
+                );
+                doc.rows.push(Line::from(head).into());
+                if !look.show_images {
+                    doc.rows.push(
+                        Line::styled("  (media hidden)", muted).into(),
+                    );
+                } else if !look.full_media {
+                    let img_w = (width as u16).min(44);
+                    let first = frames[0].1;
+                    doc.rows.extend((0..THUMB_ROWS_COMPACT).map(|r| Row {
+                        image: Some(markdown::InlineImage {
+                            slots: vec![(first.to_string(), 0, img_w)],
+                            row: r,
+                            height: THUMB_ROWS_COMPACT,
+                        }),
+                        skip: DRAWN,
+                        ..Default::default()
+                    }));
+                } else {
+                    let chosen: Vec<usize> = pick_indices(frames.len(), 4);
+                    let cols = if width >= 72 && chosen.len() > 2 {
+                        chosen.len().min(4)
+                    } else {
+                        chosen.len().min(2)
+                    };
+                    let gap = 2u16;
+                    let slot_w = (width as u16)
+                        .saturating_sub(gap * (cols.saturating_sub(1) as u16))
+                        / (cols.max(1) as u16);
+                    for chunk in chosen.chunks(cols.max(1)) {
+                        let mut cap_spans = Vec::new();
+                        let mut slots = Vec::new();
+                        for (pos, &fi) in chunk.iter().enumerate() {
+                            let (ts, blob, _, _) = frames[fi];
+                            if pos > 0 {
+                                cap_spans.push(Span::raw(" ".repeat(gap as usize)));
+                            }
+                            let label = format!("{:<w$}", clip_width(ts, slot_w as usize), w = slot_w as usize);
+                            cap_spans.push(Span::styled(label, muted));
+                            let x_off = (pos as u16) * (slot_w + gap);
+                            slots.push((blob.to_string(), x_off, slot_w));
+                        }
+                        doc.rows.push(Line::from(cap_spans).into());
+                        doc.rows.extend((0..FILMSTRIP_ROWS).map(|r| Row {
+                            image: Some(markdown::InlineImage {
+                                slots: slots.clone(),
+                                row: r,
+                                height: FILMSTRIP_ROWS,
+                            }),
+                            skip: DRAWN,
+                            ..Default::default()
+                        }));
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
         match part {
             Part::Reasoning { text, secs } => {
                 let mut s = Section {
@@ -466,17 +558,34 @@ pub fn message_block(m: &Message, look: &Look) -> Doc {
                 s.head(head, t);
                 s.body(markdown::plain(text, width, muted, "  ", muted));
             }
-            Part::Image { blob, name, .. } => {
+            Part::Image { blob, name, w, h } => {
                 if look.show_images {
-                    doc.rows.push(
-                        Line::styled(
-                            clip_width(&format!("▧ {name}"), width),
-                            Style::new().fg(t.tool),
-                        )
-                        .into(),
+                    let mut head = vec![Span::styled(
+                        clip_width(&format!("▧ {name}  {w}×{h}"), width.saturating_sub(22)),
+                        Style::new().fg(t.tool),
+                    )];
+                    justify(
+                        &mut head,
+                        Span::styled("Enter/click: preview", muted),
+                        width,
                     );
-                    doc.rows.extend((0..THUMB_ROWS).map(|i| Row {
-                        image: Some((blob.clone(), i)),
+                    doc.rows.push(Line::from(head).into());
+                    let rows_h = if look.full_media {
+                        THUMB_ROWS_FULL
+                    } else {
+                        THUMB_ROWS_COMPACT
+                    };
+                    let img_w = if look.full_media {
+                        (width as u16).min(100)
+                    } else {
+                        (width as u16).min(44)
+                    };
+                    doc.rows.extend((0..rows_h).map(|r| Row {
+                        image: Some(markdown::InlineImage {
+                            slots: vec![(blob.clone(), 0, img_w)],
+                            row: r,
+                            height: rows_h,
+                        }),
                         skip: DRAWN,
                         ..Default::default()
                     }));
@@ -932,6 +1041,7 @@ pub fn layout(app: &mut App, width: usize) {
         app.theme_name.clone(),
         app.show_thinking,
         app.cfg.ui.images,
+        app.cfg.ui.image_preview.clone(),
     );
     if app.cache_key != look {
         app.cache.clear();
@@ -990,6 +1100,7 @@ pub fn layout(app: &mut App, width: usize) {
                 tight,
                 busy,
                 show_images: app.cfg.ui.images,
+                full_media: app.cfg.ui.image_preview == "full",
                 session_profile: &v.session.profile,
                 speaker: &speaker,
             };
@@ -1129,10 +1240,28 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let said =
         notice_lines(app, content.width.saturating_sub(4)).clamp(1, 6.min(area.height / 4).max(1));
     let header_h = u16::from(body.height >= 10);
-    let [header, transcript, notice, box_area] = Layout::vertical([
+    app.areas.preview_thumbs.clear();
+    let visual_chips = app
+        .chips
+        .iter()
+        .any(|c| c.parts.iter().any(|p| matches!(p, Part::Image { .. })));
+    let entry_preview_h = if approval.is_some()
+        || !app.cfg.ui.images
+        || app.cfg.ui.attachment_preview == "off"
+        || !visual_chips
+        || body.height < 18
+    {
+        0
+    } else if app.cfg.ui.attachment_preview == "full" {
+        13.min(body.height / 2).max(7)
+    } else {
+        7.min(body.height / 3).max(5)
+    };
+    let [header, transcript, notice, preview_area, box_area] = Layout::vertical([
         Constraint::Length(header_h),
         Constraint::Min(3),
         Constraint::Length(said),
+        Constraint::Length(entry_preview_h),
         Constraint::Length(bottom),
     ])
     .areas(content);
@@ -1141,6 +1270,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     draw_transcript(f, transcript, app);
     draw_notice(f, notice, app);
+    if entry_preview_h > 0 {
+        draw_entry_preview(f, preview_area, app);
+    }
     if approval.is_some() {
         draw_approval(f, box_area, app);
     } else {
@@ -1616,16 +1748,24 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
             }
         }
         f.render_widget(&row.line, rect);
-        if let Some((blob, 0)) = &row.image
-            && y + THUMB_ROWS as usize <= height
+        if let Some(img) = &row.image
+            && img.row == 0
+            && y + img.height as usize <= height
         {
-            images.push((
-                Rect {
-                    height: THUMB_ROWS,
-                    ..rect
-                },
-                blob.clone(),
-            ));
+            for (blob, x_off, w) in &img.slots {
+                let sw = (*w).min(inner.width.saturating_sub(*x_off));
+                if sw > 0 {
+                    images.push((
+                        Rect {
+                            x: inner.x + x_off,
+                            width: sw,
+                            height: img.height,
+                            ..rect
+                        },
+                        blob.clone(),
+                    ));
+                }
+            }
         }
         if let Some(((r0, c0), (r1, c1))) = selection {
             if (r0..=r1).contains(&at) && row.skip != DRAWN {
@@ -1674,10 +1814,11 @@ fn draw_transcript(f: &mut Frame, area: Rect, app: &mut App) {
         }
     }
     for (rect, blob) in images {
-        match app.images.get(&blob) {
+        let key = (blob, rect.width, rect.height);
+        match app.images.get(&key) {
             Some(Some(image)) => f.render_widget(ratatui_image::Image::new(image), rect),
             Some(None) => {}
-            None => app.wanted_images.push(blob),
+            None => app.wanted_images.push(key),
         }
     }
     if !app.follow {
@@ -2449,6 +2590,7 @@ fn draw_overlay(f: &mut Frame, area: Rect, app: &mut App) {
         height: ((f32::from(rect.height) * share) as u16).clamp(3.min(rect.height), rect.height),
         ..rect
     };
+    let proto = app.image_protocol_name();
     match &mut app.overlay {
         Overlay::None => {}
         Overlay::Text {
@@ -2484,6 +2626,93 @@ fn draw_overlay(f: &mut Frame, area: Rect, app: &mut App) {
                 ]),
                 foot,
             );
+        }
+        Overlay::Media(m) => {
+            // Avoid unrolling animations so image protocols do not re-encode at intermediate heights.
+            let rect = centered(
+                area,
+                area.width.saturating_sub(4).min(140),
+                area.height.saturating_sub(2),
+            );
+            f.render_widget(Clear, rect);
+            let title = m
+                .slides
+                .get(m.index)
+                .map_or("Media preview", |s| s.title.as_str());
+            f.render_widget(framed(title, t.accent, &t), rect);
+            let inner = rect.inner(Margin::new(2, 1));
+            let [meta_area, img_area, foot] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
+            if let Some(slide) = m.slides.get(m.index) {
+                let mut meta = slide.detail.clone();
+                if m.playing && m.slides.len() > 1 {
+                    meta.push_str(" · ▶ playing");
+                }
+                let left = clip_width(
+                    &meta,
+                    (meta_area.width as usize).saturating_sub(proto.width() + 2),
+                );
+                let pad = (meta_area.width as usize).saturating_sub(left.width() + proto.width());
+                f.render_widget(
+                    Line::from(vec![
+                        Span::styled(left, Style::new().fg(t.text)),
+                        Span::raw(" ".repeat(pad)),
+                        Span::styled(proto, Style::new().fg(t.muted)),
+                    ]),
+                    meta_area,
+                );
+                if img_area.width > 0 && img_area.height > 0 {
+                    let key = (slide.blob.clone(), img_area.width, img_area.height);
+                    match app.images.get(&key) {
+                        Some(Some(image)) => {
+                            f.render_widget(ratatui_image::Image::new(image), img_area)
+                        }
+                        Some(None) => f.render_widget(
+                            Paragraph::new("Could not render image")
+                                .centered()
+                                .style(Style::new().fg(t.muted)),
+                            img_area,
+                        ),
+                        None => {
+                            app.wanted_images.push(key);
+                            f.render_widget(
+                                Paragraph::new("Loading…")
+                                    .centered()
+                                    .style(Style::new().fg(t.muted)),
+                                img_area,
+                            );
+                        }
+                    }
+                    // Pre-queue the next slide so stepping/playback is responsive.
+                    if m.slides.len() > 1 {
+                        let next = &m.slides[(m.index + 1) % m.slides.len()];
+                        let nkey = (next.blob.clone(), img_area.width, img_area.height);
+                        if !app.images.contains_key(&nkey) {
+                            app.wanted_images.push(nkey);
+                        }
+                    }
+                }
+                let legend = if m.slides.len() > 1 && slide.source_path.is_some() {
+                    "←/→ step · Space play/pause · o open · Esc close"
+                } else if m.slides.len() > 1 {
+                    "←/→ step · Space play/pause · Esc close"
+                } else if slide.source_path.is_some() {
+                    "o open externally · Esc close"
+                } else {
+                    "Esc / q close"
+                };
+                f.render_widget(
+                    Line::styled(
+                        clip_width(legend, foot.width as usize),
+                        Style::new().fg(t.muted),
+                    ),
+                    foot,
+                );
+            }
         }
         Overlay::Prompt(p) => {
             let max_w = 70u16.min(area.width);
@@ -2679,6 +2908,105 @@ fn draw_overlay(f: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
+pub(super) fn parse_video_header(s: &str) -> Option<(&str, &str)> {
+    s.strip_prefix("[video ")?
+        .strip_suffix(" long]")?
+        .rsplit_once(", ")
+}
+
+pub(super) fn parse_timestamp(s: &str) -> Option<&str> {
+    let inner = s.strip_prefix('[')?.strip_suffix(']')?;
+    let b = inner.as_bytes();
+    (b.len() == 8 && b[2] == b':' && b[5] == b':').then_some(inner)
+}
+
+fn pick_indices(len: usize, max: usize) -> Vec<usize> {
+    if len <= max {
+        return (0..len).collect();
+    }
+    if max <= 1 {
+        return vec![0];
+    }
+    (0..max).map(|i| i * (len - 1) / (max - 1)).collect()
+}
+
+fn draw_entry_preview(f: &mut Frame, area: Rect, app: &mut App) {
+    let t = app.theme;
+    let full = app.cfg.ui.attachment_preview == "full";
+    let card_w: u16 = if full { 38 } else { 22 };
+    let gap: u16 = 2;
+    let img_h = area.height.saturating_sub(1);
+    let mut x = area.x;
+    let mut slide_idx = 0usize;
+    let mut drawn = Vec::new();
+    for chip in &app.chips {
+        let mut blobs = Vec::new();
+        for p in &chip.parts {
+            if let Part::Image { blob, .. } = p {
+                blobs.push(blob.clone());
+            }
+        }
+        if blobs.is_empty() {
+            continue;
+        }
+        let first_slide = slide_idx;
+        slide_idx += blobs.len();
+        if x + 12 > area.right() {
+            continue;
+        }
+        let w = card_w.min(area.right().saturating_sub(x));
+        let is_video = chip
+            .path
+            .as_deref()
+            .is_some_and(|p| crate::media::kind(p) == "video")
+            || chip
+                .parts
+                .iter()
+                .any(|p| matches!(p, Part::Text { text } if parse_video_header(text).is_some()));
+        let title = if is_video {
+            format!("▶ {} ({}f)", chip.label, blobs.len())
+        } else {
+            format!("▧ {}", chip.label)
+        };
+        let card_rect = Rect::new(x, area.y, w, area.height);
+        f.render_widget(
+            Line::styled(
+                clip_width(&title, w as usize),
+                Style::new().fg(t.tool),
+            ),
+            Rect::new(x, area.y, w, 1),
+        );
+        if img_h > 0 {
+            let img_rect = Rect::new(x, area.y + 1, w, img_h);
+            let key = (blobs[0].clone(), img_rect.width, img_rect.height);
+            match app.images.get(&key) {
+                Some(Some(image)) => f.render_widget(ratatui_image::Image::new(image), img_rect),
+                Some(None) => {}
+                None => {
+                    app.wanted_images.push(key);
+                    f.render_widget(
+                        Line::styled("loading…", Style::new().fg(t.muted)),
+                        Rect::new(x, area.y + 1, w, 1),
+                    );
+                }
+            }
+        }
+        drawn.push((card_rect, first_slide));
+        x = x.saturating_add(w + gap);
+    }
+    if !drawn.is_empty() {
+        let hint = "click / Alt+P: preview";
+        let hw = hint.width() as u16;
+        if x + hw <= area.right() {
+            f.render_widget(
+                Line::styled(hint, Style::new().fg(t.muted)),
+                Rect::new(area.right().saturating_sub(hw), area.y, hw, 1),
+            );
+        }
+    }
+    app.areas.preview_thumbs = drawn;
+}
+
 pub fn help(app: &App) -> String {
     let mut out = String::new();
     for (scope, title) in [
@@ -2784,5 +3112,125 @@ mod tests {
             rendered.contains("51.4 tok/s") && rendered.contains("75% drafts"),
             "expected live speed and draft % in buffer"
         );
+    }
+
+    #[test]
+    fn video_inline_modes_entry_preview_and_media_overlay() {
+        assert_eq!(
+            parse_video_header("[video clip.mp4, 00:01:23 long]"),
+            Some(("clip.mp4", "00:01:23"))
+        );
+        assert_eq!(parse_video_header("[other]"), None);
+        assert_eq!(parse_timestamp("[00:01:05]"), Some("00:01:05"));
+        assert_eq!(parse_timestamp("[bad]"), None);
+        assert_eq!(pick_indices(6, 4), vec![0, 1, 3, 5]);
+        assert_eq!(pick_indices(2, 4), vec![0, 1]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::test_paths(dir.path());
+        std::fs::create_dir_all(paths.config.join("profiles")).unwrap();
+        std::fs::write(
+            paths.config.join("config.toml"),
+            "[ui]\nimage_preview = \"compact\"\nattachment_preview = \"compact\"\n",
+        )
+        .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = crate::client::Client::dummy();
+        let mut app = App::new(
+            paths,
+            client,
+            tx,
+            None,
+            Mode::Default,
+        )
+        .unwrap();
+        let video_parts = vec![
+            Part::Text {
+                text: "[video demo.mp4, 00:00:10 long]".into(),
+            },
+            Part::Text {
+                text: "[00:00:01]".into(),
+            },
+            Part::Image {
+                blob: "b1".into(),
+                name: "f1".into(),
+                w: 320,
+                h: 180,
+            },
+            Part::Text {
+                text: "[00:00:03]".into(),
+            },
+            Part::Image {
+                blob: "b2".into(),
+                name: "f2".into(),
+                w: 320,
+                h: 180,
+            },
+            Part::Text {
+                text: "[00:00:05]".into(),
+            },
+            Part::Image {
+                blob: "b3".into(),
+                name: "f3".into(),
+                w: 320,
+                h: 180,
+            },
+            Part::Text {
+                text: "[00:00:08]".into(),
+            },
+            Part::Image {
+                blob: "b4".into(),
+                name: "f4".into(),
+                w: 320,
+                h: 180,
+            },
+        ];
+        let msg = Message::new("s", None, Role::User, video_parts.clone());
+        let (args, answered) = Default::default();
+        let make_look = |full_media| Look {
+            t: &app.theme,
+            width: 88,
+            sibling: None,
+            open: &|_, _| true,
+            args: &args,
+            answered: &answered,
+            show_thinking: false,
+            tight: false,
+            busy: false,
+            show_images: true,
+            full_media,
+            session_profile: "",
+            speaker: "",
+        };
+        let compact = message_block(&msg, &make_look(false));
+        assert_eq!(compact.rows.iter().filter(|r| r.image.is_some()).count(), 10);
+        let full = message_block(&msg, &make_look(true));
+        let first_img = full.rows.iter().find_map(|r| r.image.as_ref()).unwrap();
+        assert_eq!(first_img.slots.len(), 4);
+
+        // Entry preview strip populates hitbox and queues thumbnail.
+        app.chips.push(super::super::Chip {
+            label: "demo.mp4".into(),
+            tokens: 400,
+            parts: video_parts,
+            path: None,
+        });
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.areas.preview_thumbs.len(), 1);
+        assert!(!app.wanted_images.is_empty());
+
+        // Full media preview modal renders header, loading placeholder, and footer.
+        app.open_media_preview();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buf: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(buf.contains("demo.mp4") && buf.contains("frame 1/4"));
     }
 }
