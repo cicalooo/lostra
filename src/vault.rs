@@ -198,6 +198,16 @@ impl Vault {
     pub fn exists(&self) -> bool {
         self.path.exists()
     }
+    pub fn has_wrap(&self, kind: &str) -> bool {
+        self.load()
+            .is_ok_and(|f| f.wrap.iter().any(|w| w.kind == kind))
+    }
+    pub fn has_keyring(&self) -> bool {
+        self.has_wrap("keyring")
+    }
+    pub fn has_passphrase(&self) -> bool {
+        self.has_wrap("passphrase")
+    }
     fn load(&self) -> Result<File> {
         let file: File =
             toml::from_str(&std::fs::read_to_string(&self.path).context("no vault yet")?)?;
@@ -215,27 +225,65 @@ impl Vault {
 
     /// Returns the master key and the recovery code, which is shown once and never stored.
     pub fn create(&self, passphrase: &str, cost: Cost) -> Result<(Key, String)> {
+        let (master, code, _, _) = self.create_auto(Some(passphrase), false, cost)?;
+        Ok((master, code))
+    }
+
+    /// Creates a vault with an optional passphrase and optional desktop keyring wrap.
+    /// Returns `(master, recovery_code, keyring_enrolled, keyring_error)`.
+    pub fn create_auto(
+        &self,
+        passphrase: Option<&str>,
+        enroll_keyring: bool,
+        cost: Cost,
+    ) -> Result<(Key, String, bool, Option<String>)> {
         if self.exists() {
             bail!("a vault already exists at {}", self.path.display());
         }
-        if passphrase.chars().count() < 8 {
+        let passphrase = passphrase.filter(|s| !s.is_empty());
+        if let Some(p) = passphrase
+            && p.chars().count() < 8
+        {
             bail!("use a passphrase of at least 8 characters");
         }
         let master = Key::random();
-        let mut raw = [0u8; 16];
-        rand::rng().fill_bytes(&mut raw);
-        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let mut raw = Zeroizing::new([0u8; 16]);
+        rand::rng().fill_bytes(&mut *raw);
+        let hex = Zeroizing::new(raw.iter().map(|b| format!("{b:02x}")).collect::<String>());
         let code = hex
             .as_bytes()
             .chunks(4)
             .map(|c| std::str::from_utf8(c).unwrap())
             .collect::<Vec<_>>()
             .join("-");
-        self.save(vec![
-            secret_wrap("passphrase", passphrase.as_bytes(), &master, cost)?,
-            secret_wrap("recovery", hex.as_bytes(), &master, cost)?,
-        ])?;
-        Ok((master, code))
+        let mut wraps = Vec::with_capacity(3);
+        if let Some(p) = passphrase {
+            wraps.push(secret_wrap("passphrase", p.as_bytes(), &master, cost)?);
+        }
+        wraps.push(secret_wrap("recovery", hex.as_bytes(), &master, cost)?);
+        let (keyring_enrolled, keyring_error) = if enroll_keyring || passphrase.is_none() {
+            match self.store_keyring_wrap(&master) {
+                Ok(wrap) => {
+                    wraps.push(wrap);
+                    (true, None)
+                }
+                Err(e) if passphrase.is_none() => {
+                    return Err(e.context(
+                        "could not set up desktop keyring unlock (enter a passphrase instead)",
+                    ));
+                }
+                Err(e) => (false, Some(format!("{e:#}"))),
+            }
+        } else {
+            (false, None)
+        };
+        if let Err(e) = self.save(wraps) {
+            if keyring_enrolled {
+                clear_keyring_entry(&self.path);
+            }
+            return Err(e);
+        }
+        Ok((master, code, keyring_enrolled, keyring_error))
     }
 
     /// Accepts the passphrase or the recovery code.
@@ -284,7 +332,7 @@ impl Vault {
         self.save(wraps)
     }
 
-    pub fn add_keyring(&self, master: &Key) -> Result<()> {
+    fn store_keyring_wrap(&self, master: &Key) -> Result<Wrap> {
         let kek = Key::random();
         let mut child = Command::new("secret-tool")
             .args([
@@ -309,17 +357,52 @@ impl Vault {
             bail!("the desktop keyring refused the key");
         }
         let (nonce, key) = seal(&kek, master, "keyring")?;
-        let mut wraps = self.load()?.wrap;
-        wraps.retain(|w| w.kind != "keyring");
-        wraps.push(Wrap {
+        Ok(Wrap {
             kind: "keyring".into(),
             nonce,
             key,
             salt: String::new(),
             m_kib: 0,
             passes: 0,
-        });
+        })
+    }
+
+    pub fn add_keyring(&self, master: &Key) -> Result<()> {
+        let wrap = self.store_keyring_wrap(master)?;
+        let mut wraps = self.load()?.wrap;
+        wraps.retain(|w| w.kind != "keyring");
+        wraps.push(wrap);
         self.save(wraps)
+    }
+
+    pub fn remove_keyring(&self) -> Result<()> {
+        if !self.has_passphrase() {
+            bail!(
+                "set a passphrase first with `lostra passwd` (using your recovery code) before removing keyring unlock"
+            );
+        }
+        let mut wraps = self.load()?.wrap;
+        wraps.retain(|w| w.kind != "keyring");
+        self.save(wraps)?;
+        clear_keyring_entry(&self.path);
+        Ok(())
+    }
+
+    pub fn reset_files(data: &Path) -> Result<()> {
+        for name in ["store.db", "store.db-wal", "store.db-shm", "vault.toml"] {
+            match std::fs::remove_file(data.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        match std::fs::remove_dir_all(data.join("blobs")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        clear_keyring_entry(&data.join("vault.toml"));
+        Ok(())
     }
 
     pub fn unlock_keyring(&self) -> Result<Key> {
@@ -344,6 +427,16 @@ impl Vault {
             &wrap,
         )
     }
+}
+
+fn clear_keyring_entry(path: &Path) {
+    let _ = Command::new("secret-tool")
+        .args(["clear", "service", "lostra", "vault"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 const CHUNK: usize = 64 * 1024;
@@ -485,5 +578,41 @@ mod tests {
         f.wrap[0].salt = "%%%not-base64%%%".into();
         v.save(f.wrap).unwrap();
         assert_eq!(v.unlock(&code).unwrap().bytes(), mk.bytes());
+    }
+
+    #[test]
+    fn wrap_helpers_remove_keyring_guard_and_reset_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = Vault::new(dir.path());
+        assert!(!v.has_keyring());
+        assert!(!v.has_passphrase());
+        assert!(v.create_auto(Some("short"), false, FAST).is_err());
+
+        let (mk, _code, enrolled, err) =
+            v.create_auto(Some("correct horse"), false, FAST).unwrap();
+        assert!(!enrolled);
+        assert!(err.is_none());
+        assert!(v.has_passphrase());
+        assert!(!v.has_keyring());
+        assert_eq!(v.unlock("correct horse").unwrap().bytes(), mk.bytes());
+
+        // Keyring-only vault (simulated by stripping passphrase wrap) refuses keyring removal.
+        let mut f = v.load().unwrap();
+        f.wrap.retain(|w| w.kind != "passphrase");
+        v.save(f.wrap).unwrap();
+        assert!(!v.has_passphrase());
+        assert!(v.remove_keyring().is_err());
+
+        // Reset removes store, WAL/SHM, vault, and blobs idempotently.
+        std::fs::write(dir.path().join("store.db"), b"db").unwrap();
+        std::fs::write(dir.path().join("store.db-wal"), b"wal").unwrap();
+        std::fs::write(dir.path().join("store.db-shm"), b"shm").unwrap();
+        std::fs::create_dir_all(dir.path().join("blobs")).unwrap();
+        std::fs::write(dir.path().join("blobs/abc"), b"blob").unwrap();
+        Vault::reset_files(dir.path()).unwrap();
+        for name in ["store.db", "store.db-wal", "store.db-shm", "vault.toml", "blobs"] {
+            assert!(!dir.path().join(name).exists());
+        }
+        Vault::reset_files(dir.path()).unwrap();
     }
 }

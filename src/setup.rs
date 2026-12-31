@@ -325,21 +325,26 @@ pub async fn setup(paths: &Paths, models: Option<PathBuf>, config_only: bool) ->
     let (client, _events) = Client::connect(paths).await?;
     if client.call("status", json!({})).await?["vault"] == json!(false) {
         println!(
-            "\nEverything Lostra stores is encrypted. Choose a passphrase of at least 8 characters."
+            "\nEverything Lostra stores is encrypted on disk. Press Enter to unlock automatically via your desktop keyring, or enter a passphrase (8+ characters)."
         );
-        let first = ask_secret("Passphrase: ")?;
-        if first != ask_secret("Again: ")? {
+        let first = ask_secret("Passphrase (Enter for keyring): ")?;
+        if !first.is_empty() && first != ask_secret("Again: ")? {
             bail!("the two passphrases differ");
         }
         let made = client
-            .call("vault.create", json!({"passphrase": first}))
+            .call(
+                "vault.create",
+                json!({"passphrase": first, "keyring": true}),
+            )
             .await?;
         println!(
-            "\nRecovery code: {}\nWrite it down. Without the passphrase and this code, your chats cannot be recovered.",
+            "\nRecovery code: {}\nWrite it down. Without access and this code, your chats cannot be recovered.",
             made["recovery"].as_str().unwrap_or("")
         );
-        if ask_yes("Also unlock through the desktop keyring at login?")? {
-            client.call("vault.keyring", json!({})).await?;
+        if made["keyring"] == json!(true) {
+            println!("Auto-unlock enabled via your desktop keyring.");
+        } else if let Some(err) = made["keyring_error"].as_str() {
+            println!("Desktop keyring was not enabled: {err}");
         }
     } else {
         unlock(&client).await?;

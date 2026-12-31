@@ -1084,7 +1084,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         return;
     }
     if let Some(gate) = &app.gate {
-        draw_gate(f, area, gate, &t);
+        draw_gate(f, area, gate, app.has_keyring, &t);
         return;
     }
     if app.profiles.is_some() {
@@ -1172,7 +1172,7 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     )
 }
 
-fn draw_gate(f: &mut Frame, area: Rect, gate: &super::Gate, t: &Theme) {
+fn draw_gate(f: &mut Frame, area: Rect, gate: &super::Gate, has_keyring: bool, t: &Theme) {
     let mut lines: Vec<Line> = vec![Line::default()];
     let title = match (&gate.recovery, gate.create) {
         (Some(code), _) => {
@@ -1182,8 +1182,19 @@ fn draw_gate(f: &mut Frame, area: Rect, gate: &super::Gate, t: &Theme) {
                 code.clone(),
                 Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
             ));
+            if gate.keyring_enrolled {
+                lines.push(Line::styled(
+                    "✓ Auto-unlock enabled via desktop keyring.",
+                    Style::new().fg(t.success()),
+                ));
+            } else if let Some(err) = &gate.error {
+                lines.push(Line::styled(
+                    format!("Keyring not enabled: {err}"),
+                    Style::new().fg(t.warning),
+                ));
+            }
             lines.push(Line::default());
-            lines.push("Write it down now. It is not stored anywhere. If you lose both the passphrase and this code, your chats cannot be recovered.".into());
+            lines.push("Write it down now. It is not stored anywhere. If you lose access to the keyring/passphrase and this code, your chats cannot be recovered.".into());
             lines.push(Line::default());
             lines.push(Line::styled(
                 "Press Enter when you have saved it.",
@@ -1192,27 +1203,31 @@ fn draw_gate(f: &mut Frame, area: Rect, gate: &super::Gate, t: &Theme) {
             "Recovery code"
         }
         (None, true) => {
-            lines.push(
-                "Everything Lostra stores is encrypted with a key that only your passphrase opens."
-                    .into(),
-            );
+            lines.push("Encrypted on disk (SQLCipher + XChaCha20-Poly1305).".into());
             lines.push(Line::default());
-            lines.push(
-                if gate.first.is_some() {
-                    "Type it again:"
-                } else {
-                    "Choose a passphrase (8 characters or more):"
-                }
-                .into(),
-            );
+            if gate.first.is_some() {
+                lines.push("Type the passphrase again:".into());
+            } else {
+                lines.push(
+                    "Press Enter to unlock automatically with your desktop keyring,".into(),
+                );
+                lines.push("or type an optional passphrase (8+ characters):".into());
+            }
             "Welcome to Lostra"
         }
         (None, false) => {
-            lines.push("Passphrase or recovery code:".into());
+            lines.push(
+                if has_keyring {
+                    "Press Enter to unlock with desktop keyring, or type passphrase / recovery code:"
+                } else {
+                    "Passphrase or recovery code:"
+                }
+                .into(),
+            );
             "Lostra is locked"
         }
     };
-    let rect = centered(area, 62, 13);
+    let rect = centered(area, 64, 15);
     let inner = rect.inner(Margin::new(3, 1));
     let field = lines.len();
     if gate.recovery.is_none() {

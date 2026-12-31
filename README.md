@@ -46,7 +46,7 @@ systemctl --user enable --now lostra-searxng lostra-firecrawl     # optional web
 lostra
 ```
 
-`lostra setup` saves model folders and creates the encrypted vault, printing a recovery code once. Without your passphrase and that code, stored chats cannot be recovered.
+`lostra setup` saves model folders and creates the encrypted vault — press Enter once to unlock automatically via your desktop keyring (or enter an optional passphrase), and write down the recovery code printed once. Without access and that code, stored chats cannot be recovered.
 
 To add your first model profile, start `lostra`, press `Ctrl+P`, press `n`, and pick **From a model file…** (or paste/drag a file path directly onto the editor — desktop file pickers via `kdialog`/`zenity`, an in-terminal folder browser, and `file://` URLs are supported). The first profile becomes your default automatically.
 
@@ -104,7 +104,7 @@ The folder where you start `lostra` is open for that window (unless it is `$HOME
 - `lostra doctor`, `lostra bench [--tokens N]`, `lostra models list|pull|verify|rm [profile]`
 - `lostra ext list|add|remove|pack [id or folder]`
 - `lostra sessions`, `lostra export <id> <path> [--plain] [--branch]`, `lostra import <path>`
-- `lostra config show|check|default`, `lostra passwd`, `lostra keyring`, `lostra lock`, `lostra stop`
+- `lostra config show|check|default`, `lostra passwd`, `lostra keyring`, `lostra reset [--keep-all-profiles] [-y]`, `lostra lock`, `lostra stop`
 
 ## Settings & files
 
@@ -126,7 +126,7 @@ Files under `~/.config/lostra/`:
 
 - **Sandboxing.** File tools stay within open folders, never follow symlinks outside them, and block `tools.deny` globs (`.env`, private keys). Shell commands run in `bubblewrap` with no network unless requested. Web tools block localhost and private LAN addresses.
 - **Prompt-injection note.** `read_file` and `web_fetch` default to `allow`; set them to `ask` in `/settings tools` if your open folders contain sensitive data. Skills and project rules are instructions the model follows, so only open projects and add skills you trust. `yeet` mode disables sandboxing (though `sudo` is still blocked and `deny` rules still apply).
-- **Encryption.** Chats are stored in SQLCipher and attachments in XChaCha20-Poly1305 under a random master key wrapped by your passphrase/recovery code (Argon2id) and optionally the desktop keyring. Only `lostrad` holds the key in locked memory and auto-locks after `security.idle_lock_minutes` (default 30). Run `lostra doctor` to check for unencrypted swap.
+- **Encryption.** Chats are stored in SQLCipher and attachments in XChaCha20-Poly1305 under a random master key wrapped by a recovery code (Argon2id), your desktop keyring (for automatic 1-Enter setup and unlock), and an optional passphrase. Only `lostrad` holds the key in locked memory and auto-locks after `security.idle_lock_minutes` (default 30). Run `lostra doctor` to check for unencrypted swap.
 
 ## Licence
 

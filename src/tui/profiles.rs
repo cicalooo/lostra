@@ -293,6 +293,20 @@ const SECURITY_SETTINGS: &[Field] = &[
     ),
     f(
         "Vault",
+        "Desktop keyring",
+        &[],
+        Kind::Action("vault-keyring"),
+        "Store the wrapped vault key in your desktop keyring for automatic unlock.",
+    ),
+    f(
+        "Vault",
+        "Reset vault & history",
+        &[],
+        Kind::Action("vault-reset"),
+        "Wipe all chats, attachments and vault.toml, then create a fresh encrypted vault.",
+    ),
+    f(
+        "Vault",
         "Idle lock (min)",
         &["security", "idle_lock_minutes"],
         Kind::Steps(&[0, 5, 10, 15, 30, 60, 120, 240]),
@@ -1866,6 +1880,13 @@ fn save(app: &mut App, changes: &[(&[&str], Option<Value>)]) -> Result<()> {
     if !is_pers {
         app.reload_config()?;
         if prof_name.is_none()
+            && changes.iter().any(|(k, _)| *k == ["security", "unlock"])
+            && app.cfg.security.unlock.iter().any(|u| u == "keyring")
+            && !app.has_keyring
+        {
+            enroll_keyring(app);
+        }
+        if prof_name.is_none()
             && changes
                 .iter()
                 .any(|(k, _)| *k == ["session", "default_profile"])
@@ -2249,6 +2270,39 @@ fn enter(app: &mut App) -> Result<()> {
                     "delete",
                     "Pinned chats stay safe. Type delete to confirm.",
                 ),
+                "vault-keyring" => {
+                    if app.has_keyring {
+                        if !app.has_passphrase {
+                            app.say("Set a passphrase first with `lostra passwd` (using your recovery code) before removing keyring unlock");
+                        } else {
+                            let (client, done) = (app.client.clone(), app.done.clone());
+                            tokio::spawn(async move {
+                                let msg = match client
+                                    .call("vault.keyring.remove", serde_json::json!({}))
+                                    .await
+                                {
+                                    Ok(_) => super::Done::VaultStatus {
+                                        has_keyring: false,
+                                        has_passphrase: true,
+                                        message: "Desktop keyring unlock removed".into(),
+                                    },
+                                    Err(e) => super::Done::Said(Err(e)),
+                                };
+                                let _ = done.send(msg);
+                            });
+                        }
+                    } else {
+                        enroll_keyring(app);
+                    }
+                }
+                "vault-reset" => app.prompt(
+                    "Reset vault and all chats?",
+                    "Wipes store.db, attachments, and vault.toml (keeps config & profiles). Type reset vault to confirm.",
+                    "vault-reset",
+                    "reset vault",
+                    "",
+                    false,
+                ),
                 "delete-all" => prompt_bulk_delete(
                     app,
                     app.sessions.iter().map(|s| s.id.clone()).collect(),
@@ -2441,6 +2495,22 @@ fn enter(app: &mut App) -> Result<()> {
         s.ask = Ask::Field;
     }
     Ok(())
+}
+
+fn enroll_keyring(app: &App) {
+    let (client, done, has_passphrase) =
+        (app.client.clone(), app.done.clone(), app.has_passphrase);
+    tokio::spawn(async move {
+        let msg = match client.call("vault.keyring", serde_json::json!({})).await {
+            Ok(_) => super::Done::VaultStatus {
+                has_keyring: true,
+                has_passphrase,
+                message: "Desktop keyring unlock enabled".into(),
+            },
+            Err(e) => super::Done::Said(Err(e)),
+        };
+        let _ = done.send(msg);
+    });
 }
 
 fn prompt_bulk_delete(app: &mut App, ids: Vec<String>, kind: &str, confirm: &str, hint: &str) {
@@ -3830,6 +3900,14 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
                 (Kind::Action("preview-personality"), _) => "open rendered view".into(),
                 (Kind::Action("import-card"), _) => ".png / .json / .toml".into(),
                 (Kind::Action("export-card"), _) => "chara_card_v2 .json".into(),
+                (Kind::Action("vault-keyring"), _) => {
+                    if app.has_keyring {
+                        "● enrolled (auto-unlock)".into()
+                    } else {
+                        "○ not enrolled — Enter to enable".into()
+                    }
+                }
+                (Kind::Action("vault-reset"), _) => "wipe chats & vault".into(),
                 (Kind::Action(act), _) => {
                     let count = match act {
                         "delete-archived" => app.sessions.iter().filter(|x| x.archived).count(),
@@ -3916,7 +3994,14 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
             let val_color = match (value.is_some(), f.kind, inactive) {
                 (_, _, true) => t.muted,
                 (false, Kind::Model, _) => t.warning,
-                (_, Kind::Action("delete-all"), _) => t.error,
+                (_, Kind::Action("delete-all" | "vault-reset"), _) => t.error,
+                (_, Kind::Action("vault-keyring"), _) => {
+                    if app.has_keyring {
+                        t.success()
+                    } else {
+                        t.accent
+                    }
+                }
                 (_, Kind::Action("delete-archived" | "delete-unpinned" | "delete-selected"), _) => {
                     t.warning
                 }

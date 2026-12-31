@@ -297,12 +297,23 @@ impl Daemon {
                 let unlocked = lock(&self.open).is_some();
                 return Ok(
                     json!({"version": env!("CARGO_PKG_VERSION"), "vault": vault.exists(), "unlocked": unlocked,
+                    "has_keyring": vault.has_keyring(), "has_passphrase": vault.has_passphrase(),
                     "engine": self.engine.state(), "busy": lock(&self.turns).keys().collect::<Vec<_>>()}),
                 );
             }
             "vault.create" => {
                 let _one = self.unlocking.lock().await;
-                let passphrase = text_param(p, "passphrase")?.to_string();
+                let passphrase = p["passphrase"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let allow_keyring = Config::load(&self.paths)?
+                    .security
+                    .unlock
+                    .iter()
+                    .any(|u| u == "keyring");
+                let enroll_keyring =
+                    p["keyring"].as_bool().unwrap_or(allow_keyring) || passphrase.is_none();
                 if self.paths.data.join("store.db").exists() {
                     bail!(
                         "a store exists without its vault file; restore vault.toml from a backup instead of making a new one"
@@ -310,9 +321,10 @@ impl Daemon {
                 }
                 private_dir(&self.paths.data)?;
                 let light = cfg!(debug_assertions); // argon2 is far too slow to tune in a debug build
-                let (key, code) = tokio::task::spawn_blocking(move || {
-                    vault.create(
-                        &passphrase,
+                let (key, code, keyring, keyring_error) = tokio::task::spawn_blocking(move || {
+                    vault.create_auto(
+                        passphrase.as_deref(),
+                        enroll_keyring,
                         if light {
                             Cost {
                                 m_kib: 1024,
@@ -325,7 +337,9 @@ impl Daemon {
                 })
                 .await??;
                 self.opened(key)?;
-                return Ok(json!({"recovery": code}));
+                return Ok(
+                    json!({"recovery": code, "keyring": keyring, "keyring_error": keyring_error}),
+                );
             }
             "unlock" => {
                 let _one = self.unlocking.lock().await;
@@ -340,7 +354,7 @@ impl Daemon {
                 let key = tokio::task::spawn_blocking(move || match secret {
                     Some(s) => {
                         let hex_len = s.chars().filter(char::is_ascii_hexdigit).count();
-                        if !allow_passphrase && hex_len != 32 {
+                        if !allow_passphrase && vault.has_keyring() && hex_len != 32 {
                             bail!("passphrase unlock is disabled in security.unlock (use keyring or recovery code)");
                         }
                         vault.unlock(&s)
@@ -354,6 +368,14 @@ impl Daemon {
             }
             "lock" => {
                 self.lock_now();
+                return Ok(Value::Null);
+            }
+            "vault.reset" => {
+                let _one = self.unlocking.lock().await;
+                self.lock_now();
+                self.engine.stop().await;
+                let data = self.paths.data.clone();
+                tokio::task::spawn_blocking(move || Vault::reset_files(&data)).await??;
                 return Ok(Value::Null);
             }
             "engine.stop" => {
@@ -380,6 +402,11 @@ impl Daemon {
                 let master =
                     Key::from_bytes(*lock(&self.open).as_ref().context("locked")?.0.bytes());
                 tokio::task::spawn_blocking(move || vault.add_keyring(&master)).await??;
+                Ok(Value::Null)
+            }
+            "vault.keyring.remove" => {
+                let _one = self.unlocking.lock().await;
+                tokio::task::spawn_blocking(move || vault.remove_keyring()).await??;
                 Ok(Value::Null)
             }
             "sessions" => Ok(json!(lock(&db).sessions()?)),

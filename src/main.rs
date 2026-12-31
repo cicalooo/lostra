@@ -94,6 +94,15 @@ enum Cmd {
     Passwd,
     /// Unlock through the desktop keyring from now on
     Keyring,
+    /// Wipe chat history, attachments, and vault to start fresh (keeps default profile by default)
+    Reset {
+        /// Keep all model profiles instead of only the active default profile
+        #[arg(long)]
+        keep_all_profiles: bool,
+        /// Do not ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
+    },
     /// Forget the keys until the next unlock
     Lock,
     /// Stop the engine and free its memory
@@ -213,12 +222,71 @@ async fn run() -> Result<()> {
             client.call("vault.keyring", json!({})).await?;
             println!("Lostra now unlocks with your desktop keyring.");
         }
+        Cmd::Reset {
+            keep_all_profiles,
+            yes,
+        } => reset(&paths, keep_all_profiles, yes).await?,
         Cmd::Lock | Cmd::Stop => {
             if let Some((client, _events)) = Client::try_connect(&paths).await {
                 client.call(if matches!(command, Cmd::Lock) { "lock" } else { "engine.stop" }, json!({})).await?;
             }
         }
     }
+    Ok(())
+}
+
+async fn reset(paths: &Paths, keep_all_profiles: bool, yes: bool) -> Result<()> {
+    let cfg = Config::load(paths).ok();
+    let active = cfg
+        .as_ref()
+        .map(|c| Config::resolve_profile(paths, &c.session.default_profile))
+        .unwrap_or_default();
+    let removed_profiles: Vec<String> = if keep_all_profiles {
+        Vec::new()
+    } else {
+        Config::profile_names(paths)
+            .into_iter()
+            .filter(|n| active.is_empty() || n != &active)
+            .collect()
+    };
+    if !yes {
+        eprintln!("This wipes all chats, attachments, and vault.toml.");
+        if !removed_profiles.is_empty() {
+            eprintln!("It also removes profiles: {}", removed_profiles.join(", "));
+        }
+        if !setup::ask_yes("Continue?")? {
+            return Ok(());
+        }
+    }
+    if let Some((client, _events)) = Client::try_connect(paths).await {
+        client.call("vault.reset", json!({})).await?;
+    } else {
+        lostra::vault::Vault::reset_files(&paths.data)?;
+    }
+    for name in &removed_profiles {
+        let file = paths.config.join("profiles").join(format!("{name}.toml"));
+        if file.exists() {
+            std::fs::remove_file(&file)?;
+        }
+    }
+    Config::set(
+        paths,
+        "config.toml",
+        &["security", "unlock"],
+        toml::Value::Array(vec![
+            toml::Value::String("keyring".into()),
+            toml::Value::String("passphrase".into()),
+        ]),
+    )?;
+    println!("Wiped chats, attachments, and vault.");
+    if !removed_profiles.is_empty() {
+        println!("Removed profiles: {}", removed_profiles.join(", "));
+    }
+    if !active.is_empty() && !keep_all_profiles {
+        println!("Kept profile: {active}");
+    }
+    println!("Set security.unlock = [\"keyring\", \"passphrase\"].");
+    println!("Run `lostra` and press Enter once to create a fresh keyring-encrypted vault.");
     Ok(())
 }
 

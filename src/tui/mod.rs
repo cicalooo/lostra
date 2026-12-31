@@ -53,6 +53,7 @@ struct Gate {
     error: Option<String>,
     working: bool,
     recovery: Option<String>,
+    keyring_enrolled: bool,
 }
 
 #[derive(Deserialize)]
@@ -173,7 +174,12 @@ struct Areas {
 
 /// Answers from work that runs beside the event loop.
 enum Done {
-    Gate(Result<Option<String>>),
+    Gate(Result<Option<(String, bool, Option<String>)>>),
+    VaultStatus {
+        has_keyring: bool,
+        has_passphrase: bool,
+        message: String,
+    },
     Attached {
         label: String,
         path: String,
@@ -315,6 +321,8 @@ struct App {
     open_editor: Option<Outside>,
     /// The chat to go back to after unlocking.
     resume: Option<String>,
+    pub(super) has_keyring: bool,
+    pub(super) has_passphrase: bool,
     pending_delete: Vec<String>,
     store: Vec<Extension>,
     find_query: String,
@@ -460,6 +468,8 @@ impl App {
             last_key: (None, Instant::now()),
             open_editor: None,
             resume: None,
+            has_keyring: false,
+            has_passphrase: false,
             pending_delete: vec![],
             store: vec![],
             find_query: String::new(),
@@ -1246,6 +1256,8 @@ impl App {
         let status = self.client.call("status", json!({})).await?;
         self.engine = serde_json::from_value(status["engine"].clone())?;
         self.busy_sessions = serde_json::from_value(status["busy"].clone())?;
+        self.has_keyring = status["has_keyring"].as_bool().unwrap_or(false);
+        self.has_passphrase = status["has_passphrase"].as_bool().unwrap_or(false);
         if status["unlocked"] == json!(true) || self.client.call("unlock", json!({})).await.is_ok()
         {
             self.gate = None;
@@ -1614,13 +1626,26 @@ impl App {
                 };
                 gate.working = false;
                 match result {
-                    Ok(Some(code)) => gate.recovery = Some(code),
+                    Ok(Some((code, keyring_enrolled, keyring_err))) => {
+                        gate.recovery = Some(code);
+                        gate.keyring_enrolled = keyring_enrolled;
+                        gate.error = keyring_err;
+                    }
                     Ok(None) => self.refresh().await?,
                     Err(e) => {
                         gate.error = Some(format!("{e:#}"));
                         gate.first = None;
                     }
                 }
+            }
+            Done::VaultStatus {
+                has_keyring,
+                has_passphrase,
+                message,
+            } => {
+                self.has_keyring = has_keyring;
+                self.has_passphrase = has_passphrase;
+                self.say(message);
             }
             Done::Attached {
                 label,
@@ -1857,30 +1882,44 @@ impl App {
         }
         gate.error = None;
         let typed = gate.input.take();
-        if gate.create && gate.first.is_none() {
-            if typed.chars().count() < 8 {
-                gate.error = Some("Use at least 8 characters".into());
+        let (method, params) = if gate.create && gate.first.is_none() {
+            if typed.is_empty() {
+                ("vault.create", json!({"passphrase": "", "keyring": true}))
+            } else if typed.chars().count() < 8 {
+                gate.error = Some("Use at least 8 characters, or leave empty for keyring".into());
+                return Ok(());
             } else {
                 gate.first = Some(typed);
+                return Ok(());
             }
-            return Ok(());
-        }
-        if gate.create && gate.first.take().as_deref() != Some(&typed) {
-            gate.error = Some("They differ. Choose a passphrase again.".into());
-            return Ok(());
-        }
+        } else if gate.create {
+            if gate.first.take().as_deref() != Some(&typed) {
+                gate.error = Some("They differ. Choose a passphrase again.".into());
+                return Ok(());
+            }
+            let enroll_keyring = self.cfg.security.unlock.iter().any(|u| u == "keyring");
+            (
+                "vault.create",
+                json!({"passphrase": typed, "keyring": enroll_keyring}),
+            )
+        } else if typed.is_empty() {
+            ("unlock", json!({}))
+        } else {
+            ("unlock", json!({"passphrase": typed}))
+        };
         gate.working = true;
-        let (client, done, create) = (self.client.clone(), self.done.clone(), gate.create);
+        let (client, done) = (self.client.clone(), self.done.clone());
         tokio::spawn(async move {
-            let result = client
-                .call(
-                    if create { "vault.create" } else { "unlock" },
-                    json!({"passphrase": typed}),
-                )
-                .await;
-            let _ = done.send(Done::Gate(
-                result.map(|v| v["recovery"].as_str().map(str::to_string)),
-            ));
+            let result = client.call(method, params).await;
+            let _ = done.send(Done::Gate(result.map(|v| {
+                v["recovery"].as_str().map(|code| {
+                    (
+                        code.to_string(),
+                        v["keyring"].as_bool().unwrap_or(false),
+                        v["keyring_error"].as_str().map(str::to_string),
+                    )
+                })
+            })));
         });
         Ok(())
     }
@@ -2686,6 +2725,18 @@ impl App {
                 self.send("session.delete", json!({"session": id}), "Deleted")
             }
             "delete" => self.say("Not deleted"),
+            "vault-reset" => {
+                if text.trim() == "reset vault" {
+                    self.client.call("vault.reset", json!({})).await?;
+                    self.has_keyring = false;
+                    self.has_passphrase = false;
+                    self.lock_screen(true);
+                    self.resume = None;
+                    self.say("Vault and chats wiped. Press Enter for a fresh keyring-encrypted vault.");
+                } else {
+                    self.say("Vault was not reset");
+                }
+            }
             "bulk-delete" => {
                 let ids = std::mem::take(&mut self.pending_delete);
                 if text.trim() != about || ids.is_empty() {
