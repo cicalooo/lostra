@@ -194,7 +194,7 @@ const SETTINGS_PAGES: &[(&str, &str, &[Field])] = &[
 
 const CONTEXTS: &[i64] = &[8192, 16384, 32768, 49152, 65536, 98304, 131072, 196608, 262144];
 const ON_OFF: &str = "Lets the model see images, PDF pages and video frames. Needs memory for the vision part.";
-const NINFER_KV: Options = &[("", "engine decides"), ("bf16", "16 bits, the largest"), ("int8", "8 bits"), ("fp8", "8 bits"), ("rk8v4", "8-bit keys, 4-bit values"), ("k8v4", "8-bit keys, 4-bit values"), ("nvfp4", "4 bits"), ("rk4v4", "4 bits"), ("rk4v4-e8", "4 bits"), ("rk2v4-e8", "2-bit keys, 4-bit values"), ("sk4v4", "4 bits"), ("sk4v2", "4-bit keys, 2-bit values"), ("sk2v2", "2 bits, the smallest"), ("bf16p", "16 bits")];
+const NINFER_KV: Options = &[("", "engine decides"), ("bf16", "16 bits, the largest"), ("fp16", "16 bits"), ("int8", "8 bits"), ("fp8", "8 bits"), ("mxfp8", "8 bits, block-scaled"), ("rk8v4", "8-bit keys, 4-bit values"), ("k8v4", "8-bit keys, 4-bit values"), ("nvfp4", "4 bits"), ("rk4v4", "4 bits"), ("rk4v4-e8", "4 bits"), ("rk2v4-e8", "2-bit keys, 4-bit values"), ("sk4v4", "4 bits"), ("sk4v2", "4-bit keys, 2-bit values"), ("sk2v2", "2 bits, the smallest"), ("bf16p", "16 bits")];
 const BASALT_KV: Options = &[("", "engine decides"), ("fp16", "16 bits, the largest"), ("int8", "8 bits"), ("fp8", "8 bits"), ("k8v5", "8-bit keys, 5-bit values"), ("k8v4", "8-bit keys, 4-bit values"), ("nvfp4", "4 bits"), ("q4_0", "4 bits")];
 const MEMORY: &str = "Context and memory";
 const THINKING: &str = "Sampling while thinking is on";
@@ -232,14 +232,14 @@ fn fields(engine: EngineKind) -> Vec<Field> {
     if engine == Ninfer {
         all.push(f(MEMORY, "Experts", &["expert_residency"], Kind::Choice(&[("", "engine decides"), ("device", "in VRAM, fastest"), ("host", "in RAM"), ("disk", "read from disk, slowest")]), "Where the expert layers stay, which are most of the model."));
         all.push(f(MEMORY, "N-gram table", &["ngram_residency"], Kind::Choice(&[("", "engine decides"), ("disk", "read from disk"), ("ram", "all of it in RAM"), ("ram-hot", "the busy part in RAM")]), "Where the n-gram table stays."));
-        all.push(f(MEMORY, "Guess ahead", &["spec"], Kind::Choice(&[("", "off"), ("mtp", "with the model's own prediction heads"), ("dmtp", ""), ("dflash", ""), ("dflash2", ""), ("dspark", ""), ("dspine", "")]), "Speculative decoding: writes several tokens per step when the guesses are right. The model file has to support the method."));
+        all.push(f(MEMORY, "Guess ahead", &["spec"], Kind::Choice(&[("", "engine decides"), ("none", "off"), ("mtp", "with the model's own prediction heads"), ("dmtp", ""), ("dflash", ""), ("dflash2", ""), ("dspark", ""), ("dspine", "")]), "Speculative decoding: writes several tokens per step when the guesses are right. The model file has to support the method."));
         all.push(f(MEMORY, "Tokens guessed", &["draft_tokens"], Kind::Steps(&[1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15]), "How many tokens are guessed at a time, 1 to 15."));
     }
     if engine == Basalt {
         all.push(f(MEMORY, "Embedding table", &["ngram_residency"], Kind::Choice(&[("", "engine decides"), ("disk", "read from disk"), ("ram", "all of it in RAM")]), "Where the large per-layer table stays."));
     }
     all.push(f(MEMORY, "Image size", &["image_budget_px"], Kind::Steps(&[250_000, 500_000, 1_000_000, 2_000_000, 4_000_000]), "Images are scaled down to this many pixels. More pixels show small text and cost more tokens."));
-    all.push(f("Thinking", "Effort", &["reasoning_effort"], Kind::Choice(&[("low", "brief"), ("medium", ""), ("high", "thorough")]), "How long the model thinks while /think is on high."));
+    all.push(f("Thinking", "Effort", &["reasoning_effort"], Kind::Choice(&[("low", "brief"), ("medium", ""), ("high", "thorough"), ("max", "deepest")]), "How long the model thinks while /think is on high."));
     all.extend(sampling(THINKING, [&["sampling", "thinking", "temperature"], &["sampling", "thinking", "top_p"], &["sampling", "thinking", "top_k"], &["sampling", "thinking", "min_p"], &["sampling", "thinking", "presence_penalty"]]));
     all.extend(sampling(DIRECT, [&["sampling", "direct", "temperature"], &["sampling", "direct", "top_p"], &["sampling", "direct", "top_k"], &["sampling", "direct", "min_p"], &["sampling", "direct", "presence_penalty"]]));
     all.push(f("System prompt", "Prompt", &["system_prompt"], Kind::Prompt, "Used instead of the shared prompt while this profile answers. Save an empty text to use the shared one again."));

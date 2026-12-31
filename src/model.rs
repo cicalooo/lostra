@@ -87,9 +87,12 @@ fn inspect_ninfer(reader: &mut BufReader<File>, info: &mut ModelInfo) {
     let Some(components) = root["components"].as_object() else { return };
     let text_cfg = components.get("text").and_then(|c| c.get("config")).and_then(Value::as_object);
     if let Some(cfg) = text_cfg {
-        let moe = ["num_experts", "num_local_experts", "n_routed_experts", "num_routed_experts"]
-            .into_iter()
-            .any(|k| cfg.get(k).and_then(Value::as_u64).is_some_and(|n| n > 1));
+        let has_experts = |obj: &serde_json::Map<String, Value>| {
+            ["num_experts", "num_local_experts", "n_routed_experts", "num_routed_experts"]
+                .into_iter()
+                .any(|k| obj.get(k).and_then(Value::as_u64).is_some_and(|n| n > 1))
+        };
+        let moe = has_experts(cfg) || cfg.get("moe").and_then(Value::as_object).is_some_and(has_experts);
         info.is_moe = Some(moe);
         info.max_ctx = cfg.get("max_position_embeddings").and_then(Value::as_u64).map(|n| n as usize);
         let model_type = cfg.get("model_type").and_then(Value::as_str).unwrap_or("").to_lowercase();
@@ -354,6 +357,14 @@ mod tests {
         );
         let m = inspect(&moe);
         assert_eq!((m.engine, m.is_moe, m.vision, m.spec.as_deref(), m.needs_ngram), (Some(EngineKind::Ninfer), Some(true), Some(false), Some("mtp"), true));
+
+        let mistral5 = dir.path().join("nemochonk.ninfer");
+        write_ninfer(
+            &mistral5,
+            r#"{"components":{"mtp":{},"text":{"config":{"model_type":"mistral5","moe":{"num_experts":512},"max_position_embeddings":1048576}},"vision":{}},"metadata":{"name":"NemoChonk"}}"#,
+        );
+        let n = inspect(&mistral5);
+        assert_eq!((n.engine, n.is_moe, n.vision, n.spec.as_deref(), n.needs_ngram, n.max_ctx), (Some(EngineKind::Ninfer), Some(true), Some(true), Some("mtp"), false, Some(1_048_576)));
     }
 
     fn push_str(out: &mut Vec<u8>, s: &str) {

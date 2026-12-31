@@ -289,7 +289,7 @@ pub fn launch_args(cfg: &Config, p: &Profile, port: u16, key: &str, secret: &std
                     add(&[flag, value]);
                 }
             }
-            if let Some(n) = p.draft_tokens.filter(|_| p.spec.is_some()) {
+            if let Some(n) = p.draft_tokens.filter(|_| p.spec.as_deref().is_some_and(|s| s != "none")) {
                 add(&["--draft-tokens", &n.to_string()]);
             }
             if p.vision {
@@ -577,6 +577,10 @@ mod tests {
         }
         assert!(!args.contains("SECRET"), "the key must not show in the process list");
         assert_eq!(secret_text(EngineKind::Ninfer, "K"), "api-key = K\n");
+
+        let no_spec = Profile { spec: Some("none".into()), draft_tokens: Some(6), ..prof.clone() };
+        let no_spec_args = launch_args(&cfg, &no_spec, 47811, "SECRET", &secret).unwrap().join(" ");
+        assert!(no_spec_args.contains("--spec none") && !no_spec_args.contains("--draft-tokens"), "{no_spec_args}");
 
         let basalt = Profile { engine: EngineKind::Basalt, ngram_residency: Some("ram".into()), kv_dtype: Some("int8".into()), ..prof.clone() };
         let args = launch_args(&cfg, &basalt, 1, "SECRET", &secret).unwrap().join(" ");
