@@ -1269,6 +1269,7 @@ fn open_browser(app: &mut App, dir: &Path, exts: &[&str], kind: Option<Kind>) {
                 Some(Kind::Model) => {
                     !lower.contains("ngram-table")
                         && !lower.contains("engram-table")
+                        && !lower.contains("-engram")
                         && !lower.contains("mmproj")
                 }
                 _ => true,
@@ -1500,6 +1501,22 @@ fn ready(paths: &Paths, cfg: &Config, name: &str) -> Result<(), String> {
     {
         return Err("file missing".into());
     }
+    if p.engine == EngineKind::Ninfer
+        && p.ngram_table.as_ref().is_none_or(|s| s.is_empty())
+        && !p
+            .extra_args
+            .iter()
+            .any(|a| a == "--no-ngram-table" || a == "--ngram-table")
+        && let Ok(model_path) = cfg.find_model(&p.model)
+    {
+        let info = model::inspect(&model_path);
+        if info.is_table_only {
+            return Err("table file, not model".into());
+        }
+        if info.needs_ngram {
+            return Err("needs n-gram table".into());
+        }
+    }
     engine::engine_binary(cfg, p.engine)
         .map(drop)
         .map_err(|_| format!("no {}", p.engine.name()))
@@ -1523,6 +1540,7 @@ fn model_files(cfg: &Config, engine: EngineKind, kind: Kind) -> Vec<(String, u64
                 Kind::Model => {
                     !name.contains("ngram-table")
                         && !name.contains("engram-table")
+                        && !name.contains("-engram")
                         && !name.contains("mmproj")
                 }
                 Kind::DraftModel => !name.contains("mmproj"),
@@ -2727,6 +2745,9 @@ fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
         .as_ref()
         .map_or_else(|| cleaned.clone(), |p| stored_model_path(&app.cfg, p));
     let info = real.as_ref().map(|p| model::inspect(p)).unwrap_or_default();
+    if info.is_table_only {
+        bail!("that file is an N-gram/Engram table, not a model — set it under N-gram table");
+    }
     let (cur_engine, base) = {
         let s = app.profiles.as_ref().context("no profile is open")?;
         (engine_of(&s.values), s.base.clone())
@@ -2760,7 +2781,11 @@ fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
             changes.push((key, None));
         }
     }
-    let big_moe = info.is_moe == Some(true) && info.file_bytes > 18 * (1 << 30);
+    let vram_bytes = app
+        .vram
+        .map(|(_, total_mib)| total_mib * (1 << 20))
+        .unwrap_or(24 * (1 << 30));
+    let big_moe = info.is_moe == Some(true) && info.file_bytes > vram_bytes.saturating_mul(3) / 4;
     if let Some(moe) = info.is_moe {
         notes.push(if moe { "MoE".into() } else { "Dense".into() });
     }
@@ -2784,10 +2809,7 @@ fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
                 let aux = real
                     .as_ref()
                     .filter(|_| info.needs_ngram)
-                    .and_then(|p| {
-                        model::sibling_aux(p, "ngram", "ninfer")
-                            .or_else(|| model::sibling_aux(p, "engram", "ninfer"))
-                    });
+                    .and_then(|p| model::sibling_table(p));
                 let table = match aux {
                     Some(p) => {
                         notes.push("n-gram table found".into());
@@ -2795,7 +2817,7 @@ fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
                     }
                     None => {
                         if info.needs_ngram {
-                            notes.push("pick n-gram table".into());
+                            notes.push("needs n-gram/engram table".into());
                         }
                         None
                     }
@@ -2807,10 +2829,11 @@ fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
                 };
                 (table, res)
             };
-            let spec_val = info.spec.clone().map(|s| {
-                notes.push(s.clone());
-                Value::String(s)
-            });
+            // Leave spec unset so ninfer-serve picks the model's tuned default drafter & thresholds.
+            if let Some(spec) = &info.spec {
+                notes.push(format!("auto {spec}"));
+            }
+            let spec_val = None;
             let ctx = info.max_ctx.map_or(65_536, |m| m.clamp(4096, 65_536)) as i64;
             notes.push(format!("{}K ctx", ctx / 1024));
             changes.extend([
@@ -4571,12 +4594,10 @@ mod tests {
         .unwrap();
         open(&mut app, None);
         let info = model::inspect(&dense_ninfer);
+        assert_eq!(info.spec.as_deref(), Some("dflash2"));
         create_from_file(&mut app, "swappable", &dense_ninfer, &info).unwrap();
         let prof = Config::profile(&p, "swappable").unwrap();
-        assert_eq!(
-            (prof.engine, prof.spec.as_deref()),
-            (EngineKind::Ninfer, Some("dflash2"))
-        );
+        assert_eq!((prof.engine, prof.spec.as_deref()), (EngineKind::Ninfer, None));
 
         // Switching to a GGUF clears NInfer speculative/kv/expert fields cleanly.
         attach_model(&mut app, &dense_gguf.display().to_string()).unwrap();
@@ -4598,23 +4619,26 @@ mod tests {
                 .is_none()
         );
 
-        // Embedded engram (Hy4.1-flash) keeps N-gram residency editable with no external table.
+        // Embedded engram (prefix contains `engram/table`) keeps N-gram residency editable with no external table.
         let hy4 = weights.join("hy4-flash.ninfer");
         {
             use std::io::Write;
+            let prefix = b"engram/table\0";
             let json = br#"{"components":{"dfly2":{},"engram":{},"text":{"config":{"model_type":"hy4_flash","n_routed_experts":512,"engram_head_dim":96,"max_position_embeddings":1048576}},"vision":{}},"metadata":{"name":"Hy4.1-flash"}}"#;
-            let hdr_len = (16 + json.len()) as u64;
+            let hdr_len = (16 + prefix.len() + json.len()) as u64;
             let mut f = std::fs::File::create(&hy4).unwrap();
             f.write_all(b"NINFER\x00\x04").unwrap();
             f.write_all(&hdr_len.to_le_bytes()).unwrap();
+            f.write_all(prefix).unwrap();
             f.write_all(json).unwrap();
         }
         let hy4_info = model::inspect(&hy4);
+        assert_eq!(hy4_info.spec.as_deref(), Some("dfly2"));
         create_from_file(&mut app, "hy4-test", &hy4, &hy4_info).unwrap();
         let hprof = Config::profile(&p, "hy4-test").unwrap();
         assert_eq!(
             (hprof.engine, hprof.vision, hprof.spec.as_deref()),
-            (EngineKind::Ninfer, true, Some("dfly2"))
+            (EngineKind::Ninfer, true, None)
         );
         assert!(hprof.ngram_table.is_none());
         let st = app.profiles.as_ref().unwrap();
@@ -4624,6 +4648,35 @@ mod tests {
             .find(|f| f.key.eq_slice(&["ngram_residency"]))
             .unwrap();
         assert!(!st.is_inactive(&res_field, &app));
+
+        // External v4 table descriptor reports missing table in ready() until paired, then pairs sibling table.
+        let ext_dir = dir.path().join("ext");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let hy4_ext = ext_dir.join("Hy4.1-flash-OrbitQuant.ninfer");
+        {
+            use std::io::Write;
+            let json = br#"{"components":{"dfly2":{},"engram":{"config":{"table_sha256":"abc"}},"text":{"config":{"model_type":"hy4_flash","n_routed_experts":512,"max_position_embeddings":1048576}}},"metadata":{"name":"Hy4.1-flash"}}"#;
+            let hdr_len = (16 + json.len()) as u64;
+            let mut f = std::fs::File::create(&hy4_ext).unwrap();
+            f.write_all(b"NINFER\x00\x04").unwrap();
+            f.write_all(&hdr_len.to_le_bytes()).unwrap();
+            f.write_all(json).unwrap();
+        }
+        let ext_info = model::inspect(&hy4_ext);
+        create_from_file(&mut app, "hy4-ext", &hy4_ext, &ext_info).unwrap();
+        assert_eq!(
+            ready(&p, &app.cfg, "hy4-ext"),
+            Err("needs n-gram table".into())
+        );
+        let table = ext_dir.join("Hy4.1-flash-Engram-IQ4_NL.ninfer");
+        std::fs::write(&table, b"").unwrap();
+        attach_model(&mut app, &hy4_ext.display().to_string()).unwrap();
+        assert!(
+            Config::profile(&p, "hy4-ext")
+                .unwrap()
+                .ngram_table
+                .is_some_and(|t| t.contains("Hy4.1-flash-Engram"))
+        );
     }
 
     #[test]

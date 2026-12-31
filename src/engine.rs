@@ -369,6 +369,71 @@ impl Drop for Group {
     }
 }
 
+#[derive(Default)]
+struct EngineLog {
+    stderr_head: Vec<String>,
+    saw_usage: bool,
+    stderr_tail: VecDeque<String>,
+    stdout_tail: VecDeque<String>,
+}
+
+fn push_tail(q: &mut VecDeque<String>, line: String) {
+    if q.len() == 12 {
+        q.pop_front();
+    }
+    q.push_back(line);
+}
+
+fn record_line(log: &mut EngineLog, is_stderr: bool, line: String) {
+    if is_stderr {
+        if !log.saw_usage {
+            let trimmed = line.trim();
+            if trimmed.starts_with("usage:") || trimmed.starts_with("Usage:") {
+                log.saw_usage = true;
+            } else if !trimmed.is_empty() && log.stderr_head.len() < 16 {
+                log.stderr_head.push(line.clone());
+            }
+        }
+        push_tail(&mut log.stderr_tail, line);
+    } else {
+        push_tail(&mut log.stdout_tail, line);
+    }
+}
+
+/// Prefer leading stderr error lines over a trailing `--help`/`NOTES` usage dump.
+fn format_startup_log(log: &EngineLog) -> String {
+    if !log.stderr_head.is_empty() {
+        return log.stderr_head.join("\n");
+    }
+    let clean = |q: &VecDeque<String>| -> Vec<String> {
+        let mut out = Vec::new();
+        for l in q {
+            let t = l.trim();
+            if t.starts_with("usage:") || t.starts_with("Usage:") || t == "NOTES" {
+                break;
+            }
+            if !t.is_empty() {
+                out.push(l.clone());
+            }
+        }
+        out
+    };
+    let err = clean(&log.stderr_tail);
+    if !err.is_empty() {
+        return err.join("\n");
+    }
+    let out = clean(&log.stdout_tail);
+    if !out.is_empty() {
+        return out.join("\n");
+    }
+    log.stderr_tail
+        .iter()
+        .chain(&log.stdout_tail)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 struct Running {
     // Before the child, so the group goes first.
     _group: Group,
@@ -376,7 +441,7 @@ struct Running {
     profile: Profile,
     child: Child,
     client: Client,
-    tail: Arc<StdMutex<VecDeque<String>>>,
+    tail: Arc<StdMutex<EngineLog>>,
 }
 
 pub struct Supervisor {
@@ -468,8 +533,6 @@ pub fn launch_args(
                 "--port",
                 &port,
                 "--max-context",
-                &ctx,
-                "--kv-capacity",
                 &ctx,
             ]);
             let has_table = p.ngram_table.as_ref().is_some_and(|s| !s.is_empty());
@@ -634,6 +697,26 @@ impl Supervisor {
         for file in crate::setup::needed(profile) {
             cfg.find_model(file)?;
         }
+        if profile.engine == EngineKind::Ninfer {
+            let model_path = cfg.find_model(&profile.model)?;
+            let info = crate::model::inspect(&model_path);
+            if info.is_table_only {
+                bail!(
+                    "{} is an N-gram/Engram table, not a model (set it under N-gram table instead)",
+                    profile.model
+                );
+            }
+            let has_table = profile.ngram_table.as_ref().is_some_and(|s| !s.is_empty())
+                || profile
+                    .extra_args
+                    .iter()
+                    .any(|a| a == "--no-ngram-table" || a == "--ngram-table");
+            if info.needs_ngram && !has_table {
+                bail!(
+                    "{name} needs an external N-gram/Engram table. Pick one under N-gram table in Ctrl+P, or add --no-ngram-table to extra_args (degrades quality)."
+                );
+            }
+        }
         self.set(State::Starting {
             profile: name.into(),
         });
@@ -719,9 +802,9 @@ impl Supervisor {
             .spawn()
             .with_context(|| format!("start {}", bin.display()))?;
         let group = Group::of(&child);
-        let tail = Arc::new(StdMutex::new(VecDeque::new()));
-        keep_tail(child.stdout.take().context("no stdout")?, tail.clone());
-        keep_tail(child.stderr.take().context("no stderr")?, tail.clone());
+        let tail = Arc::new(StdMutex::new(EngineLog::default()));
+        keep_tail(child.stdout.take().context("no stdout")?, tail.clone(), false);
+        keep_tail(child.stderr.take().context("no stderr")?, tail.clone(), true);
         let http = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
@@ -736,13 +819,7 @@ impl Supervisor {
         loop {
             if let Some(status) = child.try_wait()? {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                let log = tail
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let log = format_startup_log(&tail.lock().unwrap());
                 bail!("{} stopped while loading ({status})\n{log}", bin.display());
             }
             let health = http
@@ -784,7 +861,8 @@ impl Supervisor {
         };
         match r.child.try_wait() {
             Ok(Some(status)) => {
-                let last = r.tail.lock().unwrap().back().cloned().unwrap_or_default();
+                let last = format_startup_log(&r.tail.lock().unwrap());
+                let last = last.lines().last().unwrap_or("").to_string();
                 *running = None;
                 self.failures.lock().unwrap().1 += 1;
                 self.set(State::Failed {
@@ -815,7 +893,11 @@ impl Supervisor {
     }
 }
 
-fn keep_tail(out: impl AsyncRead + Unpin + Send + 'static, tail: Arc<StdMutex<VecDeque<String>>>) {
+fn keep_tail(
+    out: impl AsyncRead + Unpin + Send + 'static,
+    tail: Arc<StdMutex<EngineLog>>,
+    is_stderr: bool,
+) {
     tokio::spawn(async move {
         let mut reader = BufReader::new(out);
         let mut buf = Vec::new();
@@ -825,12 +907,12 @@ fn keep_tail(out: impl AsyncRead + Unpin + Send + 'static, tail: Arc<StdMutex<Ve
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     let line = String::from_utf8_lossy(&buf);
-                    let line = line.trim_end_matches(['\r', '\n']);
-                    let mut tail = tail.lock().unwrap();
-                    if tail.len() == 12 {
-                        tail.pop_front();
-                    }
-                    tail.push_back(line.chars().take(400).collect());
+                    let line = line
+                        .trim_end_matches(['\r', '\n'])
+                        .chars()
+                        .take(400)
+                        .collect();
+                    record_line(&mut tail.lock().unwrap(), is_stderr, line);
                 }
             }
         }
@@ -1003,6 +1085,42 @@ mod tests {
             !hy4_args.contains("--ngram-table"),
             "embedded engram must not pass --ngram-table: {hy4_args}"
         );
+        assert!(
+            !hy4_args.contains("--kv-capacity"),
+            "must leave --kv-capacity to ninfer-serve auto sizing: {hy4_args}"
+        );
+        assert!(hy4_args.contains("--max-context 131072"));
+    }
+
+    #[test]
+    fn startup_log_preserves_error_before_usage_dump() {
+        let mut log = EngineLog::default();
+        record_line(&mut log, true, "error: missing --ngram-table".into());
+        record_line(&mut log, true, "usage: ninfer-serve <model.ninfer>".into());
+        for i in 0..40 {
+            record_line(&mut log, true, format!("  --flag-{i} description"));
+        }
+        record_line(&mut log, true, "NOTES".into());
+        record_line(&mut log, true, "Host state=8 slots, Host KV=8192 MiB.".into());
+        assert_eq!(format_startup_log(&log), "error: missing --ngram-table");
+    }
+
+    #[test]
+    fn ninfer_spec_none_omits_draft_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = test_paths(dir.path());
+        std::fs::create_dir_all(&p.config).unwrap();
+        std::fs::write(
+            p.config.join("config.toml"),
+            format!("[models]\ndirs = [{:?}]\n", dir.path()),
+        )
+        .unwrap();
+        let cfg = Config::load(&p).unwrap();
+        let mut prof: Profile = Config::template(EngineKind::Ninfer).try_into().unwrap();
+        prof.model = "model.ninfer".into();
+        prof.vision = true;
+        let secret = dir.path().join("k");
+        std::fs::write(dir.path().join(&prof.model), "").unwrap();
 
         let no_spec = Profile {
             spec: Some("none".into()),

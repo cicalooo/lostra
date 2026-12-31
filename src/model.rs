@@ -14,6 +14,7 @@ pub struct ModelInfo {
     pub spec: Option<String>,
     pub needs_ngram: bool,
     pub has_embedded_ngram: bool,
+    pub is_table_only: bool,
     pub max_ctx: Option<usize>,
     pub file_bytes: u64,
 }
@@ -91,14 +92,28 @@ fn inspect_ninfer(reader: &mut BufReader<File>, info: &mut ModelInfo) {
     if reader.read_exact(&mut raw).is_err() {
         return;
     }
-    let root = find_ninfer_json(&raw);
-    let Some(root) = root else { return };
+    let Some((json_idx, root)) = find_ninfer_json(&raw) else {
+        return;
+    };
     info.name = root["metadata"]["name"].as_str().map(str::to_string);
     let Some(components) = root["components"].as_object() else {
         return;
     };
-    let embedded_ngram = components.contains_key("ngram") || components.contains_key("engram");
-    info.has_embedded_ngram = embedded_ngram;
+    // External v4 artifacts carry `components.ngram` / `components.engram` metadata descriptors
+    // (`table_sha256`), whereas embedded tables include the `ngram/table` or `engram/table` tensor.
+    let prefix = &raw[..json_idx];
+    let has_table_tensor = prefix.windows(11).any(|w| w == b"ngram/table")
+        || prefix.windows(12).any(|w| w == b"engram/table");
+    let has_table_comp = components.contains_key("ngram") || components.contains_key("engram");
+    let has_external_sha = ["ngram", "engram"].into_iter().any(|k| {
+        components
+            .get(k)
+            .and_then(|c| c.get("config"))
+            .and_then(|c| c.get("table_sha256"))
+            .is_some()
+    });
+    info.is_table_only = !components.contains_key("text") && has_table_comp;
+    info.has_embedded_ngram = has_table_tensor;
     let text_cfg = components
         .get("text")
         .and_then(|c| c.get("config"))
@@ -124,21 +139,24 @@ fn inspect_ninfer(reader: &mut BufReader<File>, info: &mut ModelInfo) {
             .get("max_position_embeddings")
             .and_then(Value::as_u64)
             .map(|n| n as usize);
-        let model_type = cfg
-            .get("model_type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_lowercase();
-        info.needs_ngram = !embedded_ngram
-            && (cfg.keys().any(|k| {
-                let k = k.to_lowercase();
-                k.contains("ngram") || k.contains("engram")
-            }) || ["flash_next", "qwen4", "deepseek_v4", "hy4"]
-                .iter()
-                .any(|p| model_type.contains(p)));
-    } else {
-        info.needs_ngram = false;
     }
+    info.needs_ngram = !info.is_table_only
+        && !has_table_tensor
+        && (has_external_sha
+            || has_table_comp
+            || text_cfg.is_some_and(|cfg| {
+                let model_type = cfg
+                    .get("model_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_lowercase();
+                cfg.keys().any(|k| {
+                    let k = k.to_lowercase();
+                    k.contains("ngram") || k.contains("engram")
+                }) || ["flash_next", "qwen4", "deepseek_v4", "hy4"]
+                    .iter()
+                    .any(|p| model_type.contains(p))
+            }));
     info.vision = Some(components.contains_key("vision"));
     info.spec = [
         "dflash2", "dflash", "dspark", "dspine", "dfly2", "eagle3", "dmtp", "mtp",
@@ -148,7 +166,7 @@ fn inspect_ninfer(reader: &mut BufReader<File>, info: &mut ModelInfo) {
     .map(str::to_string);
 }
 
-fn find_ninfer_json(raw: &[u8]) -> Option<Value> {
+fn find_ninfer_json(raw: &[u8]) -> Option<(usize, Value)> {
     let mut pos = 0;
     while let Some(rel) = raw[pos..].iter().position(|b| *b == b'{') {
         let idx = pos + rel;
@@ -157,7 +175,7 @@ fn find_ninfer_json(raw: &[u8]) -> Option<Value> {
             .next()
             && v.get("components").is_some_and(Value::is_object)
         {
-            return Some(v);
+            return Some((idx, v));
         }
         pos = idx + 1;
     }
@@ -330,6 +348,36 @@ fn inspect_basalt(reader: &mut BufReader<File>, info: &mut ModelInfo) {
     });
 }
 
+/// Find a matching companion N-gram/Engram `.ninfer` table beside `model`,
+/// requiring at least 4 matching leading stem chars to avoid cross-family pairing.
+pub fn sibling_table(model: &Path) -> Option<PathBuf> {
+    let dir = model.parent()?;
+    let stem = model.file_stem()?.to_string_lossy().to_lowercase();
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p != model && p.is_file())
+        .filter_map(|p| {
+            let name = p.file_name()?.to_string_lossy().to_lowercase();
+            let ext_ok = p
+                .extension()
+                .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("ninfer"));
+            if !ext_ok || (!name.contains("ngram") && !name.contains("engram")) {
+                return None;
+            }
+            let other = p.file_stem()?.to_string_lossy().to_lowercase();
+            let shared = stem
+                .chars()
+                .zip(other.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            (shared >= 4).then_some((shared, p))
+        })
+        .max_by_key(|(shared, _)| *shared)
+        .map(|(_, p)| p)
+}
+
 /// Find a matching companion file (such as an `mmproj` `.gguf` or `ngram-table` `.ninfer`) beside `model`.
 pub fn sibling_aux(model: &Path, needle: &str, ext: &str) -> Option<PathBuf> {
     let dir = model.parent()?;
@@ -438,14 +486,17 @@ mod tests {
         assert_eq!(suggested_name(p, &named), "muse-glimmer-1.5-30b");
     }
 
-    fn write_ninfer(path: &Path, json: &str) {
-        let prefix = vec![0u8; 32];
+    fn write_ninfer_with_prefix(path: &Path, prefix: &[u8], json: &str) {
         let hdr_len = (16 + prefix.len() + json.len()) as u64;
         let mut f = File::create(path).unwrap();
         f.write_all(b"NINFER\x00\x04").unwrap();
         f.write_all(&hdr_len.to_le_bytes()).unwrap();
-        f.write_all(&prefix).unwrap();
+        f.write_all(prefix).unwrap();
         f.write_all(json.as_bytes()).unwrap();
+    }
+
+    fn write_ninfer(path: &Path, json: &str) {
+        write_ninfer_with_prefix(path, &[0u8; 32], json);
     }
 
     #[test]
@@ -532,8 +583,9 @@ mod tests {
         );
 
         let hy4_embedded = dir.path().join("hy4-embedded.ninfer");
-        write_ninfer(
+        write_ninfer_with_prefix(
             &hy4_embedded,
+            b"engram/table\0",
             r#"{"components":{"dfly2":{},"engram":{},"text":{"config":{"model_type":"hy4_flash","n_routed_experts":512,"engram_head_dim":96,"max_position_embeddings":1048576}},"vision":{}},"metadata":{"name":"Hy4.1-flash-OrbitQuant-STQ-2bit"}}"#,
         );
         let h = inspect(&hy4_embedded);
@@ -545,6 +597,7 @@ mod tests {
                 h.spec.as_deref(),
                 h.has_embedded_ngram,
                 h.needs_ngram,
+                h.is_table_only,
                 h.max_ctx
             ),
             (
@@ -554,17 +607,41 @@ mod tests {
                 Some("dfly2"),
                 true,
                 false,
+                false,
                 Some(1_048_576)
             )
         );
 
-        let hy4_ext = dir.path().join("hy4-ext.ninfer");
+        // External v4 descriptor (table_sha256, no `engram/table` tensor in binary prefix).
+        let hy4_ext = dir.path().join("Hy4.1-flash-OrbitQuant-STQ-2bit-ninferall-v4.ninfer");
         write_ninfer(
             &hy4_ext,
-            r#"{"components":{"dfly2":{},"text":{"config":{"model_type":"hy4_flash","n_routed_experts":512,"engram_head_dim":96,"max_position_embeddings":1048576}}},"metadata":{"name":"Hy4.1-flash"}}"#,
+            r#"{"components":{"dfly2":{},"engram":{"config":{"table_sha256":"abc"}},"text":{"config":{"model_type":"hy4_flash","n_routed_experts":512,"engram_head_dim":96,"max_position_embeddings":1048576}}},"metadata":{"name":"Hy4.1-flash"}}"#,
         );
         let hx = inspect(&hy4_ext);
-        assert!(!hx.has_embedded_ngram && hx.needs_ngram);
+        assert!(!hx.has_embedded_ngram && hx.needs_ngram && !hx.is_table_only);
+
+        let qwen4_ext = dir.path().join("Qwen4-35B-A3B-Uncensored-DealignAI-Q4_K_M-ninferall-v4.ninfer");
+        write_ninfer(
+            &qwen4_ext,
+            r#"{"components":{"dflash2":{},"mtp":{},"ngram":{"config":{"table_sha256":"def"}},"text":{"config":{"model_type":"qwen4_exp_text","num_experts":256,"max_position_embeddings":1048576}},"vision":{}},"metadata":{"name":"qwen4-35b-a3b-uncensored-dealignai"}}"#,
+        );
+        let qx = inspect(&qwen4_ext);
+        assert!(!qx.has_embedded_ngram && qx.needs_ngram && !qx.is_table_only);
+
+        // Table-only artifact (no `text` component).
+        let hy4_table = dir.path().join("Hy4.1-flash-Engram-IQ4_NL-ninferall-v4.ninfer");
+        write_ninfer_with_prefix(
+            &hy4_table,
+            b"engram/table\0",
+            r#"{"components":{"engram":{"config":{"model_type":"hy4_flash_engram"}}}}"#,
+        );
+        let ht = inspect(&hy4_table);
+        assert!(ht.is_table_only && !ht.needs_ngram);
+
+        // sibling_table matches same-family table and refuses cross-family mismatch.
+        assert_eq!(sibling_table(&hy4_ext), Some(hy4_table));
+        assert_eq!(sibling_table(&qwen4_ext), None);
     }
 
     fn push_str(out: &mut Vec<u8>, s: &str) {
@@ -645,7 +722,7 @@ mod tests {
     #[test]
     fn ninfer_json_handles_reordered_keys_and_gguf_caps_nesting() {
         let reordered = br#"{"metadata":{"name":"Alt"},"components":{"dfly2":{},"text":{"config":{"model_type":"x"}}}}"#;
-        let v = find_ninfer_json(reordered).unwrap();
+        let (_, v) = find_ninfer_json(reordered).unwrap();
         assert_eq!(v["metadata"]["name"], "Alt");
 
         // Build deeply nested GGUF array (val_type=9, elem=9, count=1) x 12
