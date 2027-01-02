@@ -14,6 +14,11 @@ pub struct ModelInfo {
     pub spec: Option<String>,
     pub needs_ngram: bool,
     pub has_embedded_ngram: bool,
+    /// GGUF `general.type`: "model", "mmproj", "imatrix", ...
+    pub gguf_type: Option<String>,
+    /// GGUF tensor names include a `.nextn.` (MTP head) block, so llama.cpp
+    /// can self-draft with `--spec-type draft-mtp` and no external draft file.
+    pub has_embedded_mtp: bool,
     pub is_table_only: bool,
     pub max_ctx: Option<usize>,
     pub file_bytes: u64,
@@ -286,17 +291,21 @@ fn inspect_gguf(reader: &mut BufReader<File>, magic: &[u8; 8], info: &mut ModelI
     if !matches!(version, 2 | 3) {
         return;
     }
-    let (Some(_tensors), Some(kv_count)) = (read_u64(reader), read_u64(reader)) else {
+    let (Some(tensor_count), Some(kv_count)) = (read_u64(reader), read_u64(reader)) else {
         return;
     };
     info.engine = Some(EngineKind::Llama);
     let mut saw_arch = false;
+    let mut kv_complete = true;
     for _ in 0..kv_count.min(4096) {
         let (Some(key), Some(val_type)) = (read_gguf_string(reader, 4096), read_u32(reader)) else {
+            kv_complete = false;
             break;
         };
         if key == "general.name" && val_type == 8 {
             info.name = read_gguf_string(reader, 4096);
+        } else if key == "general.type" && val_type == 8 {
+            info.gguf_type = read_gguf_string(reader, 4096);
         } else if key == "general.architecture" && val_type == 8 {
             saw_arch = read_gguf_string(reader, 4096).is_some();
         } else if key.ends_with(".expert_count") {
@@ -308,11 +317,31 @@ fn inspect_gguf(reader: &mut BufReader<File>, magic: &[u8; 8], info: &mut ModelI
                 info.max_ctx = usize::try_from(n).ok();
             }
         } else if skip_gguf_value(reader, val_type).is_none() {
+            kv_complete = false;
             break;
         }
     }
     if saw_arch && info.is_moe.is_none() {
         info.is_moe = Some(false);
+    }
+    // Tensor infos follow the KV pairs; scan names only (header-sized reads)
+    // for a NextN/MTP block so an embedded-speculative model is recognised.
+    if kv_complete && tensor_count <= 100_000 {
+        for _ in 0..tensor_count {
+            let Some(name) = read_gguf_string(reader, 4096) else {
+                break;
+            };
+            if name.contains(".nextn.") || name.starts_with("mtp.") {
+                info.has_embedded_mtp = true;
+                break;
+            }
+            let Some(ndims) = read_u32(reader) else { break };
+            // dims (ndims * u64) + type (u32) + offset (u64)
+            let skip = i64::from(ndims).saturating_mul(8).saturating_add(12);
+            if reader.seek_relative(skip).is_err() {
+                break;
+            }
+        }
     }
 }
 
@@ -696,6 +725,48 @@ mod tests {
             (m.engine, m.is_moe, m.max_ctx),
             (Some(EngineKind::Llama), Some(true), Some(131072))
         );
+    }
+
+    #[test]
+    fn gguf_inspect_reads_type_and_embedded_nextn() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &Path, kind: &str, tensors: &[&str]| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&2u64.to_le_bytes());
+            push_str(&mut buf, "general.architecture");
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            push_str(&mut buf, "qwen35");
+            push_str(&mut buf, "general.type");
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            push_str(&mut buf, kind);
+            for name in tensors {
+                push_str(&mut buf, name);
+                buf.extend_from_slice(&2u32.to_le_bytes()); // ndims
+                buf.extend_from_slice(&4u64.to_le_bytes());
+                buf.extend_from_slice(&4u64.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes()); // type
+                buf.extend_from_slice(&0u64.to_le_bytes()); // offset
+            }
+            std::fs::write(path, buf).unwrap();
+        };
+        let mtp = dir.path().join("with-mtp.gguf");
+        write(&mtp, "model", &["token_embd.weight", "blk.64.nextn.eh_proj.weight"]);
+        let m = inspect(&mtp);
+        assert_eq!(m.gguf_type.as_deref(), Some("model"));
+        assert!(m.has_embedded_mtp);
+
+        let plain = dir.path().join("plain.gguf");
+        write(&plain, "model", &["token_embd.weight"]);
+        assert!(!inspect(&plain).has_embedded_mtp);
+
+        let imatrix = dir.path().join("imatrix.gguf");
+        write(&imatrix, "imatrix", &[]);
+        let i = inspect(&imatrix);
+        assert_eq!(i.gguf_type.as_deref(), Some("imatrix"));
+        assert!(!i.has_embedded_mtp);
     }
 
     #[test]

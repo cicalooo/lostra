@@ -597,7 +597,8 @@ pub fn launch_args(
             if let Some(draft) = p.draft_model.as_ref().filter(|s| !s.is_empty()) {
                 add(&["-md", &cfg.find_model(draft)?.display().to_string()]);
                 if let Some(n) = p.draft_tokens {
-                    add(&["--draft-max", &n.to_string()]);
+                    // `--draft-max` was removed upstream; current llama-server wants this.
+                    add(&["--spec-draft-n-max", &n.to_string()]);
                 }
             }
             args.extend(p.extra_args.iter().cloned());

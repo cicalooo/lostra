@@ -1017,7 +1017,7 @@ fn fields(engine: EngineKind) -> Vec<Field> {
             "Tokens guessed",
             &["draft_tokens"],
             Kind::Steps(&[1, 2, 4, 6, 8, 12, 16, 24, 32]),
-            "Maximum drafted tokens per round (--draft-max) when a draft model is set.",
+            "Maximum drafted tokens per round (--spec-draft-n-max) when a draft model is set.",
         ));
     }
     if engine == Basalt {
@@ -1271,6 +1271,15 @@ fn open_browser(app: &mut App, dir: &Path, exts: &[&str], kind: Option<Kind>) {
                         && !lower.contains("engram-table")
                         && !lower.contains("-engram")
                         && !lower.contains("mmproj")
+                        && !lower.contains("imatrix")
+                        && !lower.contains("adapter")
+                        && !lower.contains("draft")
+                        && !lower.contains("dflash")
+                }
+                Some(Kind::DraftModel) => {
+                    !lower.contains("mmproj")
+                        && !lower.contains("imatrix")
+                        && !lower.contains("adapter")
                 }
                 _ => true,
             };
@@ -1542,13 +1551,23 @@ fn model_files(cfg: &Config, engine: EngineKind, kind: Kind) -> Vec<(String, u64
                         && !name.contains("engram-table")
                         && !name.contains("-engram")
                         && !name.contains("mmproj")
+                        && !name.contains("imatrix")
+                        && !name.contains("adapter")
+                        && !name.contains("draft")
+                        && !name.contains("dflash")
                 }
-                Kind::DraftModel => !name.contains("mmproj"),
+                Kind::DraftModel => {
+                    !name.contains("mmproj")
+                        && !name.contains("imatrix")
+                        && !name.contains("adapter")
+                }
                 Kind::Projector => name.contains("mmproj"),
                 _ => name.contains("ngram") || name.contains("engram"),
             }
     };
     let mut out: Vec<(String, u64)> = Vec::new();
+    // Overlapping model dirs (e.g. weights/ and weights/llama/) must not list a file twice.
+    let mut seen: Vec<PathBuf> = Vec::new();
     for (dir, named) in dirs {
         let root = expand(&dir);
         let mut queue = vec![(root.clone(), 0)];
@@ -1570,7 +1589,9 @@ fn model_files(cfg: &Config, engine: EngineKind, kind: Kind) -> Vec<(String, u64
                         .unwrap_or(&path)
                         .display()
                         .to_string();
-                    if !out.iter().any(|o| o.0 == short) {
+                    let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if !seen.contains(&canon) {
+                        seen.push(canon);
                         out.push((short, meta.len()));
                     }
                 }
@@ -2748,6 +2769,13 @@ fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
     if info.is_table_only {
         bail!("that file is an N-gram/Engram table, not a model — set it under N-gram table");
     }
+    match info.gguf_type.as_deref() {
+        Some("imatrix") => bail!("that file is an importance matrix (imatrix), not a model"),
+        Some("mmproj") => {
+            bail!("that file is a vision projector (mmproj), not a model — it pairs automatically")
+        }
+        _ => {}
+    }
     let (cur_engine, base) = {
         let s = app.profiles.as_ref().context("no profile is open")?;
         (engine_of(&s.values), s.base.clone())
@@ -2856,17 +2884,42 @@ fn attach_model(app: &mut App, raw_path: &str) -> Result<()> {
                 notes.push("vision".into());
                 Value::String(stored_model_path(&app.cfg, &p))
             });
-            let args: Vec<&str> = if big_moe {
+            // Per-folder layouts ship an optional draft beside the model and mmproj.
+            // Always (re)set draft_model here so switching models never keeps a stale draft.
+            let draft = real.as_ref().and_then(|p| {
+                ["draft", "dflash", "eagle"]
+                    .into_iter()
+                    .find_map(|needle| model::sibling_aux(p, needle, "gguf"))
+                    .filter(|cand| {
+                        let n = cand
+                            .file_name()
+                            .map_or_else(String::new, |f| f.to_string_lossy().to_lowercase());
+                        !n.contains("mmproj") && !n.contains("imatrix") && !n.contains("adapter")
+                    })
+            });
+            let draft_val = draft.map(|p| {
+                notes.push("draft model found".into());
+                Value::String(stored_model_path(&app.cfg, &p))
+            });
+            let embedded_mtp = draft_val.is_none() && info.has_embedded_mtp;
+            if embedded_mtp {
+                notes.push("embedded mtp".into());
+            }
+            let mut args: Vec<&str> = if big_moe {
                 notes.push("cpu-moe".into());
                 vec!["--load-mode", "mmap", "--lazy-mode", "on", "--cpu-moe"]
             } else {
                 vec!["--load-mode", "mmap"]
             };
+            if embedded_mtp {
+                args.extend(["--spec-type", "draft-mtp"]);
+            }
             let ctx = info.max_ctx.map_or(32_768, |m| m.clamp(4096, 65_536)) as i64;
             notes.push(format!("{}K ctx", ctx / 1024));
             changes.extend([
                 (&["vision"][..], Some(Value::Boolean(has_mm))),
                 (&["mmproj"], mmproj_val),
+                (&["draft_model"], draft_val),
                 (
                     &["extra_args"],
                     Some(Value::Array(
@@ -4517,6 +4570,10 @@ mod tests {
             "x-ngram-table.ninfer",
             "sub/b.gguf",
             "sub/mmproj-b.gguf",
+            // Per-folder aux files are not standalone models.
+            "sub/imatrix.gguf",
+            "sub/b-adapter-f32.gguf",
+            "sub/b-drafter-Q4_K_M.gguf",
         ] {
             std::fs::write(models.join(f), "x").unwrap();
         }
@@ -4540,6 +4597,104 @@ mod tests {
         assert!(
             cfg.find_model("sub/b.gguf").is_ok(),
             "what is stored can be found again"
+        );
+        assert_eq!(
+            names(EngineKind::Llama, Kind::DraftModel),
+            ["sub/b-drafter-Q4_K_M.gguf", "sub/b.gguf"]
+        );
+        // Overlapping roots (weights/ and weights/llama/) list each file once.
+        cfg.models.dirs = vec![
+            models.display().to_string(),
+            models.join("sub").display().to_string(),
+        ];
+        assert_eq!(
+            model_files(&cfg, EngineKind::Llama, Kind::Model)
+                .into_iter()
+                .map(|f| f.0)
+                .collect::<Vec<_>>(),
+            ["sub/b.gguf"]
+        );
+    }
+
+    #[test]
+    fn attach_pairs_sibling_draft_mmproj_and_embedded_mtp() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = crate::config::test_paths(dir.path());
+        std::fs::create_dir_all(p.config.join("profiles")).unwrap();
+        let folder = dir.path().join("weights/llama/Test9B");
+        std::fs::create_dir_all(&folder).unwrap();
+        let write_gguf = |path: &Path, tensors: &[&str]| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&("general.architecture".len() as u64).to_le_bytes());
+            buf.extend_from_slice(b"general.architecture");
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            buf.extend_from_slice(&6u64.to_le_bytes());
+            buf.extend_from_slice(b"qwen35");
+            for name in tensors {
+                buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+                buf.extend_from_slice(name.as_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&0u64.to_le_bytes());
+            }
+            std::fs::write(path, buf).unwrap();
+        };
+        let main = folder.join("Test9B-Q4_K_M.gguf");
+        write_gguf(&main, &[]);
+        std::fs::write(folder.join("Test9B-drafter-Q4_K_M.gguf"), "x").unwrap();
+        std::fs::write(folder.join("mmproj-Test9B-F16.gguf"), "x").unwrap();
+        std::fs::write(folder.join("imatrix.gguf"), "x").unwrap();
+
+        let (done, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            p.clone(),
+            crate::client::Client::dummy(),
+            done,
+            None,
+            crate::config::Mode::Default,
+        )
+        .unwrap();
+        open(&mut app, None);
+        create_from_file(&mut app, "test9b", &main, &model::inspect(&main)).unwrap();
+        let prof = Config::profile(&p, "test9b").unwrap();
+        assert_eq!(prof.engine, EngineKind::Llama);
+        assert!(prof.vision);
+        assert!(
+            prof.mmproj
+                .as_deref()
+                .is_some_and(|m| m.ends_with("llama/Test9B/mmproj-Test9B-F16.gguf")
+                    || m.ends_with("mmproj-Test9B-F16.gguf"))
+        );
+        assert!(
+            prof.draft_model
+                .as_deref()
+                .is_some_and(|d| d.ends_with("Test9B-drafter-Q4_K_M.gguf"))
+        );
+
+        // A model with embedded NextN/MTP tensors self-drafts; no draft file needed.
+        let mtp_main = folder.join("Test9BMTP-Q4_K_M.gguf");
+        write_gguf(&mtp_main, &["blk.32.nextn.eh_proj.weight"]);
+        attach_model(&mut app, &mtp_main.display().to_string()).unwrap();
+        let prof = Config::profile(&p, "test9b").unwrap();
+        assert!(
+            prof.draft_model
+                .as_deref()
+                .is_some_and(|d| d.ends_with("Test9B-drafter-Q4_K_M.gguf"))
+        );
+        assert!(!prof.extra_args.iter().any(|a| a == "--spec-type"));
+        std::fs::remove_file(folder.join("Test9B-drafter-Q4_K_M.gguf")).unwrap();
+        let mtp2 = folder.join("Test9BMTP2-Q4_K_M.gguf");
+        write_gguf(&mtp2, &["blk.32.nextn.eh_proj.weight"]);
+        attach_model(&mut app, &mtp2.display().to_string()).unwrap();
+        let prof = Config::profile(&p, "test9b").unwrap();
+        assert_eq!(prof.draft_model, None, "stale draft cleared");
+        assert!(
+            prof.extra_args
+                .windows(2)
+                .any(|w| w == ["--spec-type", "draft-mtp"])
         );
     }
 
